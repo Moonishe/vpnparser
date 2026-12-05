@@ -1,29 +1,5 @@
 [
  {
-  "ts": 1792210981,
-  "status": "ok",
-  "proxy_count": 35,
-  "proxy_networks": 33,
-  "lists": {
-   "blacklist": {
-    "alive": 1,
-    "checked": 120,
-    "tcp_alive": 121,
-    "tcp_checked": 122,
-    "tls_alive": 119,
-    "tls_checked": 120
-   },
-   "whitelist": {
-    "alive": 15,
-    "checked": 25,
-    "tcp_alive": 45,
-    "tcp_checked": 51,
-    "tls_alive": 23,
-    "tls_checked": 45
-   }
-  }
- },
- {
   "ts": 1792217355,
   "status": "ok",
   "proxy_count": 39,
@@ -8060,6 +8036,30 @@
     "tcp_checked": 34,
     "tls_alive": 28,
     "tls_checked": 31
+   }
+  }
+ },
+ {
+  "ts": 1796439496,
+  "status": "ok",
+  "proxy_count": 31,
+  "proxy_networks": 23,
+  "lists": {
+   "blacklist": {
+    "alive": 2,
+    "checked": 106,
+    "tcp_alive": 142,
+    "tcp_checked": 148,
+    "tls_alive": 102,
+    "tls_checked": 138
+   },
+   "whitelist": {
+    "alive": 58,
+    "checked": 66,
+    "tcp_alive": 144,
+    "tcp_checked": 160,
+    "tls_alive": 63,
+    "tls_checked": 142
    }
   }
  }
