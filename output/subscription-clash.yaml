@@ -1,97 +1,71 @@
 proxies:
-- name: 🇩🇪 AetrisVPN
-  server: 150.241.105.17
-  port: 443
-  type: vless
-  uuid: b789f9f2-4c24-49f5-8c8d-d023b8777f3f
-  client-fingerprint: chrome
+- name: 🇩🇪 Germany, Passau | [BL]
+  server: 193.108.119.87
+  port: 1270
+  type: vmess
+  uuid: 5c040f1d-45db-43bd-8d46-e4950e433735
+  alterId: 0
+  cipher: auto
   tls: true
-  servername: senflarelink-node-tzwzqq.pages.dev
+  servername: xmfhlpy.com
   skip-cert-verify: true
-  network: ws
-  ws-opts:
-    path: /
-    headers:
-      Host: senflarelink-node-tzwzqq.pages.dev
-- name: 🇫🇮 AetrisVPN
-  server: 82.40.56.202
-  port: 443
-  type: vless
-  uuid: 5fb2d1c2-ca6a-465b-8337-79a29caf4f22
-  client-fingerprint: chrome
+- name: 🇫🇷 France, Paris | [BL]
+  server: 23.162.152.127
+  port: 1270
+  type: vmess
+  uuid: 5c040f1d-45db-43bd-8d46-e4950e433735
+  alterId: 0
+  cipher: auto
   tls: true
-  servername: www.vasinvpn.shop
+  servername: xmfhlpy.com
   skip-cert-verify: true
-  reality-opts:
-    public-key: XXPiLZm0h4AioNSpHStzyN-duWye5E7QtMkesDjgBAE
-    short-id: 50bf10e05a6ee954
-  network: grpc
-  grpc-opts:
-    grpc-service-name: fi443grpc
+- name: 🇬🇧 United Kingdom, London | [BL]
+  server: 149.7.16.228
+  port: 1270
+  type: vmess
+  uuid: 5c040f1d-45db-43bd-8d46-e4950e433735
+  alterId: 0
+  cipher: auto
+  tls: true
+  servername: xmfhlpy.com
+  skip-cert-verify: true
+- name: 🇳🇱 The Netherlands, Amsterdam | [BL]
+  server: 188.166.81.135
+  port: 1270
+  type: vmess
+  uuid: 5c040f1d-45db-43bd-8d46-e4950e433735
+  alterId: 0
+  cipher: auto
+  tls: true
+  servername: xmfhlpy.com
+  skip-cert-verify: true
 - name: 🇫🇷 AetrisVPN
   server: 167.17.64.27
   port: 19999
   type: ss
   cipher: aes-256-gcm
   password: ZRpgaBeGxtENIXgvhpkZBKz9GnWRS2dYcx9O+a2iwN4=
+- name: '🇳🇱 The Netherlands, Amsterdam | [BL] #2'
+  server: 188.166.81.135
+  port: 1270
+  type: vmess
+  uuid: 5c040f1d-45db-43bd-8d46-e4950e433735
+  alterId: 0
+  cipher: auto
+  tls: true
+  servername: xmfhlpy.com
+  skip-cert-verify: true
+- name: '🇳🇱 The Netherlands, Amsterdam | [BL] #3'
+  server: 188.166.81.135
+  port: 1270
+  type: vmess
+  uuid: 5c040f1d-45db-43bd-8d46-e4950e433735
+  alterId: 0
+  cipher: auto
+  tls: true
+  servername: xmfhlpy.com
+  skip-cert-verify: true
 - name: 🇳🇱 The Netherlands | 🌐 [*CIDR]
-  server: 95.129.236.149
-  port: 443
-  type: vless
-  uuid: 6bdb99f8-ff57-48de-bc83-f81339e95337
-  client-fingerprint: firefox
-  tls: true
-  servername: d.nehtar.ru
-  skip-cert-verify: true
-  network: ws
-  ws-opts:
-    path: /gateway/v1/ws/ed538a1fa54bd54fb14352a847675357
-    headers:
-      Host: d.nehtar.ru
-- name: 🇷🇺 AetrisVPN
-  server: spindle.filnex.baby
-  port: 443
-  type: vless
-  uuid: 6b45f166-225a-4b96-8d6b-a33fcabfb54f
-  client-fingerprint: firefox
-  tls: true
-  servername: elderglade.elvano.website
-  alpn:
-  - http/1.1
-  skip-cert-verify: true
-  network: ws
-  ws-opts:
-    path: /api/de5/stream
-    headers:
-      Host: spindle.filnex.baby
-- name: '🇩🇪 AetrisVPN #2'
-  server: 31.76.111.126
-  port: 443
-  type: vless
-  uuid: 106a7dd1-8701-4016-82fb-eb75226390ff
-  flow: xtls-rprx-vision
-  client-fingerprint: firefox
-  tls: true
-  servername: api.birdnotes.wiki
-  skip-cert-verify: true
-  reality-opts:
-    public-key: 22mH2kO_6Q43slZjf-njD9TMv9xeYMA1P28PzEtqOWo
-- name: '🇫🇮 AetrisVPN #2'
-  server: s3.cfdatasync.ru
-  port: 443
-  type: vless
-  uuid: 5a56c1af-43fa-4adc-ad3b-d76e28da64a1
-  client-fingerprint: firefox
-  tls: true
-  servername: s3.cfdatasync.ru
-  skip-cert-verify: true
-  reality-opts:
-    public-key: K2WPmm2YqQkym2cErROSFtugxHbX5FIJMfchfiBgMHc
-    short-id: 81fb48ceae919a5f
-  network: xhttp
-  xhttp-opts:
-    path: /api/v2/config/sync
-- name: '🇳🇱 The Netherlands | 🌐 [*CIDR] #2'
   server: 95.129.236.149
   port: 443
   type: vless
@@ -105,21 +79,33 @@ proxies:
     path: /gateway/v1/ws/ed538a1fa54bd54fb14352a847675357
     headers:
       Host: d.nehtar.ru
-- name: '🇷🇺 AetrisVPN #2'
-  server: fenjournal.novacelestia.live
+- name: '🇳🇱 The Netherlands | 🌐 [*CIDR] #2'
+  server: 95.129.236.149
   port: 443
   type: vless
-  uuid: 6b45f166-225a-4b96-8d6b-a33fcabfb54f
+  uuid: 6bdb99f8-ff57-48de-bc83-f81339e95337
   client-fingerprint: firefox
   tls: true
-  servername: fenjournal.novacelestia.live
+  servername: d.nehtar.ru
+  skip-cert-verify: true
+  network: ws
+  ws-opts:
+    path: /gateway/v1/ws/ed538a1fa54bd54fb14352a847675357
+    headers:
+      Host: d.nehtar.ru
+- name: 🇳🇱 AetrisVPN
+  server: 165.231.104.218
+  port: 8443
+  type: vless
+  uuid: 5524a128-0265-49bb-9e9f-98d2b226b7bb
+  flow: xtls-rprx-vision
+  client-fingerprint: firefox
+  tls: true
+  servername: api-v2.adhara.gripe
   alpn:
   - h2
   skip-cert-verify: true
-  network: grpc
-  grpc-opts:
-    grpc-service-name: glush.pl.wifi.v1
-- name: 🇳🇱 AetrisVPN
+- name: '🇳🇱 AetrisVPN #2'
   server: 95.129.234.108
   port: 8443
   type: vless
@@ -132,46 +118,3 @@ proxies:
   xhttp-opts:
     path: /ccxf5snr06b8xxb6
     host: fafeqdhlett2p5la6d.cdn.cachefleet.com
-- name: '🇷🇺 AetrisVPN #3'
-  server: 185.178.208.167
-  port: 443
-  type: vless
-  uuid: 22d00afb-5cfd-0001-b0f1-f5905bd9b6af
-  client-fingerprint: android
-  tls: true
-  servername: bioton-trade.ru
-  alpn:
-  - http/1.1
-  skip-cert-verify: true
-  network: ws
-  ws-opts:
-    path: /session-ws
-    headers:
-      Host: fade.api.14887277.xyz
-- name: '🇳🇱 AetrisVPN #2'
-  server: 103.112.70.144
-  port: 32812
-  type: vless
-  uuid: 77fe9ae4-4f51-407e-bfe5-26ea32988f98
-  client-fingerprint: firefox
-  tls: true
-  servername: pl2.jetstoreapp.ru
-  skip-cert-verify: true
-  reality-opts:
-    public-key: rQ9qSUUEQCECErU7IKTfEg_EQ1ZSyQUoSxiOLACaJ0E
-    short-id: d43a51d6b0196f97
-  network: grpc
-  grpc-opts:
-    grpc-service-name: 9d0812dacc59
-- name: '🇳🇱 AetrisVPN #3'
-  server: 165.231.104.218
-  port: 8443
-  type: vless
-  uuid: 5524a128-0265-49bb-9e9f-98d2b226b7bb
-  flow: xtls-rprx-vision
-  client-fingerprint: firefox
-  tls: true
-  servername: api-v2.adhara.gripe
-  alpn:
-  - h2
-  skip-cert-verify: true
