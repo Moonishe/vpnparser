@@ -1,164 +1,129 @@
 proxies:
-- name: 🇩🇪 AetrisVPN
-  server: 185.121.179.122
+- name: 🇩🇪 Germany [*CIDR]
+  server: a5f590g.nl9.hopnode.icu
   port: 443
   type: vless
-  uuid: 63c5f8b3-3d3d-46a9-ae1f-58635cdaf891
-  flow: xtls-rprx-vision
+  uuid: 1921f41b-3860-4a73-93c1-2d89e7b44b0b
   client-fingerprint: chrome
   tls: true
-  servername: de.stream-node6.com
+  servername: a5f590g.nl9.hopnode.icu
   skip-cert-verify: true
   reality-opts:
-    public-key: wpZDT_592emHu309qN-7-qceofbMJzoAdIx9m9RFJGg
-    short-id: 98753667b2406829
+    public-key: i0A81XRStMnrZuE2frvHBdcH8r8fDlOdQdWnr8qNAHQ
+    short-id: fc8e5fe34703dbb7
+  network: grpc
+  grpc-opts:
+    grpc-service-name: 929bd1552ca3
+- name: 🇫🇷 AetrisVPN
+  server: 172.99.189.142
+  port: 19999
+  type: ss
+  cipher: aes-256-gcm
+  password: ZRpgaBeGxtENIXgvhpkZBKz9GnWRS2dYcx9O+a2iwN4=
 - name: 🇳🇱 AetrisVPN
-  server: 95.129.234.108
+  server: 9.247.54.71
   port: 8443
   type: vless
-  uuid: 41e8129a-1ed0-4902-ab2f-0c3f81419456
-  client-fingerprint: firefox
-  tls: true
-  servername: linden-crest.cdn.cachefleet.com
-  skip-cert-verify: true
-  network: xhttp
-  xhttp-opts:
-    path: /ccxf5snr06b8xxb6
-    host: fafeqdhlett2p5la6d.cdn.cachefleet.com
-- name: 🇷🇺 AetrisVPN
-  server: spindle.filnex.baby
-  port: 443
-  type: vless
-  uuid: 48289373-b721-437e-88bf-643d4ba37d5f
-  client-fingerprint: firefox
-  tls: true
-  servername: elderglade.elvano.website
-  alpn:
-  - http/1.1
-  skip-cert-verify: true
-  network: ws
-  ws-opts:
-    path: /api/de5/stream
-- name: '🇩🇪 AetrisVPN #2'
-  server: de-110-sah8.new-wave-split.site
-  port: 8444
-  type: vless
-  uuid: 1a8cc0eb-42e0-4ab1-a75a-1a94e387acb0
-  client-fingerprint: firefox
-  tls: true
-  servername: de-110-sah8.new-wave-split.site
-  alpn:
-  - h2
-  - http/1.1
-  skip-cert-verify: true
-  network: xhttp
-  xhttp-opts:
-    path: /xh
-    host: de-110-sah8.new-wave-split.site
-- name: '🇳🇱 AetrisVPN #2'
-  server: ntl.vmagnum.win
-  port: 8443
-  type: vless
-  uuid: 842932c4-0abc-49b0-8110-9a0f5340f6dd
+  uuid: 9a715495-aa5e-488b-b2a4-36784ee6341d
   flow: xtls-rprx-vision
   client-fingerprint: firefox
   tls: true
-  servername: api.adhara.gripe
-  alpn:
-  - h2
+  servername: www.ardmediathek.de
   skip-cert-verify: true
-- name: '🇷🇺 AetrisVPN #2'
-  server: alderbloom.gerqix.online
+  reality-opts:
+    public-key: 4IFrK2mEJSNBJEqyiWLvPgXGNjV8vK49SxPI0RmheWg
+    short-id: df130cd835587313
+- name: 🇷🇺 AetrisVPN
+  server: 89.232.177.203
   port: 443
   type: vless
-  uuid: 48289373-b721-437e-88bf-643d4ba37d5f
-  client-fingerprint: firefox
+  uuid: 2c503dae-01ce-48f3-9cca-2bfd360d0e5a
+  flow: xtls-rprx-vision
+  client-fingerprint: edge
   tls: true
-  servername: inlet.gerqix.online
-  alpn:
-  - h2
+  servername: by2.nfnpx.online
   skip-cert-verify: true
-  network: xhttp
-  xhttp-opts:
-    path: /api/de4/preview/
-    host: inlet.gerqix.online
-- name: '🇳🇱 AetrisVPN #3'
-  server: nl-109-9i7c.new-wave-split.site
-  port: 8444
-  type: vless
-  uuid: 1a8cc0eb-42e0-4ab1-a75a-1a94e387acb0
-  client-fingerprint: firefox
-  tls: true
-  servername: nl-109-9i7c.new-wave-split.site
-  alpn:
-  - h2
-  - http/1.1
-  skip-cert-verify: true
-  network: xhttp
-  xhttp-opts:
-    path: /xh
-    host: nl-109-9i7c.new-wave-split.site
-- name: 🇳🇱 The Netherlands [*CIDR]
-  server: 168.113.137.79
+  reality-opts:
+    public-key: 1oH_VauTGwZz_0J3ccHdhaQGpLkud-V4daxC0KASLD8
+    short-id: 105c8ced5e3ffd65
+- name: '🇩🇪 Germany [*CIDR] #2'
+  server: ba59b8x.nl9.hopnode.icu
   port: 443
   type: vless
-  uuid: ac1b4994-a9db-4b34-a5d6-70fcd0591b0a
-  client-fingerprint: qq
-  tls: true
-  servername: ridge79.nookandladle.xyz
-  alpn:
-  - http/1.1
-  skip-cert-verify: true
-  network: ws
-  ws-opts:
-    path: /api/ridge/r79-nl
-    headers:
-      Host: ridge79.nookandladle.xyz
-- name: 🇳🇱 The Netherlands | [*CIDR]
-  server: 168.113.137.79
-  port: 443
-  type: vless
-  uuid: ac1b4994-a9db-4b34-a5d6-70fcd0591b0a
-  client-fingerprint: ios
-  tls: true
-  servername: ridge79.nookandladle.xyz
-  alpn:
-  - http/1.1
-  skip-cert-verify: true
-  network: ws
-  ws-opts:
-    path: /api/ridge/r79-nl
-    headers:
-      Host: ridge79.nookandladle.xyz
-- name: '🇳🇱 The Netherlands | [*CIDR] #2'
-  server: 168.113.137.79
-  port: 443
-  type: vless
-  uuid: ac1b4994-a9db-4b34-a5d6-70fcd0591b0a
+  uuid: 1921f41b-3860-4a73-93c1-2d89e7b44b0b
   client-fingerprint: chrome
   tls: true
-  servername: ridge79.nookandladle.xyz
-  alpn:
-  - http/1.1
+  servername: ba59b8x.nl9.hopnode.icu
   skip-cert-verify: true
-  network: ws
-  ws-opts:
-    path: /api/ridge/r79-nl
-    headers:
-      Host: ridge79.nookandladle.xyz
-- name: '🇳🇱 The Netherlands | [*CIDR] #3'
-  server: 168.113.137.79
+  reality-opts:
+    public-key: 9hv51kDf_B2pB8ngeWb_Pjgcm9FazlEQbTwAE0-UH18
+    short-id: 316b961d2852d759
+  network: xhttp
+  xhttp-opts:
+    path: /62dd00a41072
+- name: '🇫🇷 AetrisVPN #2'
+  server: 167.17.64.175
+  port: 19999
+  type: ss
+  cipher: aes-256-gcm
+  password: ZRpgaBeGxtENIXgvhpkZBKz9GnWRS2dYcx9O+a2iwN4=
+- name: '🇳🇱 AetrisVPN #2'
+  server: 45.155.4.10
   port: 443
   type: vless
-  uuid: ac1b4994-a9db-4b34-a5d6-70fcd0591b0a
-  client-fingerprint: safari
+  uuid: cf414604-01d5-4c47-baa2-ef4887619e1d
+  client-fingerprint: firefox
   tls: true
-  servername: ridge79.nookandladle.xyz
+  servername: d4958.cdn-clients.arviol.com
+  alpn:
+  - h2
+  skip-cert-verify: true
+  network: xhttp
+  xhttp-opts:
+    path: /api
+    host: d4958.cdn-clients.arviol.com
+- name: '🇷🇺 AetrisVPN #2'
+  server: 45.151.30.250
+  port: 443
+  type: vless
+  uuid: 7e38bd8f-c4b6-49c4-8b53-4efb7055dce5
+  flow: xtls-rprx-vision
+  client-fingerprint: ios
+  tls: true
+  servername: user-ru24.nfnpx.online
+  skip-cert-verify: true
+  reality-opts:
+    public-key: CL-wWKkyNovU5MEYj2PMqeBL1FwVt9K0nNwKRoc9w30
+    short-id: ce4cd8d433634055
+- name: 🇳🇱 The Netherlands | [*CIDR]
+  server: 72.56.8.47
+  port: 443
+  type: vless
+  uuid: ffa07fbb-a027-40ce-a857-a73a1c2ead8b
+  client-fingerprint: firefox
+  tls: true
+  servername: frame47.northcreek.top
   alpn:
   - http/1.1
   skip-cert-verify: true
   network: ws
   ws-opts:
-    path: /api/ridge/r79-nl
+    path: /api/frame/f47-nl
     headers:
-      Host: ridge79.nookandladle.xyz
+      Host: frame47.northcreek.top
+- name: 🇳🇱 The Netherlands [*CIDR]
+  server: 72.56.8.47
+  port: 443
+  type: vless
+  uuid: ffa07fbb-a027-40ce-a857-a73a1c2ead8b
+  client-fingerprint: qq
+  tls: true
+  servername: frame47.northcreek.top
+  alpn:
+  - http/1.1
+  skip-cert-verify: true
+  network: ws
+  ws-opts:
+    path: /api/frame/f47-nl
+    headers:
+      Host: frame47.northcreek.top
