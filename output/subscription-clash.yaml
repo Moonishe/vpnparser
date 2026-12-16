@@ -1,5 +1,112 @@
 proxies:
+- name: 🇩🇪 Germany, Passau | [BL]
+  server: 193.108.119.87
+  port: 1270
+  type: vmess
+  uuid: 5c040f1d-45db-43bd-8d46-e4950e433735
+  alterId: 0
+  cipher: auto
+  tls: true
+  servername: xmfhlpy.com
+  skip-cert-verify: true
+- name: 🇦🇱 AetrisVPN-FI
+  server: 144.31.129.48
+  port: 443
+  type: vless
+  uuid: 991a2857-4944-42d7-b5da-cd62e102efee
+  flow: xtls-rprx-vision
+  client-fingerprint: chrome
+  tls: true
+  servername: fi1.s812331.shop
+  skip-cert-verify: true
+  reality-opts:
+    public-key: Eu9Z6KZECXrwDMXBiNritZRaAR-O62AyOEh5_w-8xHE
+    short-id: e5853a24e1dcb789
+- name: 🇫🇷 France, Paris | [BL]
+  server: 172.99.189.239
+  port: 1270
+  type: vmess
+  uuid: 5c040f1d-45db-43bd-8d46-e4950e433735
+  alterId: 0
+  cipher: auto
+  tls: true
+  servername: xmfhlpy.com
+  skip-cert-verify: true
+- name: 🇬🇧 United Kingdom, London | [BL]
+  server: 149.7.16.228
+  port: 1270
+  type: vmess
+  uuid: 5c040f1d-45db-43bd-8d46-e4950e433735
+  alterId: 0
+  cipher: auto
+  tls: true
+  servername: xmfhlpy.com
+  skip-cert-verify: true
+- name: 🇳🇱 The Netherlands, Amsterdam | [BL]
+  server: 209.38.42.238
+  port: 1270
+  type: vmess
+  uuid: 5c040f1d-45db-43bd-8d46-e4950e433735
+  alterId: 0
+  cipher: auto
+  tls: true
+  servername: xmfhlpy.com
+  skip-cert-verify: true
 - name: 🇩🇪 AetrisVPN
+  server: 185.121.179.122
+  port: 443
+  type: vless
+  uuid: 63c5f8b3-3d3d-46a9-ae1f-58635cdaf891
+  flow: xtls-rprx-vision
+  client-fingerprint: chrome
+  tls: true
+  servername: de.stream-node6.com
+  skip-cert-verify: true
+  reality-opts:
+    public-key: wpZDT_592emHu309qN-7-qceofbMJzoAdIx9m9RFJGg
+    short-id: 98753667b2406829
+- name: 🇫🇮 AetrisVPN
+  server: 196.196.203.58
+  port: 443
+  type: vless
+  uuid: a7db48c8-f072-4dac-ac17-32eb6f04d11d
+  client-fingerprint: firefox
+  tls: true
+  servername: a7db48c8.adhara.sarl
+  skip-cert-verify: true
+  network: xhttp
+  xhttp-opts: {}
+- name: '🇫🇷 France, Paris | [BL] #2'
+  server: 23.162.152.127
+  port: 1270
+  type: vmess
+  uuid: 5c040f1d-45db-43bd-8d46-e4950e433735
+  alterId: 0
+  cipher: auto
+  tls: true
+  servername: xmfhlpy.com
+  skip-cert-verify: true
+- name: '🇬🇧 United Kingdom, London | [BL] #2'
+  server: 149.7.16.228
+  port: 1270
+  type: vmess
+  uuid: 5c040f1d-45db-43bd-8d46-e4950e433735
+  alterId: 0
+  cipher: auto
+  tls: true
+  servername: xmfhlpy.com
+  skip-cert-verify: true
+- name: '🇳🇱 The Netherlands, Amsterdam | [BL] #2'
+  server: 188.166.81.135
+  port: 1270
+  type: vmess
+  uuid: 5c040f1d-45db-43bd-8d46-e4950e433735
+  alterId: 0
+  cipher: auto
+  tls: true
+  servername: xmfhlpy.com
+  skip-cert-verify: true
+- name: '🇩🇪 AetrisVPN #2'
   server: 172.99.189.133
   port: 52014
   type: vless
@@ -12,50 +119,8 @@ proxies:
   reality-opts:
     public-key: JUkCK2CiHZ92Em3r49FEwQ8HXflDOnPXYWnrSmDG22s
     short-id: d4b7e8c1a9f2b3e5
-- name: 🇫🇷 AetrisVPN
-  server: 172.99.189.142
-  port: 19999
-  type: ss
-  cipher: aes-256-gcm
-  password: ZRpgaBeGxtENIXgvhpkZBKz9GnWRS2dYcx9O+a2iwN4=
-- name: 🇬🇧 United Kingdom, London | [BL]
-  server: 149.7.16.228
-  port: 1270
-  type: vmess
-  uuid: 5c040f1d-45db-43bd-8d46-e4950e433735
-  alterId: 0
-  cipher: auto
-  client-fingerprint: chrome
-  tls: true
-  servername: xmfhlpy.com
-  skip-cert-verify: true
-- name: 🇳🇱 AetrisVPN
-  server: 201.34.142.108
-  port: 443
-  type: vless
-  uuid: 4777d90d-265b-4927-a0d1-63f36ed1421c
-  client-fingerprint: edge
-  tls: true
-  servername: 201.34.142.108
-  skip-cert-verify: true
-  network: xhttp
-  xhttp-opts:
-    path: /assets/nlrelay01/
-- name: 🇱🇹 Lithuania [*CIDR]
-  server: app-sh-8.worlds-aii-agents.com
-  port: 443
-  type: vless
-  uuid: 08af031d-a1a8-4e1c-be3b-f99c89d428b3
-  flow: xtls-rprx-vision
-  client-fingerprint: randomized
-  tls: true
-  servername: assets-sh-8.worlds-aii-agents.com
-  skip-cert-verify: true
-  reality-opts:
-    public-key: KPbYXbf4MkdHRYm-J9eppDfu1dsMK3DN0zTed69Bimw
-    short-id: c1f4f0440051d708
-- name: 🇩🇪 Germany, Frankfurt am Main | [BL]
-  server: 193.108.117.61
+- name: '🇳🇱 The Netherlands, Amsterdam | [BL] #3'
+  server: 188.166.81.135
   port: 1270
   type: vmess
   uuid: 5c040f1d-45db-43bd-8d46-e4950e433735
@@ -64,8 +129,8 @@ proxies:
   tls: true
   servername: xmfhlpy.com
   skip-cert-verify: true
-- name: 🇫🇷 France, Paris | [BL]
-  server: 23.162.152.127
+- name: '🇳🇱 The Netherlands, Amsterdam | [BL] #4'
+  server: 188.166.81.135
   port: 1270
   type: vmess
   uuid: 5c040f1d-45db-43bd-8d46-e4950e433735
@@ -74,68 +139,3 @@ proxies:
   tls: true
   servername: xmfhlpy.com
   skip-cert-verify: true
-- name: '🇳🇱 AetrisVPN #2'
-  server: 150.251.142.51
-  port: 17443
-  type: vless
-  uuid: 6fb48f4d-e711-489d-8af8-bb6ced88fbf0
-  client-fingerprint: chrome
-  tls: true
-  servername: ligastavok.ru
-  skip-cert-verify: true
-  reality-opts:
-    public-key: kDEc42JBZxig3BrLD3V1ofs3oJZk15-ANWN-rM0JW10
-    short-id: f28145401b4f633a
-  network: xhttp
-  xhttp-opts:
-    path: /
-- name: '🇩🇪 AetrisVPN #2'
-  server: 178.208.178.6
-  port: 11371
-  type: vmess
-  uuid: 5c040f1d-45db-43bd-8d46-e4950e433735
-  alterId: 0
-  cipher: auto
-  tls: true
-  servername: xmfhlpy.com
-  skip-cert-verify: true
-- name: '🇩🇪 AetrisVPN #3'
-  server: 5.252.26.141
-  port: 443
-  type: vless
-  uuid: 12755d63-ea77-4c60-ad26-0d83ae7a2fed
-  flow: xtls-rprx-vision
-  client-fingerprint: firefox
-  tls: true
-  servername: wargaming.net
-  skip-cert-verify: true
-  reality-opts:
-    public-key: HuZZ87NzDQOGG3y3uvvEI-CVssXarfLE1x52DR2gNDU
-    short-id: 47627d90f0ae48eb
-- name: 🇩🇪 Germany | 🌐 [*CIDR]
-  server: mosaic.merlano.monster
-  port: 443
-  type: vless
-  uuid: 6b93f3e0-39f5-41b6-8acd-f42ebc83ca1d
-  client-fingerprint: firefox
-  tls: true
-  servername: mosaic.merlano.monster
-  skip-cert-verify: true
-  network: xhttp
-  xhttp-opts:
-    path: /api/de3/sync
-    host: mosaic.merlano.monster
-- name: '🇩🇪 Germany | 🌐 [*CIDR] #2'
-  server: 5.129.253.99
-  port: 443
-  type: vless
-  uuid: 6b93f3e0-39f5-41b6-8acd-f42ebc83ca1d
-  client-fingerprint: firefox
-  tls: true
-  servername: rookery.moltex.click
-  alpn:
-  - h2
-  skip-cert-verify: true
-  network: grpc
-  grpc-opts:
-    grpc-service-name: glush.de3.v1
