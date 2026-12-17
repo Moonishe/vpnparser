@@ -9,23 +9,8 @@ proxies:
   tls: true
   servername: xmfhlpy.com
   skip-cert-verify: true
-- name: 🇫🇮 AetrisVPN
-  server: 31.76.30.224
-  port: 8010
-  type: vless
-  uuid: 43875cea-4940-4e9c-8362-b3858171968f
-  client-fingerprint: chrome
-  tls: true
-  servername: fi1.detectivegame.world
-  alpn:
-  - h2
-  skip-cert-verify: true
-  network: xhttp
-  xhttp-opts:
-    path: /xh
-    host: fi1.detectivegame.world
 - name: 🇫🇷 France, Paris | [BL]
-  server: 172.99.189.239
+  server: 23.162.152.127
   port: 1270
   type: vmess
   uuid: 5c040f1d-45db-43bd-8d46-e4950e433735
@@ -34,8 +19,8 @@ proxies:
   tls: true
   servername: xmfhlpy.com
   skip-cert-verify: true
-- name: 🇬🇧 United Kingdom, London | [BL]
-  server: 149.7.16.228
+- name: 🇳🇱 The Netherlands, Amsterdam | [BL]
+  server: 209.38.42.238
   port: 1270
   type: vmess
   uuid: 5c040f1d-45db-43bd-8d46-e4950e433735
@@ -44,19 +29,7 @@ proxies:
   tls: true
   servername: xmfhlpy.com
   skip-cert-verify: true
-- name: 🇳🇱 AetrisVPN
-  server: 195.206.235.232
-  port: 443
-  type: vless
-  uuid: cda0862a-0f87-4be9-8ed8-1d0c9e382839
-  client-fingerprint: firefox
-  tls: true
-  servername: 5d0319t.nl7.h1clayd.click
-  skip-cert-verify: true
-  reality-opts:
-    public-key: l-GzBDuNuhnjxoRlZqKvT7jAt_sbVAxhGFsAttO5kXs
-    short-id: 361d0dd59c70516f
-- name: 🇷🇺 AetrisVPN
+- name: 🇪🇺 AetrisVPN
   server: smallyak.com
   port: 2053
   type: vless
@@ -72,20 +45,7 @@ proxies:
     headers:
       Host: smallyak.com
 - name: 🇩🇪 AetrisVPN
-  server: 217.216.242.7
-  port: 52014
-  type: vless
-  uuid: 652c1a22-1b2a-42f0-8b01-16de5ca99da3
-  flow: xtls-rprx-vision
-  client-fingerprint: random
-  tls: true
-  servername: cloudflare.com
-  skip-cert-verify: true
-  reality-opts:
-    public-key: JUkCK2CiHZ92Em3r49FEwQ8HXflDOnPXYWnrSmDG22s
-    short-id: d4b7e8c1a9f2b3e5
-- name: '🇫🇷 France, Paris | [BL] #2'
-  server: 23.162.152.127
+  server: 83.245.45.8
   port: 1270
   type: vmess
   uuid: 5c040f1d-45db-43bd-8d46-e4950e433735
@@ -94,40 +54,8 @@ proxies:
   tls: true
   servername: xmfhlpy.com
   skip-cert-verify: true
-- name: '🇬🇧 United Kingdom, London | [BL] #2'
-  server: 149.7.16.228
-  port: 1270
-  type: vmess
-  uuid: 5c040f1d-45db-43bd-8d46-e4950e433735
-  alterId: 0
-  cipher: auto
-  tls: true
-  servername: xmfhlpy.com
-  skip-cert-verify: true
-- name: 🇳🇱 The Netherlands, Amsterdam | [BL]
-  server: 188.166.81.135
-  port: 1270
-  type: vmess
-  uuid: 5c040f1d-45db-43bd-8d46-e4950e433735
-  alterId: 0
-  cipher: auto
-  tls: true
-  servername: xmfhlpy.com
-  skip-cert-verify: true
-- name: '🇩🇪 AetrisVPN #2'
-  server: gm5.omgcloud.ru
-  port: 443
-  type: vless
-  uuid: c93a0bb7-7afe-41b4-947f-2c3ed1a475b1
-  flow: xtls-rprx-vision
-  client-fingerprint: edge
-  tls: true
-  servername: gm5.omgcloud.ru
-  skip-cert-verify: true
-  reality-opts:
-    public-key: K_pbb3rxDMGBpWdqzl85nO5yHEPL7FvK1ghIEMhXO2k
 - name: 🇫🇷 AetrisVPN
-  server: 172.99.189.142
+  server: 167.17.64.27
   port: 19999
   type: ss
   cipher: aes-256-gcm
@@ -142,33 +70,84 @@ proxies:
   tls: true
   servername: xmfhlpy.com
   skip-cert-verify: true
-- name: '🇩🇪 AetrisVPN #3'
-  server: de1g.klen.team
+- name: 🇱🇻 Latvia | 🌐 [*CIDR]
+  server: ru-parted.eurocast.work
   port: 443
   type: vless
-  uuid: 2ddcac5c-b95b-43fb-b378-beb5e7897cca
+  uuid: 4154e046-5a75-427a-a49d-6e0a37863ff2
   client-fingerprint: firefox
   tls: true
-  servername: de1g.klen.team
+  servername: lat1r.klen.team
   alpn:
   - http/1.1
   skip-cert-verify: true
   network: ws
   ws-opts:
-    path: /static/media/GMACzRPz8XD9zd9q8Q8.bin
-- name: '🇳🇱 The Netherlands, Amsterdam | [BL] #3'
-  server: 209.38.42.238
-  port: 1270
-  type: vmess
-  uuid: 5c040f1d-45db-43bd-8d46-e4950e433735
-  alterId: 0
-  cipher: auto
+    path: /assets/chunk/ZWkVxWhrR2jk
+- name: '🇩🇪 AetrisVPN #2'
+  server: 62.93.166.155
+  port: 52014
+  type: vless
+  uuid: 652c1a22-1b2a-42f0-8b01-16de5ca99da3
+  flow: xtls-rprx-vision
+  client-fingerprint: firefox
   tls: true
-  servername: xmfhlpy.com
+  servername: cloudflare.com
   skip-cert-verify: true
+  reality-opts:
+    public-key: JUkCK2CiHZ92Em3r49FEwQ8HXflDOnPXYWnrSmDG22s
+    short-id: d4b7e8c1a9f2b3e5
+- name: 🇳🇱 AetrisVPN
+  server: 2.27.118.174
+  port: 443
+  type: vless
+  uuid: ed7a68f5-c9df-4bb3-af62-b2ce1a6ac4b2
+  flow: xtls-rprx-vision
+  client-fingerprint: firefox
+  tls: true
+  servername: storage.clainarenos.cfd
+  skip-cert-verify: true
+  reality-opts:
+    public-key: ncryPm2ILn-F0hrVjVec5dm6DUTAGVR5hVa7FhnjvmM
+    short-id: 55c3dcaa
+- name: 🇩🇪 Germany | 🌐 [*CIDR]
+  server: hub.vmagnum.win
+  port: 443
+  type: vless
+  uuid: 1b908f0c-0dc9-4c45-af22-e3e91a261e2d
+  client-fingerprint: safari
+  tls: true
+  servername: 1b908f0c.wezen.download
+  alpn:
+  - h2
+  skip-cert-verify: true
+  network: xhttp
+  xhttp-opts:
+    path: /de
+- name: 🇳🇱 The Netherlands [*CIDR]
+  server: sadydoma.top
+  port: 443
+  type: vless
+  uuid: f01d4952-4931-4a6c-9f69-7a61e752efc8
+  client-fingerprint: firefox
+  tls: true
+  servername: sadydoma.top
+  alpn:
+  - http/1.1
+  skip-cert-verify: true
+  network: ws
+  ws-opts:
+    path: /ws-602695121070de1527fbc815
 - name: '🇳🇱 AetrisVPN #2'
-  server: 82.38.31.187
-  port: 8080
-  type: ss
-  cipher: chacha20-ietf-poly1305
-  password: k1dBOmOB4oqi7Ump37a1bQ
+  server: nl-143-0nto.exibit-star.site
+  port: 8444
+  type: vless
+  uuid: 1a8cc0eb-42e0-4ab1-a75a-1a94e387acb0
+  client-fingerprint: firefox
+  tls: true
+  servername: nl-143-0nto.exibit-star.site
+  skip-cert-verify: true
+  network: xhttp
+  xhttp-opts:
+    path: /xh
+    host: nl-143-0nto.exibit-star.site
