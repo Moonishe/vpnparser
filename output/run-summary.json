@@ -1,32 +1,30 @@
 {
-  "generated_at": "2026-12-17T05:46:36Z",
+  "generated_at": "2026-12-17T10:30:59Z",
   "outputs": {
     "blacklist": {
-      "count": 4,
+      "count": 1,
       "countries": {
-        "DE": 1,
-        "FR": 1,
-        "NL": 2
+        "FR": 1
       },
       "file": "output/subscription-blacklist.txt"
     },
     "clash": {
-      "count": 13,
+      "count": 7,
       "countries": {
-        "DE": 4,
+        "DE": 2,
+        "FI": 1,
         "FR": 2,
-        "NL": 5,
-        "RU": 2
+        "NL": 2
       },
       "file": "output/subscription-clash.yaml"
     },
     "combined": {
-      "count": 13,
+      "count": 7,
       "countries": {
-        "DE": 4,
+        "DE": 2,
+        "FI": 1,
         "FR": 2,
-        "NL": 5,
-        "RU": 2
+        "NL": 2
       },
       "file": "output/subscription.txt"
     },
@@ -36,15 +34,17 @@
       "file": "output/locations/subscription-CA.txt"
     },
     "location_de": {
-      "count": 4,
+      "count": 2,
       "countries": {
-        "DE": 4
+        "DE": 2
       },
       "file": "output/locations/subscription-DE.txt"
     },
     "location_fi": {
-      "count": 0,
-      "countries": {},
+      "count": 1,
+      "countries": {
+        "FI": 1
+      },
       "file": "output/locations/subscription-FI.txt"
     },
     "location_fr": {
@@ -65,17 +65,15 @@
       "file": "output/locations/subscription-JP.txt"
     },
     "location_nl": {
-      "count": 5,
+      "count": 2,
       "countries": {
-        "NL": 5
+        "NL": 2
       },
       "file": "output/locations/subscription-NL.txt"
     },
     "location_ru": {
-      "count": 2,
-      "countries": {
-        "RU": 2
-      },
+      "count": 0,
+      "countries": {},
       "file": "output/locations/subscription-RU.txt"
     },
     "location_us": {
@@ -84,42 +82,28 @@
       "file": "output/locations/subscription-US.txt"
     },
     "mix": {
-      "count": 13,
+      "count": 7,
       "countries": {
-        "DE": 4,
+        "DE": 2,
+        "FI": 1,
         "FR": 2,
-        "NL": 5,
-        "RU": 2
+        "NL": 2
       },
       "file": "output/subscription-mix.txt"
     },
     "whitelist": {
-      "count": 9,
+      "count": 6,
       "countries": {
-        "DE": 3,
+        "DE": 2,
+        "FI": 1,
         "FR": 1,
-        "NL": 3,
-        "RU": 2
+        "NL": 2
       },
       "file": "output/subscription-whitelist.txt"
     }
   },
   "publish_floor_applied": {},
-  "sources": {
-    "errors": [
-      {
-        "error": "url source 'https://raw.githubusercontent.com/luxxuria/harvester/main/top_600.txt' is empty or not found",
-        "source": "luxxuria-harvester-top-600"
-      },
-      {
-        "error": "url source 'https://raw.githubusercontent.com/BlastVPN/FreeVPN/main/BLASTVPN-CONFIGS.txt' is empty or not found",
-        "source": "blastvpn-freevpn"
-      }
-    ],
-    "failed": 2,
-    "ok": 4,
-    "total": 6
-  },
+  "sources": {},
   "status": "ok",
   "validation": {
     "check_hostnames": true,
@@ -128,59 +112,50 @@
     "fail_open_on_low_alive": false,
     "lists": {
       "blacklist": {
-        "ban_prefiltered": 10,
+        "ban_prefiltered": 1,
         "checked": true,
-        "duration_s": 63.5,
+        "duration_s": 10.3,
         "fail_open": false,
         "filtered": true,
-        "input": 87,
-        "min_alive_to_filter_tcp": 10,
-        "min_alive_to_filter_tls": 10,
-        "output_after_health": 4,
-        "output_after_tcp": 77,
-        "output_after_tls": 44,
-        "output_after_xray": 4,
+        "input": 10,
+        "min_alive_to_filter_tcp": 9,
+        "min_alive_to_filter_tls": 9,
+        "output_after_health": 1,
+        "output_after_tcp": 9,
+        "output_after_tls": 9,
+        "output_after_xray": 1,
         "proxy_count": 40,
         "reason": "",
         "singbox_available": true,
         "singbox_candidates": 0,
-        "sources": {
-          "igareck-black-vless-mobile": {
-            "alive": 0,
-            "checked": 26
-          },
-          "luxxuria-harvester-speed-tested": {
-            "alive": 0,
-            "checked": 7
-          }
-        },
-        "tcp_alive": 77,
-        "tcp_candidates": 77,
-        "tcp_checked": 77,
+        "sources": {},
+        "tcp_alive": 9,
+        "tcp_candidates": 9,
+        "tcp_checked": 9,
         "tcp_max_alive": 0,
         "tcp_search_round_limit": 1,
         "tcp_search_rounds": 1,
         "tcp_skipped_protocol": 0,
-        "tls_alive": 44,
-        "tls_candidates": 77,
-        "tls_checked": 77,
+        "tls_alive": 9,
+        "tls_candidates": 9,
+        "tls_checked": 9,
         "tls_drop_unchecked": false,
         "tls_unchecked_passthrough": 0,
-        "xray_alive": 4,
+        "xray_alive": 1,
         "xray_attempts_per_config": 3,
         "xray_available": true,
-        "xray_candidates": 44,
-        "xray_checked": 44,
+        "xray_candidates": 9,
+        "xray_checked": 9,
         "xray_drop_unsupported": true,
         "xray_fresh_attempts_per_config": 1,
         "xray_fresh_min_attempt_successes": 1,
-        "xray_fresh_verified": 4,
+        "xray_fresh_verified": 0,
         "xray_max_alive": 300,
         "xray_min_attempt_successes": 2,
         "xray_min_probe_successes": 1,
         "xray_min_proxy_successes": 0,
         "xray_per_config_timeout_seconds": 120.0,
-        "xray_preselected": 44,
+        "xray_preselected": 9,
         "xray_probe_count": 2,
         "xray_probe_via_proxies": true,
         "xray_proxy_checks": 8,
@@ -190,59 +165,50 @@
         "xray_unsupported": 0
       },
       "whitelist": {
-        "ban_prefiltered": 41,
+        "ban_prefiltered": 2,
         "checked": true,
-        "duration_s": 129.8,
+        "duration_s": 106.5,
         "fail_open": false,
         "filtered": true,
-        "input": 126,
+        "input": 17,
         "min_alive_to_filter_tcp": 10,
         "min_alive_to_filter_tls": 10,
-        "output_after_health": 11,
-        "output_after_tcp": 26,
-        "output_after_tls": 17,
-        "output_after_xray": 11,
-        "proxy_count": 31,
-        "reason": "",
+        "output_after_health": 6,
+        "output_after_tcp": 14,
+        "output_after_tls": 9,
+        "output_after_xray": 6,
+        "proxy_count": 24,
+        "reason": "below_min_alive_tls",
         "singbox_available": true,
         "singbox_candidates": 0,
-        "sources": {
-          "flaafix-aetris-white-list-lite": {
-            "alive": 0,
-            "checked": 45
-          },
-          "igareck-white-vless-reality-mobile": {
-            "alive": 0,
-            "checked": 21
-          }
-        },
-        "tcp_alive": 26,
-        "tcp_candidates": 85,
-        "tcp_checked": 85,
+        "sources": {},
+        "tcp_alive": 14,
+        "tcp_candidates": 15,
+        "tcp_checked": 15,
         "tcp_max_alive": 0,
         "tcp_search_round_limit": 1,
         "tcp_search_rounds": 1,
         "tcp_skipped_protocol": 0,
-        "tls_alive": 15,
-        "tls_candidates": 24,
-        "tls_checked": 24,
+        "tls_alive": 7,
+        "tls_candidates": 12,
+        "tls_checked": 12,
         "tls_drop_unchecked": false,
         "tls_unchecked_passthrough": 2,
-        "xray_alive": 11,
+        "xray_alive": 6,
         "xray_attempts_per_config": 3,
         "xray_available": true,
-        "xray_candidates": 17,
-        "xray_checked": 17,
+        "xray_candidates": 9,
+        "xray_checked": 9,
         "xray_drop_unsupported": true,
         "xray_fresh_attempts_per_config": 1,
         "xray_fresh_min_attempt_successes": 1,
-        "xray_fresh_verified": 1,
+        "xray_fresh_verified": 0,
         "xray_max_alive": 300,
         "xray_min_attempt_successes": 2,
         "xray_min_probe_successes": 1,
         "xray_min_proxy_successes": 0,
         "xray_per_config_timeout_seconds": 120.0,
-        "xray_preselected": 17,
+        "xray_preselected": 9,
         "xray_probe_count": 2,
         "xray_probe_via_proxies": false,
         "xray_proxy_checks": 8,
@@ -253,7 +219,7 @@
       }
     },
     "proxy_attempts_per_config": 3,
-    "proxy_count": 31,
+    "proxy_count": 24,
     "proxy_min_proxies": 15,
     "proxy_networks": 20,
     "proxy_pool_enabled": true,
@@ -272,9 +238,9 @@
     "proxy_search_rounds": 1,
     "quality": {
       "blacklist": {
-        "avg_score": 92.99998678899998,
-        "input": 4,
-        "kept": 4,
+        "avg_score": 92.204663447,
+        "input": 1,
+        "kept": 1,
         "slow_dropped": 0,
         "stability_dropped": 0
       },
@@ -287,14 +253,14 @@
         "whitelist": 10
       },
       "stability_relaxed": {
-        "blacklist": 4,
-        "whitelist": 9
+        "blacklist": 0,
+        "whitelist": 4
       },
       "whitelist": {
-        "avg_score": 75.40832829833334,
-        "input": 11,
-        "kept": 9,
-        "slow_dropped": 2,
+        "avg_score": 91.5472074655,
+        "input": 6,
+        "kept": 6,
+        "slow_dropped": 0,
         "stability_dropped": 0
       }
     },
