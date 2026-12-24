@@ -31,7 +31,7 @@ proxies:
   cipher: chacha20-ietf-poly1305
   password: k1dBOmOB4oqi7Ump37a1bQ
 - name: 🇺🇸 United States, Washington D.C. | [BL]
-  server: 178.83.209.105
+  server: 151.242.31.132
   port: 11371
   type: vmess
   uuid: 5c040f1d-45db-43bd-8d46-e4950e433735
@@ -41,7 +41,7 @@ proxies:
   servername: xmfhlpy.com
   skip-cert-verify: true
 - name: '🇩🇪 AetrisVPN #2'
-  server: 95.155.131.169
+  server: 95.155.131.88
   port: 52014
   type: vless
   uuid: 652c1a22-1b2a-42f0-8b01-16de5ca99da3
@@ -60,7 +60,7 @@ proxies:
   cipher: aes-256-gcm
   password: ZRpgaBeGxtENIXgvhpkZBKz9GnWRS2dYcx9O+a2iwN4=
 - name: '🇺🇸 United States, Washington D.C. | [BL] #2'
-  server: 151.242.31.150
+  server: 151.242.31.168
   port: 11371
   type: vmess
   uuid: 5c040f1d-45db-43bd-8d46-e4950e433735
@@ -70,7 +70,7 @@ proxies:
   servername: xmfhlpy.com
   skip-cert-verify: true
 - name: '🇩🇪 AetrisVPN #3'
-  server: 95.155.131.88
+  server: 95.155.131.169
   port: 52014
   type: vless
   uuid: 652c1a22-1b2a-42f0-8b01-16de5ca99da3
@@ -82,42 +82,7 @@ proxies:
   reality-opts:
     public-key: JUkCK2CiHZ92Em3r49FEwQ8HXflDOnPXYWnrSmDG22s
     short-id: d4b7e8c1a9f2b3e5
-- name: 🇬🇷 AetrisVPN-NL
-  server: 89.222.112.206
-  port: 19999
-  type: ss
-  cipher: aes-256-gcm
-  password: ZRpgaBeGxtENIXgvhpkZBKz9GnWRS2dYcx9O+a2iwN4=
 - name: '🇩🇪 AetrisVPN #4'
-  server: 147.90.31.16
-  port: 52014
-  type: vless
-  uuid: 652c1a22-1b2a-42f0-8b01-16de5ca99da3
-  flow: xtls-rprx-vision
-  client-fingerprint: firefox
-  tls: true
-  servername: cloudflare.com
-  skip-cert-verify: true
-  reality-opts:
-    public-key: JUkCK2CiHZ92Em3r49FEwQ8HXflDOnPXYWnrSmDG22s
-    short-id: d4b7e8c1a9f2b3e5
-- name: '🇳🇱 AetrisVPN #2'
-  server: 201.8.64.254
-  port: 443
-  type: vless
-  uuid: cda0862a-0f87-4be9-8ed8-1d0c9e382839
-  tls: true
-  servername: e60833x.nl7.h1clayd.click
-  skip-cert-verify: true
-  reality-opts:
-    public-key: jIRVNEf9SpuWP2nJrAbHGGIUnfzOmwZZlrNGw-Y-O2Q
-    short-id: 2d2598d60447a967
-  client-fingerprint: chrome
-  network: xhttp
-  xhttp-opts:
-    path: /d20896a4ce30
-    host: e60833x.nl7.h1clayd.click
-- name: '🇩🇪 AetrisVPN #5'
   server: 95.155.131.160
   port: 52014
   type: vless
@@ -130,7 +95,7 @@ proxies:
   reality-opts:
     public-key: JUkCK2CiHZ92Em3r49FEwQ8HXflDOnPXYWnrSmDG22s
     short-id: d4b7e8c1a9f2b3e5
-- name: '🇩🇪 AetrisVPN #6'
+- name: '🇩🇪 AetrisVPN #5'
   server: 149.50.214.5
   port: 52014
   type: vless
@@ -143,7 +108,7 @@ proxies:
   reality-opts:
     public-key: JUkCK2CiHZ92Em3r49FEwQ8HXflDOnPXYWnrSmDG22s
     short-id: d4b7e8c1a9f2b3e5
-- name: '🇩🇪 AetrisVPN #7'
+- name: '🇩🇪 AetrisVPN #6'
   server: 178.83.114.115
   port: 52014
   type: vless
@@ -162,9 +127,3 @@ proxies:
   type: ss
   cipher: aes-256-gcm
   password: ZRpgaBeGxtENIXgvhpkZBKz9GnWRS2dYcx9O+a2iwN4=
-- name: '🇪🇺 AetrisVPN-DE #2'
-  server: 145.79.177.201
-  port: 8388
-  type: ss
-  cipher: aes-256-gcm
-  password: itzvpn@321
