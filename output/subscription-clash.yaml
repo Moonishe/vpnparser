@@ -1,11 +1,11 @@
 proxies:
 - name: 🇩🇪 AetrisVPN
-  server: 64.204.147.70
+  server: 68.67.199.25
   port: 52014
   type: vless
   uuid: 652c1a22-1b2a-42f0-8b01-16de5ca99da3
   flow: xtls-rprx-vision
-  client-fingerprint: chrome
+  client-fingerprint: random
   tls: true
   servername: cloudflare.com
   skip-cert-verify: true
@@ -13,13 +13,13 @@ proxies:
     public-key: JUkCK2CiHZ92Em3r49FEwQ8HXflDOnPXYWnrSmDG22s
     short-id: d4b7e8c1a9f2b3e5
 - name: 🇫🇷 AetrisVPN
-  server: 178.92.58.9
+  server: 178.92.58.27
   port: 19999
   type: ss
   cipher: aes-256-gcm
   password: ZRpgaBeGxtENIXgvhpkZBKz9GnWRS2dYcx9O+a2iwN4=
 - name: 🇺🇸 United States, Washington D.C. | [BL]
-  server: 151.242.31.150
+  server: 178.83.209.150
   port: 11371
   type: vmess
   uuid: 5c040f1d-45db-43bd-8d46-e4950e433735
@@ -29,12 +29,12 @@ proxies:
   servername: xmfhlpy.com
   skip-cert-verify: true
 - name: '🇩🇪 AetrisVPN #2'
-  server: 167.17.64.188
+  server: 64.204.147.70
   port: 52014
   type: vless
   uuid: 652c1a22-1b2a-42f0-8b01-16de5ca99da3
   flow: xtls-rprx-vision
-  client-fingerprint: random
+  client-fingerprint: chrome
   tls: true
   servername: cloudflare.com
   skip-cert-verify: true
@@ -52,13 +52,20 @@ proxies:
   servername: xmfhlpy.com
   skip-cert-verify: true
 - name: '🇩🇪 AetrisVPN #3'
-  server: 151.242.31.189
-  port: 19999
-  type: ss
-  cipher: aes-256-gcm
-  password: ZRpgaBeGxtENIXgvhpkZBKz9GnWRS2dYcx9O+a2iwN4=
+  server: 151.242.31.79
+  port: 52014
+  type: vless
+  uuid: 652c1a22-1b2a-42f0-8b01-16de5ca99da3
+  flow: xtls-rprx-vision
+  client-fingerprint: chrome
+  tls: true
+  servername: cloudflare.com
+  skip-cert-verify: true
+  reality-opts:
+    public-key: JUkCK2CiHZ92Em3r49FEwQ8HXflDOnPXYWnrSmDG22s
+    short-id: d4b7e8c1a9f2b3e5
 - name: '🇺🇸 United States, Washington D.C. | [BL] #3'
-  server: 151.242.31.132
+  server: 178.83.209.105
   port: 11371
   type: vmess
   uuid: 5c040f1d-45db-43bd-8d46-e4950e433735
@@ -68,13 +75,20 @@ proxies:
   servername: xmfhlpy.com
   skip-cert-verify: true
 - name: '🇩🇪 AetrisVPN #4'
-  server: 151.242.31.63
-  port: 19999
-  type: ss
-  cipher: aes-256-gcm
-  password: ZRpgaBeGxtENIXgvhpkZBKz9GnWRS2dYcx9O+a2iwN4=
+  server: 81.22.36.7
+  port: 52014
+  type: vless
+  uuid: 652c1a22-1b2a-42f0-8b01-16de5ca99da3
+  flow: xtls-rprx-vision
+  client-fingerprint: chrome
+  tls: true
+  servername: cloudflare.com
+  skip-cert-verify: true
+  reality-opts:
+    public-key: JUkCK2CiHZ92Em3r49FEwQ8HXflDOnPXYWnrSmDG22s
+    short-id: d4b7e8c1a9f2b3e5
 - name: '🇺🇸 United States, Washington D.C. | [BL] #4'
-  server: 151.242.31.186
+  server: 178.83.209.105
   port: 11371
   type: vmess
   uuid: 5c040f1d-45db-43bd-8d46-e4950e433735
@@ -84,13 +98,20 @@ proxies:
   servername: xmfhlpy.com
   skip-cert-verify: true
 - name: '🇩🇪 AetrisVPN #5'
-  server: 151.242.31.72
-  port: 19999
-  type: ss
-  cipher: aes-256-gcm
-  password: ZRpgaBeGxtENIXgvhpkZBKz9GnWRS2dYcx9O+a2iwN4=
+  server: 46.105.222.153
+  port: 8443
+  type: vless
+  uuid: 652c1a22-1b2a-42f0-8b01-16de5ca99da3
+  flow: xtls-rprx-vision
+  client-fingerprint: chrome
+  tls: true
+  servername: adfstat.yandex.ru
+  skip-cert-verify: true
+  reality-opts:
+    public-key: JUkCK2CiHZ92Em3r49FEwQ8HXflDOnPXYWnrSmDG22s
+    short-id: d4b7e8c1a9f2b3e5
 - name: '🇺🇸 United States, Washington D.C. | [BL] #5'
-  server: 178.83.209.105
+  server: 178.83.209.150
   port: 11371
   type: vmess
   uuid: 5c040f1d-45db-43bd-8d46-e4950e433735
@@ -100,13 +121,13 @@ proxies:
   servername: xmfhlpy.com
   skip-cert-verify: true
 - name: '🇩🇪 AetrisVPN #6'
-  server: 151.242.31.45
+  server: 151.242.31.189
   port: 19999
   type: ss
   cipher: aes-256-gcm
   password: ZRpgaBeGxtENIXgvhpkZBKz9GnWRS2dYcx9O+a2iwN4=
 - name: '🇺🇸 United States, Washington D.C. | [BL] #6'
-  server: 178.83.209.105
+  server: 151.242.31.186
   port: 11371
   type: vmess
   uuid: 5c040f1d-45db-43bd-8d46-e4950e433735
@@ -116,13 +137,13 @@ proxies:
   servername: xmfhlpy.com
   skip-cert-verify: true
 - name: '🇩🇪 AetrisVPN #7'
-  server: 151.242.31.18
+  server: 151.242.31.45
   port: 19999
   type: ss
   cipher: aes-256-gcm
   password: ZRpgaBeGxtENIXgvhpkZBKz9GnWRS2dYcx9O+a2iwN4=
 - name: '🇺🇸 United States, Washington D.C. | [BL] #7'
-  server: 178.83.209.150
+  server: 151.242.31.150
   port: 11371
   type: vmess
   uuid: 5c040f1d-45db-43bd-8d46-e4950e433735
@@ -132,13 +153,13 @@ proxies:
   servername: xmfhlpy.com
   skip-cert-verify: true
 - name: '🇩🇪 AetrisVPN #8'
-  server: 151.242.31.153
+  server: 151.242.31.72
   port: 19999
   type: ss
   cipher: aes-256-gcm
   password: ZRpgaBeGxtENIXgvhpkZBKz9GnWRS2dYcx9O+a2iwN4=
 - name: '🇺🇸 United States, Washington D.C. | [BL] #8'
-  server: 178.83.209.150
+  server: 151.242.31.132
   port: 11371
   type: vmess
   uuid: 5c040f1d-45db-43bd-8d46-e4950e433735
@@ -147,3 +168,21 @@ proxies:
   tls: true
   servername: xmfhlpy.com
   skip-cert-verify: true
+- name: '🇩🇪 AetrisVPN #9'
+  server: 151.242.31.18
+  port: 19999
+  type: ss
+  cipher: aes-256-gcm
+  password: ZRpgaBeGxtENIXgvhpkZBKz9GnWRS2dYcx9O+a2iwN4=
+- name: '🇩🇪 AetrisVPN #10'
+  server: 151.242.31.153
+  port: 19999
+  type: ss
+  cipher: aes-256-gcm
+  password: ZRpgaBeGxtENIXgvhpkZBKz9GnWRS2dYcx9O+a2iwN4=
+- name: '🇩🇪 AetrisVPN #11'
+  server: 151.242.31.63
+  port: 19999
+  type: ss
+  cipher: aes-256-gcm
+  password: ZRpgaBeGxtENIXgvhpkZBKz9GnWRS2dYcx9O+a2iwN4=
