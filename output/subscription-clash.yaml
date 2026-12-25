@@ -13,6 +13,60 @@ proxies:
     public-key: JUkCK2CiHZ92Em3r49FEwQ8HXflDOnPXYWnrSmDG22s
     short-id: d4b7e8c1a9f2b3e5
 - name: 🇫🇷 AetrisVPN
+  server: 167.17.64.218
+  port: 8443
+  type: vless
+  uuid: 652c1a22-1b2a-42f0-8b01-16de5ca99da3
+  flow: xtls-rprx-vision
+  client-fingerprint: random
+  tls: true
+  servername: adfstat.yandex.ru
+  skip-cert-verify: true
+  reality-opts:
+    public-key: JUkCK2CiHZ92Em3r49FEwQ8HXflDOnPXYWnrSmDG22s
+    short-id: d4b7e8c1a9f2b3e5
+- name: 🇪🇺 AetrisVPN-NL
+  server: 217.217.212.51
+  port: 11371
+  type: vmess
+  uuid: 5c040f1d-45db-43bd-8d46-e4950e433735
+  alterId: 0
+  cipher: auto
+  tls: true
+  servername: xmfhlpy.com
+  skip-cert-verify: true
+- name: 🇧🇩 Bangladesh | [*CIDR]-RU
+  server: 109.69.20.151
+  port: 19456
+  type: vless
+  uuid: c7e6ab00-89dd-48b5-acf0-759eb3ade519
+  client-fingerprint: chrome
+  tls: true
+  servername: 109.69.20.151
+  skip-cert-verify: true
+  reality-opts:
+    public-key: tC1GePGHrAIo9QMKCNXOvfqLe0Be74pZ8NAHIkZ8KR8
+    short-id: 01aab7b64049fae9
+  network: xhttp
+  xhttp-opts:
+    path: /vectra-xhttp-test
+- name: 🇺🇸 United States, Washington D.C. | [BL]
+  server: 178.83.209.105
+  port: 11371
+  type: vmess
+  uuid: 5c040f1d-45db-43bd-8d46-e4950e433735
+  alterId: 0
+  cipher: auto
+  tls: true
+  servername: xmfhlpy.com
+  skip-cert-verify: true
+- name: '🇩🇪 AetrisVPN #2'
+  server: 151.242.31.36
+  port: 19999
+  type: ss
+  cipher: aes-256-gcm
+  password: ZRpgaBeGxtENIXgvhpkZBKz9GnWRS2dYcx9O+a2iwN4=
+- name: '🇫🇷 AetrisVPN #2'
   server: 172.99.189.87
   port: 8443
   type: vless
@@ -31,7 +85,7 @@ proxies:
   type: ss
   cipher: chacha20-ietf-poly1305
   password: k1dBOmOB4oqi7Ump37a1bQ
-- name: 🇧🇩 Bangladesh | [*CIDR]
+- name: '🇧🇩 Bangladesh | [*CIDR]-RU #2'
   server: 5.35.93.204
   port: 19454
   type: vless
@@ -43,37 +97,8 @@ proxies:
   reality-opts:
     public-key: tC1GePGHrAIo9QMKCNXOvfqLe0Be74pZ8NAHIkZ8KR8
     short-id: 01aab7b64049fae9
-- name: 🇺🇸 United States, Los Angeles | [BL]
-  server: 68.67.199.44
-  port: 1270
-  type: vmess
-  uuid: 5c040f1d-45db-43bd-8d46-e4950e433735
-  alterId: 0
-  cipher: auto
-  tls: true
-  servername: xmfhlpy.com
-  skip-cert-verify: true
-- name: '🇩🇪 AetrisVPN #2'
-  server: 151.242.31.63
-  port: 19999
-  type: ss
-  cipher: aes-256-gcm
-  password: ZRpgaBeGxtENIXgvhpkZBKz9GnWRS2dYcx9O+a2iwN4=
-- name: '🇫🇷 AetrisVPN #2'
-  server: 167.17.64.218
-  port: 8443
-  type: vless
-  uuid: 652c1a22-1b2a-42f0-8b01-16de5ca99da3
-  flow: xtls-rprx-vision
-  client-fingerprint: random
-  tls: true
-  servername: adfstat.yandex.ru
-  skip-cert-verify: true
-  reality-opts:
-    public-key: JUkCK2CiHZ92Em3r49FEwQ8HXflDOnPXYWnrSmDG22s
-    short-id: d4b7e8c1a9f2b3e5
-- name: 🇪🇺 AetrisVPN
-  server: 217.217.212.51
+- name: '🇺🇸 United States, Washington D.C. | [BL] #2'
+  server: 151.242.31.186
   port: 11371
   type: vmess
   uuid: 5c040f1d-45db-43bd-8d46-e4950e433735
@@ -82,110 +107,45 @@ proxies:
   tls: true
   servername: xmfhlpy.com
   skip-cert-verify: true
-- name: 🇱🇻 Latvia | [*CIDR]
-  server: 5.35.93.204
-  port: 2083
-  type: vless
-  uuid: c7e6ab00-89dd-48b5-acf0-759eb3ade519
-  client-fingerprint: safari
-  tls: true
-  servername: 5.35.93.204
-  skip-cert-verify: true
-  reality-opts:
-    public-key: SM18XQnz_rj9IKlheoC2SeE2lEQuKqu_WsB_AdqnriU
-    short-id: 996b844e6f02506a
-  network: xhttp
-  xhttp-opts:
-    path: /vectra-xhttp-test
 - name: '🇩🇪 AetrisVPN #3'
-  server: 151.242.31.36
+  server: 95.155.131.144
   port: 19999
   type: ss
   cipher: aes-256-gcm
   password: ZRpgaBeGxtENIXgvhpkZBKz9GnWRS2dYcx9O+a2iwN4=
-- name: '🇫🇷 AetrisVPN #3'
-  server: 167.17.64.122
-  port: 8443
-  type: vless
-  uuid: 652c1a22-1b2a-42f0-8b01-16de5ca99da3
-  flow: xtls-rprx-vision
-  client-fingerprint: random
-  tls: true
-  servername: adfstat.yandex.ru
-  skip-cert-verify: true
-  reality-opts:
-    public-key: JUkCK2CiHZ92Em3r49FEwQ8HXflDOnPXYWnrSmDG22s
-    short-id: d4b7e8c1a9f2b3e5
-- name: 🇪🇪 Estonia | [*CIDR]
-  server: 109.69.20.151
+- name: 🇪🇪 Estonia | [*CIDR]-RU
+  server: 5.35.93.204
   port: 19463
   type: vless
   uuid: c7e6ab00-89dd-48b5-acf0-759eb3ade519
   flow: xtls-rprx-vision
-  client-fingerprint: safari
+  client-fingerprint: chrome
   tls: true
   skip-cert-verify: true
   reality-opts:
     public-key: O56yIoApcXd9LP_J-pdpCB4wjA-Bs72lCdo-3IciGG8
     short-id: 020709fcf2a06031
 - name: '🇩🇪 AetrisVPN #4'
-  server: 95.155.131.144
+  server: 151.242.31.63
   port: 19999
   type: ss
   cipher: aes-256-gcm
   password: ZRpgaBeGxtENIXgvhpkZBKz9GnWRS2dYcx9O+a2iwN4=
-- name: 🇫🇷 France | [*CIDR]
+- name: '🇧🇩 Bangladesh | [*CIDR]-RU #3'
   server: 109.69.20.151
-  port: 19457
+  port: 19456
   type: vless
   uuid: c7e6ab00-89dd-48b5-acf0-759eb3ade519
-  flow: xtls-rprx-vision
-  client-fingerprint: chrome
+  client-fingerprint: safari
   tls: true
+  servername: 109.69.20.151
   skip-cert-verify: true
   reality-opts:
-    public-key: tTrD3NPf57eDH6IExYorVODefZ_hMXn_kDLSqgQ0cBw
+    public-key: tC1GePGHrAIo9QMKCNXOvfqLe0Be74pZ8NAHIkZ8KR8
     short-id: 01aab7b64049fae9
-- name: '🇪🇪 Estonia | [*CIDR] #2'
-  server: 5.35.93.204
-  port: 19465
-  type: vless
-  uuid: c7e6ab00-89dd-48b5-acf0-759eb3ade519
-  client-fingerprint: chrome
-  tls: true
-  servername: 5.35.93.204
-  skip-cert-verify: true
-  reality-opts:
-    public-key: O56yIoApcXd9LP_J-pdpCB4wjA-Bs72lCdo-3IciGG8
-    short-id: 020709fcf2a06031
   network: xhttp
   xhttp-opts:
     path: /vectra-xhttp-test
-- name: '🇩🇪 AetrisVPN #5'
-  server: 68.67.199.79
-  port: 52014
-  type: vless
-  uuid: 652c1a22-1b2a-42f0-8b01-16de5ca99da3
-  flow: xtls-rprx-vision
-  client-fingerprint: random
-  tls: true
-  servername: cloudflare.com
-  skip-cert-verify: true
-  reality-opts:
-    public-key: JUkCK2CiHZ92Em3r49FEwQ8HXflDOnPXYWnrSmDG22s
-    short-id: d4b7e8c1a9f2b3e5
-- name: '🇱🇻 Latvia | [*CIDR] #2'
-  server: 5.35.93.204
-  port: 2053
-  type: vless
-  uuid: c7e6ab00-89dd-48b5-acf0-759eb3ade519
-  flow: xtls-rprx-vision
-  client-fingerprint: chrome
-  tls: true
-  skip-cert-verify: true
-  reality-opts:
-    public-key: SM18XQnz_rj9IKlheoC2SeE2lEQuKqu_WsB_AdqnriU
-    short-id: 996b844e6f02506a
 - name: 🇩🇪 Germany | [*CIDR]
   server: 109.69.20.151
   port: 19452
@@ -198,21 +158,18 @@ proxies:
   reality-opts:
     public-key: PrSnUOm8z4-atpONH3s55K4dXfwCIIeQWfnXBYmcPgw
     short-id: 01aab7b64049fae9
-- name: '🇱🇻 Latvia | [*CIDR] #3'
-  server: 5.35.93.204
-  port: 2083
+- name: '🇧🇩 Bangladesh | [*CIDR]-RU #4'
+  server: 109.69.20.151
+  port: 19454
   type: vless
   uuid: c7e6ab00-89dd-48b5-acf0-759eb3ade519
-  client-fingerprint: chrome
+  flow: xtls-rprx-vision
+  client-fingerprint: firefox
   tls: true
-  servername: 5.35.93.204
   skip-cert-verify: true
   reality-opts:
-    public-key: SM18XQnz_rj9IKlheoC2SeE2lEQuKqu_WsB_AdqnriU
-    short-id: 996b844e6f02506a
-  network: xhttp
-  xhttp-opts:
-    path: /vectra-xhttp-test
+    public-key: tC1GePGHrAIo9QMKCNXOvfqLe0Be74pZ8NAHIkZ8KR8
+    short-id: 01aab7b64049fae9
 - name: '🇩🇪 Germany | [*CIDR] #2'
   server: 109.69.20.151
   port: 19452
@@ -225,102 +182,3 @@ proxies:
   reality-opts:
     public-key: PrSnUOm8z4-atpONH3s55K4dXfwCIIeQWfnXBYmcPgw
     short-id: 01aab7b64049fae9
-- name: '🇪🇪 Estonia | [*CIDR] #3'
-  server: 109.69.20.151
-  port: 19465
-  type: vless
-  uuid: c7e6ab00-89dd-48b5-acf0-759eb3ade519
-  client-fingerprint: chrome
-  tls: true
-  servername: 109.69.20.151
-  skip-cert-verify: true
-  reality-opts:
-    public-key: O56yIoApcXd9LP_J-pdpCB4wjA-Bs72lCdo-3IciGG8
-    short-id: 020709fcf2a06031
-  network: xhttp
-  xhttp-opts:
-    path: /vectra-xhttp-test
-- name: '🇧🇩 Bangladesh | [*CIDR] #2'
-  server: 5.35.93.204
-  port: 19455
-  type: vless
-  uuid: c7e6ab00-89dd-48b5-acf0-759eb3ade519
-  client-fingerprint: firefox
-  tls: true
-  servername: autobalancer.google.com
-  skip-cert-verify: true
-  reality-opts:
-    public-key: pXupwNF4jioplGhCmo_RalPC1K0m5d4w-AUtKMbG9Vk
-    short-id: f4f932917cebad9f
-  network: grpc
-  grpc-opts:
-    grpc-service-name: VectraAuto
-- name: '🇧🇩 Bangladesh | [*CIDR] #3'
-  server: 109.69.20.151
-  port: 19455
-  type: vless
-  uuid: c7e6ab00-89dd-48b5-acf0-759eb3ade519
-  client-fingerprint: firefox
-  tls: true
-  servername: autobalancer.google.com
-  skip-cert-verify: true
-  reality-opts:
-    public-key: pXupwNF4jioplGhCmo_RalPC1K0m5d4w-AUtKMbG9Vk
-    short-id: f4f932917cebad9f
-  network: grpc
-  grpc-opts:
-    grpc-service-name: VectraAuto
-- name: '🇧🇩 Bangladesh | [*CIDR] #4'
-  server: 109.69.20.151
-  port: 19454
-  type: vless
-  uuid: c7e6ab00-89dd-48b5-acf0-759eb3ade519
-  flow: xtls-rprx-vision
-  client-fingerprint: firefox
-  tls: true
-  skip-cert-verify: true
-  reality-opts:
-    public-key: tC1GePGHrAIo9QMKCNXOvfqLe0Be74pZ8NAHIkZ8KR8
-    short-id: 01aab7b64049fae9
-- name: '🇪🇪 Estonia | [*CIDR] #4'
-  server: 5.35.93.204
-  port: 19463
-  type: vless
-  uuid: c7e6ab00-89dd-48b5-acf0-759eb3ade519
-  flow: xtls-rprx-vision
-  client-fingerprint: chrome
-  tls: true
-  skip-cert-verify: true
-  reality-opts:
-    public-key: O56yIoApcXd9LP_J-pdpCB4wjA-Bs72lCdo-3IciGG8
-    short-id: 020709fcf2a06031
-- name: '🇧🇩 Bangladesh | [*CIDR] #5'
-  server: 109.69.20.151
-  port: 19456
-  type: vless
-  uuid: c7e6ab00-89dd-48b5-acf0-759eb3ade519
-  client-fingerprint: safari
-  tls: true
-  servername: 109.69.20.151
-  skip-cert-verify: true
-  reality-opts:
-    public-key: tC1GePGHrAIo9QMKCNXOvfqLe0Be74pZ8NAHIkZ8KR8
-    short-id: 01aab7b64049fae9
-  network: xhttp
-  xhttp-opts:
-    path: /vectra-xhttp-test
-- name: '🇧🇩 Bangladesh | [*CIDR] #6'
-  server: 109.69.20.151
-  port: 19456
-  type: vless
-  uuid: c7e6ab00-89dd-48b5-acf0-759eb3ade519
-  client-fingerprint: chrome
-  tls: true
-  servername: 109.69.20.151
-  skip-cert-verify: true
-  reality-opts:
-    public-key: tC1GePGHrAIo9QMKCNXOvfqLe0Be74pZ8NAHIkZ8KR8
-    short-id: 01aab7b64049fae9
-  network: xhttp
-  xhttp-opts:
-    path: /vectra-xhttp-test
