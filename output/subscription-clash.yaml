@@ -1,6 +1,41 @@
 proxies:
 - name: 🇩🇪 AetrisVPN
-  server: 157.254.251.7
+  server: 38.107.226.141
+  port: 52014
+  type: vless
+  uuid: 652c1a22-1b2a-42f0-8b01-16de5ca99da3
+  flow: xtls-rprx-vision
+  client-fingerprint: chrome
+  tls: true
+  servername: cloudflare.com
+  skip-cert-verify: true
+  reality-opts:
+    public-key: JUkCK2CiHZ92Em3r49FEwQ8HXflDOnPXYWnrSmDG22s
+    short-id: d4b7e8c1a9f2b3e5
+- name: 🇫🇷 AetrisVPN
+  server: 54.36.209.221
+  port: 22
+  type: ss
+  cipher: chacha20-ietf-poly1305
+  password: rvwD6ST56X0IqCVxinkkz7
+- name: 🇳🇱 AetrisVPN
+  server: 82.38.31.200
+  port: 8080
+  type: ss
+  cipher: chacha20-ietf-poly1305
+  password: k1dBOmOB4oqi7Ump37a1bQ
+- name: 🇺🇸 United States, Washington D.C. | [BL]
+  server: 151.242.31.186
+  port: 11371
+  type: vmess
+  uuid: 5c040f1d-45db-43bd-8d46-e4950e433735
+  alterId: 0
+  cipher: auto
+  tls: true
+  servername: xmfhlpy.com
+  skip-cert-verify: true
+- name: '🇩🇪 AetrisVPN #2'
+  server: 167.88.61.95
   port: 52014
   type: vless
   uuid: 652c1a22-1b2a-42f0-8b01-16de5ca99da3
@@ -12,33 +47,19 @@ proxies:
   reality-opts:
     public-key: JUkCK2CiHZ92Em3r49FEwQ8HXflDOnPXYWnrSmDG22s
     short-id: d4b7e8c1a9f2b3e5
-- name: 🇫🇮 Finland | 🌐 | [*CIDR]
-  server: ss.u1.1tut1.click
-  port: 443
-  type: vless
-  uuid: 751e6033-f34a-4bb5-9319-ec74896fdceb
-  client-fingerprint: ios
-  tls: true
-  servername: id.vk.com
-  skip-cert-verify: true
-  reality-opts:
-    public-key: SbVKOEMjK0sIlbwg4akyBg5mL5KZwwB-ed4eEE7YnRc
-  network: grpc
-  grpc-opts:
-    grpc-service-name: vless-grpc-reality
-- name: 🇫🇷 AetrisVPN
-  server: 167.17.64.89
+- name: '🇫🇷 AetrisVPN #2'
+  server: 95.215.201.9
   port: 19999
   type: ss
   cipher: aes-256-gcm
   password: ZRpgaBeGxtENIXgvhpkZBKz9GnWRS2dYcx9O+a2iwN4=
-- name: 🇳🇱 AetrisVPN
-  server: 82.38.31.200
+- name: '🇳🇱 AetrisVPN #2'
+  server: 82.38.31.198
   port: 8080
   type: ss
   cipher: chacha20-ietf-poly1305
   password: k1dBOmOB4oqi7Ump37a1bQ
-- name: '🇩🇪 AetrisVPN #2'
+- name: '🇩🇪 AetrisVPN #3'
   server: 68.67.199.160
   port: 52014
   type: vless
@@ -51,34 +72,20 @@ proxies:
   reality-opts:
     public-key: JUkCK2CiHZ92Em3r49FEwQ8HXflDOnPXYWnrSmDG22s
     short-id: d4b7e8c1a9f2b3e5
-- name: '🇫🇮 Finland | 🌐 | [*CIDR] #2'
-  server: ss.u1.1tut1.click
-  port: 443
-  type: vless
-  uuid: 751e6033-f34a-4bb5-9319-ec74896fdceb
-  client-fingerprint: chrome
-  tls: true
-  servername: id.vk.com
-  skip-cert-verify: true
-  reality-opts:
-    public-key: SbVKOEMjK0sIlbwg4akyBg5mL5KZwwB-ed4eEE7YnRc
-  network: grpc
-  grpc-opts:
-    grpc-service-name: vless-grpc-reality
-- name: '🇫🇷 AetrisVPN #2'
-  server: 172.99.189.26
+- name: '🇫🇷 AetrisVPN #3'
+  server: 57.128.141.208
   port: 19999
   type: ss
   cipher: aes-256-gcm
   password: ZRpgaBeGxtENIXgvhpkZBKz9GnWRS2dYcx9O+a2iwN4=
-- name: '🇳🇱 AetrisVPN #2'
+- name: '🇳🇱 AetrisVPN #3'
   server: 89.222.112.197
   port: 19999
   type: ss
   cipher: aes-256-gcm
   password: ZRpgaBeGxtENIXgvhpkZBKz9GnWRS2dYcx9O+a2iwN4=
-- name: '🇩🇪 AetrisVPN #3'
-  server: 178.83.209.106
+- name: '🇩🇪 AetrisVPN #4'
+  server: 157.254.251.7
   port: 52014
   type: vless
   uuid: 652c1a22-1b2a-42f0-8b01-16de5ca99da3
@@ -90,54 +97,8 @@ proxies:
   reality-opts:
     public-key: JUkCK2CiHZ92Em3r49FEwQ8HXflDOnPXYWnrSmDG22s
     short-id: d4b7e8c1a9f2b3e5
-- name: '🇫🇮 Finland | 🌐 | [*CIDR] #3'
-  server: ss.u1.1tut1.click
-  port: 443
-  type: vless
-  uuid: 751e6033-f34a-4bb5-9319-ec74896fdceb
-  client-fingerprint: safari
-  tls: true
-  servername: id.vk.com
-  skip-cert-verify: true
-  reality-opts:
-    public-key: SbVKOEMjK0sIlbwg4akyBg5mL5KZwwB-ed4eEE7YnRc
-  network: grpc
-  grpc-opts:
-    grpc-service-name: vless-grpc-reality
-- name: '🇫🇷 AetrisVPN #3'
-  server: 158.173.142.209
-  port: 19999
-  type: ss
-  cipher: aes-256-gcm
-  password: ZRpgaBeGxtENIXgvhpkZBKz9GnWRS2dYcx9O+a2iwN4=
-- name: '🇳🇱 AetrisVPN #3'
-  server: 82.38.31.198
-  port: 8080
-  type: ss
-  cipher: chacha20-ietf-poly1305
-  password: k1dBOmOB4oqi7Ump37a1bQ
-- name: '🇩🇪 AetrisVPN #4'
-  server: 216.106.182.141
-  port: 19999
-  type: ss
-  cipher: aes-256-gcm
-  password: ZRpgaBeGxtENIXgvhpkZBKz9GnWRS2dYcx9O+a2iwN4=
-- name: '🇫🇮 Finland | 🌐 | [*CIDR] #4'
-  server: ss.u1.1tut1.click
-  port: 443
-  type: vless
-  uuid: 751e6033-f34a-4bb5-9319-ec74896fdceb
-  client-fingerprint: qq
-  tls: true
-  servername: id.vk.com
-  skip-cert-verify: true
-  reality-opts:
-    public-key: SbVKOEMjK0sIlbwg4akyBg5mL5KZwwB-ed4eEE7YnRc
-  network: grpc
-  grpc-opts:
-    grpc-service-name: vless-grpc-reality
 - name: '🇫🇷 AetrisVPN #4'
-  server: 172.99.189.60
+  server: 57.128.184.79
   port: 19999
   type: ss
   cipher: aes-256-gcm
@@ -149,17 +110,24 @@ proxies:
   cipher: aes-256-gcm
   password: ZRpgaBeGxtENIXgvhpkZBKz9GnWRS2dYcx9O+a2iwN4=
 - name: '🇩🇪 AetrisVPN #5'
-  server: 82.153.62.99
+  server: 76.9.109.34
+  port: 52014
+  type: vless
+  uuid: 652c1a22-1b2a-42f0-8b01-16de5ca99da3
+  flow: xtls-rprx-vision
+  client-fingerprint: random
+  tls: true
+  servername: cloudflare.com
+  skip-cert-verify: true
+  reality-opts:
+    public-key: JUkCK2CiHZ92Em3r49FEwQ8HXflDOnPXYWnrSmDG22s
+    short-id: d4b7e8c1a9f2b3e5
+- name: '🇫🇷 AetrisVPN #5'
+  server: 167.17.64.132
   port: 19999
   type: ss
   cipher: aes-256-gcm
   password: ZRpgaBeGxtENIXgvhpkZBKz9GnWRS2dYcx9O+a2iwN4=
-- name: '🇫🇷 AetrisVPN #5'
-  server: 54.36.209.221
-  port: 22
-  type: ss
-  cipher: chacha20-ietf-poly1305
-  password: rvwD6ST56X0IqCVxinkkz7
 - name: '🇳🇱 AetrisVPN #5'
   server: 79.182.39.135
   port: 443
@@ -176,63 +144,6 @@ proxies:
   grpc-opts:
     grpc-service-name: 5b79e8a94241
 - name: '🇩🇪 AetrisVPN #6'
-  server: 167.88.61.95
-  port: 52014
-  type: vless
-  uuid: 652c1a22-1b2a-42f0-8b01-16de5ca99da3
-  flow: xtls-rprx-vision
-  client-fingerprint: random
-  tls: true
-  servername: cloudflare.com
-  skip-cert-verify: true
-  reality-opts:
-    public-key: JUkCK2CiHZ92Em3r49FEwQ8HXflDOnPXYWnrSmDG22s
-    short-id: d4b7e8c1a9f2b3e5
-- name: '🇫🇷 AetrisVPN #6'
-  server: 95.215.201.9
-  port: 19999
-  type: ss
-  cipher: aes-256-gcm
-  password: ZRpgaBeGxtENIXgvhpkZBKz9GnWRS2dYcx9O+a2iwN4=
-- name: '🇩🇪 AetrisVPN #7'
-  server: 38.107.226.141
-  port: 52014
-  type: vless
-  uuid: 652c1a22-1b2a-42f0-8b01-16de5ca99da3
-  flow: xtls-rprx-vision
-  client-fingerprint: chrome
-  tls: true
-  servername: cloudflare.com
-  skip-cert-verify: true
-  reality-opts:
-    public-key: JUkCK2CiHZ92Em3r49FEwQ8HXflDOnPXYWnrSmDG22s
-    short-id: d4b7e8c1a9f2b3e5
-- name: '🇫🇷 AetrisVPN #7'
-  server: 57.128.141.208
-  port: 19999
-  type: ss
-  cipher: aes-256-gcm
-  password: ZRpgaBeGxtENIXgvhpkZBKz9GnWRS2dYcx9O+a2iwN4=
-- name: '🇩🇪 AetrisVPN #8'
-  server: 76.9.109.34
-  port: 52014
-  type: vless
-  uuid: 652c1a22-1b2a-42f0-8b01-16de5ca99da3
-  flow: xtls-rprx-vision
-  client-fingerprint: random
-  tls: true
-  servername: cloudflare.com
-  skip-cert-verify: true
-  reality-opts:
-    public-key: JUkCK2CiHZ92Em3r49FEwQ8HXflDOnPXYWnrSmDG22s
-    short-id: d4b7e8c1a9f2b3e5
-- name: '🇫🇷 AetrisVPN #8'
-  server: 57.128.184.79
-  port: 19999
-  type: ss
-  cipher: aes-256-gcm
-  password: ZRpgaBeGxtENIXgvhpkZBKz9GnWRS2dYcx9O+a2iwN4=
-- name: '🇩🇪 AetrisVPN #9'
   server: 45.86.49.16
   port: 52014
   type: vless
@@ -245,32 +156,13 @@ proxies:
   reality-opts:
     public-key: JUkCK2CiHZ92Em3r49FEwQ8HXflDOnPXYWnrSmDG22s
     short-id: d4b7e8c1a9f2b3e5
-- name: '🇫🇷 AetrisVPN #9'
-  server: 172.99.189.212
+- name: '🇫🇷 AetrisVPN #6'
+  server: 167.17.64.89
   port: 19999
   type: ss
   cipher: aes-256-gcm
   password: ZRpgaBeGxtENIXgvhpkZBKz9GnWRS2dYcx9O+a2iwN4=
-- name: '🇩🇪 AetrisVPN #10'
-  server: 64.204.147.25
-  port: 52014
-  type: vless
-  uuid: 652c1a22-1b2a-42f0-8b01-16de5ca99da3
-  flow: xtls-rprx-vision
-  client-fingerprint: random
-  tls: true
-  servername: cloudflare.com
-  skip-cert-verify: true
-  reality-opts:
-    public-key: JUkCK2CiHZ92Em3r49FEwQ8HXflDOnPXYWnrSmDG22s
-    short-id: d4b7e8c1a9f2b3e5
-- name: '🇫🇷 AetrisVPN #10'
-  server: 172.99.189.98
-  port: 19999
-  type: ss
-  cipher: aes-256-gcm
-  password: ZRpgaBeGxtENIXgvhpkZBKz9GnWRS2dYcx9O+a2iwN4=
-- name: '🇩🇪 AetrisVPN #11'
+- name: '🇩🇪 AetrisVPN #7'
   server: 62.41.37.7
   port: 52014
   type: vless
@@ -283,32 +175,13 @@ proxies:
   reality-opts:
     public-key: JUkCK2CiHZ92Em3r49FEwQ8HXflDOnPXYWnrSmDG22s
     short-id: d4b7e8c1a9f2b3e5
-- name: '🇫🇷 AetrisVPN #11'
-  server: 172.99.189.37
+- name: '🇫🇷 AetrisVPN #7'
+  server: 141.94.154.95
   port: 19999
   type: ss
   cipher: aes-256-gcm
   password: ZRpgaBeGxtENIXgvhpkZBKz9GnWRS2dYcx9O+a2iwN4=
-- name: '🇩🇪 AetrisVPN #12'
-  server: 162.19.82.57
-  port: 52014
-  type: vless
-  uuid: 652c1a22-1b2a-42f0-8b01-16de5ca99da3
-  flow: xtls-rprx-vision
-  tls: true
-  servername: cloudflare.com
-  skip-cert-verify: true
-  reality-opts:
-    public-key: JUkCK2CiHZ92Em3r49FEwQ8HXflDOnPXYWnrSmDG22s
-    short-id: d4b7e8c1a9f2b3e5
-  client-fingerprint: chrome
-- name: '🇫🇷 AetrisVPN #12'
-  server: 57.128.117.185
-  port: 19999
-  type: ss
-  cipher: aes-256-gcm
-  password: ZRpgaBeGxtENIXgvhpkZBKz9GnWRS2dYcx9O+a2iwN4=
-- name: '🇩🇪 AetrisVPN #13'
+- name: '🇩🇪 AetrisVPN #8'
   server: 147.90.31.25
   port: 52014
   type: vless
@@ -321,8 +194,89 @@ proxies:
   reality-opts:
     public-key: JUkCK2CiHZ92Em3r49FEwQ8HXflDOnPXYWnrSmDG22s
     short-id: d4b7e8c1a9f2b3e5
+- name: '🇫🇷 AetrisVPN #8'
+  server: 172.99.189.214
+  port: 19999
+  type: ss
+  cipher: aes-256-gcm
+  password: ZRpgaBeGxtENIXgvhpkZBKz9GnWRS2dYcx9O+a2iwN4=
+- name: '🇩🇪 AetrisVPN #9'
+  server: 162.19.82.57
+  port: 52014
+  type: vless
+  uuid: 652c1a22-1b2a-42f0-8b01-16de5ca99da3
+  flow: xtls-rprx-vision
+  tls: true
+  servername: cloudflare.com
+  skip-cert-verify: true
+  reality-opts:
+    public-key: JUkCK2CiHZ92Em3r49FEwQ8HXflDOnPXYWnrSmDG22s
+    short-id: d4b7e8c1a9f2b3e5
+  client-fingerprint: chrome
+- name: '🇫🇷 AetrisVPN #9'
+  server: 167.17.64.137
+  port: 19999
+  type: ss
+  cipher: aes-256-gcm
+  password: ZRpgaBeGxtENIXgvhpkZBKz9GnWRS2dYcx9O+a2iwN4=
+- name: '🇩🇪 AetrisVPN #10'
+  server: 178.83.209.106
+  port: 52014
+  type: vless
+  uuid: 652c1a22-1b2a-42f0-8b01-16de5ca99da3
+  flow: xtls-rprx-vision
+  client-fingerprint: random
+  tls: true
+  servername: cloudflare.com
+  skip-cert-verify: true
+  reality-opts:
+    public-key: JUkCK2CiHZ92Em3r49FEwQ8HXflDOnPXYWnrSmDG22s
+    short-id: d4b7e8c1a9f2b3e5
+- name: '🇫🇷 AetrisVPN #10'
+  server: 38.109.228.106
+  port: 19999
+  type: ss
+  cipher: aes-256-gcm
+  password: ZRpgaBeGxtENIXgvhpkZBKz9GnWRS2dYcx9O+a2iwN4=
+- name: '🇩🇪 AetrisVPN #11'
+  server: 64.204.147.25
+  port: 52014
+  type: vless
+  uuid: 652c1a22-1b2a-42f0-8b01-16de5ca99da3
+  flow: xtls-rprx-vision
+  client-fingerprint: random
+  tls: true
+  servername: cloudflare.com
+  skip-cert-verify: true
+  reality-opts:
+    public-key: JUkCK2CiHZ92Em3r49FEwQ8HXflDOnPXYWnrSmDG22s
+    short-id: d4b7e8c1a9f2b3e5
+- name: '🇫🇷 AetrisVPN #11'
+  server: 172.99.189.98
+  port: 19999
+  type: ss
+  cipher: aes-256-gcm
+  password: ZRpgaBeGxtENIXgvhpkZBKz9GnWRS2dYcx9O+a2iwN4=
+- name: '🇩🇪 AetrisVPN #12'
+  server: 216.106.182.141
+  port: 19999
+  type: ss
+  cipher: aes-256-gcm
+  password: ZRpgaBeGxtENIXgvhpkZBKz9GnWRS2dYcx9O+a2iwN4=
+- name: '🇫🇷 AetrisVPN #12'
+  server: 172.99.189.7
+  port: 19999
+  type: ss
+  cipher: aes-256-gcm
+  password: ZRpgaBeGxtENIXgvhpkZBKz9GnWRS2dYcx9O+a2iwN4=
+- name: '🇩🇪 AetrisVPN #13'
+  server: 82.153.62.99
+  port: 19999
+  type: ss
+  cipher: aes-256-gcm
+  password: ZRpgaBeGxtENIXgvhpkZBKz9GnWRS2dYcx9O+a2iwN4=
 - name: '🇫🇷 AetrisVPN #13'
-  server: 141.94.154.95
+  server: 172.99.189.199
   port: 19999
   type: ss
   cipher: aes-256-gcm
@@ -338,37 +292,37 @@ proxies:
   servername: de11.hagrid-connected.com
   skip-cert-verify: true
 - name: '🇫🇷 AetrisVPN #14'
-  server: 172.99.189.7
+  server: 172.99.189.37
   port: 19999
   type: ss
   cipher: aes-256-gcm
   password: ZRpgaBeGxtENIXgvhpkZBKz9GnWRS2dYcx9O+a2iwN4=
 - name: '🇫🇷 AetrisVPN #15'
-  server: 172.99.189.214
+  server: 172.99.189.26
   port: 19999
   type: ss
   cipher: aes-256-gcm
   password: ZRpgaBeGxtENIXgvhpkZBKz9GnWRS2dYcx9O+a2iwN4=
 - name: '🇫🇷 AetrisVPN #16'
-  server: 172.99.189.199
+  server: 57.128.117.185
   port: 19999
   type: ss
   cipher: aes-256-gcm
   password: ZRpgaBeGxtENIXgvhpkZBKz9GnWRS2dYcx9O+a2iwN4=
 - name: '🇫🇷 AetrisVPN #17'
-  server: 167.17.64.137
+  server: 172.99.189.60
   port: 19999
   type: ss
   cipher: aes-256-gcm
   password: ZRpgaBeGxtENIXgvhpkZBKz9GnWRS2dYcx9O+a2iwN4=
 - name: '🇫🇷 AetrisVPN #18'
-  server: 167.17.64.132
+  server: 172.99.189.212
   port: 19999
   type: ss
   cipher: aes-256-gcm
   password: ZRpgaBeGxtENIXgvhpkZBKz9GnWRS2dYcx9O+a2iwN4=
 - name: '🇫🇷 AetrisVPN #19'
-  server: 38.109.228.106
+  server: 158.173.142.209
   port: 19999
   type: ss
   cipher: aes-256-gcm
