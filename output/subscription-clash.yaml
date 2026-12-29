@@ -6,7 +6,7 @@ proxies:
   cipher: chacha20-ietf-poly1305
   password: NcAXc0UZI6yQJE1p8QmOv8
 - name: 🇫🇷 AetrisVPN
-  server: 167.17.64.2
+  server: 46.105.222.154
   port: 19999
   type: ss
   cipher: aes-256-gcm
@@ -22,7 +22,7 @@ proxies:
   servername: xmfhlpy.com
   skip-cert-verify: true
 - name: 🇺🇸 United States, Washington D.C. | [BL]
-  server: 178.83.209.150
+  server: 178.83.209.105
   port: 11371
   type: vmess
   uuid: 5c040f1d-45db-43bd-8d46-e4950e433735
@@ -45,46 +45,18 @@ proxies:
     public-key: JUkCK2CiHZ92Em3r49FEwQ8HXflDOnPXYWnrSmDG22s
     short-id: d4b7e8c1a9f2b3e5
 - name: 🇪🇺 AetrisVPN-FR
-  server: 172.99.189.36
+  server: 38.109.228.65
   port: 19999
   type: ss
   cipher: aes-256-gcm
   password: ZRpgaBeGxtENIXgvhpkZBKz9GnWRS2dYcx9O+a2iwN4=
 - name: 🇪🇺 AetrisVPN-NL
-  server: 82.38.31.61
-  port: 8080
-  type: ss
-  cipher: chacha20-ietf-poly1305
-  password: oZIoA69Q8yhcQV8ka3Pa3A
-- name: '🇺🇸 United States, Washington D.C. | [BL] #2'
-  server: 178.83.209.150
-  port: 11371
-  type: vmess
-  uuid: 5c040f1d-45db-43bd-8d46-e4950e433735
-  alterId: 0
-  cipher: auto
-  tls: true
-  servername: xmfhlpy.com
-  skip-cert-verify: true
-- name: '🇩🇪 AetrisVPN #3'
-  server: 151.242.31.135
-  port: 19999
-  type: ss
-  cipher: aes-256-gcm
-  password: ZRpgaBeGxtENIXgvhpkZBKz9GnWRS2dYcx9O+a2iwN4=
-- name: '🇪🇺 AetrisVPN-FR #2'
-  server: 162.19.82.57
-  port: 19999
-  type: ss
-  cipher: aes-256-gcm
-  password: ZRpgaBeGxtENIXgvhpkZBKz9GnWRS2dYcx9O+a2iwN4=
-- name: '🇪🇺 AetrisVPN-NL #2'
   server: 193.29.139.168
   port: 8080
   type: ss
   cipher: chacha20-ietf-poly1305
   password: QCXDxuDlTTMD7jtgHUjIoj
-- name: '🇺🇸 United States, Washington D.C. | [BL] #3'
+- name: '🇺🇸 United States, Washington D.C. | [BL] #2'
   server: 178.83.209.105
   port: 11371
   type: vmess
@@ -100,30 +72,48 @@ proxies:
   type: ss
   cipher: aes-256-gcm
   password: ZRpgaBeGxtENIXgvhpkZBKz9GnWRS2dYcx9O+a2iwN4=
-- name: '🇫🇷 AetrisVPN #2'
-  server: 172.99.189.30
+- name: '🇪🇺 AetrisVPN-FR #2'
+  server: 162.19.82.57
   port: 19999
   type: ss
   cipher: aes-256-gcm
   password: ZRpgaBeGxtENIXgvhpkZBKz9GnWRS2dYcx9O+a2iwN4=
-- name: 🇳🇱 The Netherlands | [*CIDR]
-  server: 45.12.19.163
-  port: 8443
-  type: vless
-  uuid: cc762291-9400-426b-893d-c946555e8686
-  client-fingerprint: chrome
+- name: '🇪🇺 AetrisVPN-NL #2'
+  server: 82.38.31.61
+  port: 8080
+  type: ss
+  cipher: chacha20-ietf-poly1305
+  password: oZIoA69Q8yhcQV8ka3Pa3A
+- name: '🇺🇸 United States, Washington D.C. | [BL] #3'
+  server: 178.83.209.150
+  port: 11371
+  type: vmess
+  uuid: 5c040f1d-45db-43bd-8d46-e4950e433735
+  alterId: 0
+  cipher: auto
   tls: true
-  servername: veylr.org
-  alpn:
-  - http/1.1
+  servername: xmfhlpy.com
   skip-cert-verify: true
-  network: ws
-  ws-opts:
-    path: /api/v2/events
-    headers:
-      Host: veylr.org
+- name: '🇩🇪 AetrisVPN #3'
+  server: 151.242.31.135
+  port: 19999
+  type: ss
+  cipher: aes-256-gcm
+  password: ZRpgaBeGxtENIXgvhpkZBKz9GnWRS2dYcx9O+a2iwN4=
+- name: '🇪🇺 AetrisVPN-FR #3'
+  server: 172.99.189.35
+  port: 19999
+  type: ss
+  cipher: aes-256-gcm
+  password: ZRpgaBeGxtENIXgvhpkZBKz9GnWRS2dYcx9O+a2iwN4=
+- name: 🇳🇱 AetrisVPN
+  server: 217.217.212.18
+  port: 19999
+  type: ss
+  cipher: aes-256-gcm
+  password: ZRpgaBeGxtENIXgvhpkZBKz9GnWRS2dYcx9O+a2iwN4=
 - name: '🇺🇸 United States, Washington D.C. | [BL] #4'
-  server: 151.242.31.132
+  server: 178.83.209.150
   port: 11371
   type: vmess
   uuid: 5c040f1d-45db-43bd-8d46-e4950e433735
@@ -138,30 +128,20 @@ proxies:
   type: ss
   cipher: aes-256-gcm
   password: ZRpgaBeGxtENIXgvhpkZBKz9GnWRS2dYcx9O+a2iwN4=
-- name: '🇪🇺 AetrisVPN-FR #3'
-  server: 172.99.189.35
+- name: '🇫🇷 AetrisVPN #2'
+  server: 167.17.64.2
   port: 19999
   type: ss
   cipher: aes-256-gcm
   password: ZRpgaBeGxtENIXgvhpkZBKz9GnWRS2dYcx9O+a2iwN4=
-- name: '🇳🇱 The Netherlands | [*CIDR] #2'
-  server: 45.12.19.163
-  port: 8443
-  type: vless
-  uuid: cc762291-9400-426b-893d-c946555e8686
-  client-fingerprint: edge
-  tls: true
-  servername: veylr.org
-  alpn:
-  - http/1.1
-  skip-cert-verify: true
-  network: ws
-  ws-opts:
-    path: /api/v2/events
-    headers:
-      Host: veylr.org
+- name: '🇪🇺 AetrisVPN-NL #3'
+  server: 89.222.112.199
+  port: 19999
+  type: ss
+  cipher: aes-256-gcm
+  password: ZRpgaBeGxtENIXgvhpkZBKz9GnWRS2dYcx9O+a2iwN4=
 - name: '🇺🇸 United States, Washington D.C. | [BL] #5'
-  server: 151.242.31.150
+  server: 178.83.209.150
   port: 11371
   type: vmess
   uuid: 5c040f1d-45db-43bd-8d46-e4950e433735
@@ -185,14 +165,14 @@ proxies:
   network: xhttp
   xhttp-opts:
     path: /v2/sync/6e9367
-- name: '🇫🇷 AetrisVPN #3'
-  server: 46.105.222.154
+- name: '🇪🇺 AetrisVPN-FR #4'
+  server: 172.99.189.36
   port: 19999
   type: ss
   cipher: aes-256-gcm
   password: ZRpgaBeGxtENIXgvhpkZBKz9GnWRS2dYcx9O+a2iwN4=
-- name: '🇪🇺 AetrisVPN-NL #3'
-  server: 89.222.112.199
+- name: '🇪🇺 AetrisVPN-NL #4'
+  server: 89.222.112.211
   port: 19999
   type: ss
   cipher: aes-256-gcm
@@ -207,36 +187,20 @@ proxies:
   tls: true
   servername: xmfhlpy.com
   skip-cert-verify: true
-- name: '🇪🇺 AetrisVPN-FR #4'
-  server: 38.109.228.65
+- name: '🇫🇷 AetrisVPN #3'
+  server: 172.99.189.30
   port: 19999
   type: ss
   cipher: aes-256-gcm
   password: ZRpgaBeGxtENIXgvhpkZBKz9GnWRS2dYcx9O+a2iwN4=
-- name: 🇳🇱 AetrisVPN
-  server: 217.217.212.18
-  port: 19999
-  type: ss
-  cipher: aes-256-gcm
-  password: ZRpgaBeGxtENIXgvhpkZBKz9GnWRS2dYcx9O+a2iwN4=
-- name: '🇺🇸 United States, Washington D.C. | [BL] #7'
-  server: 151.242.31.186
-  port: 11371
-  type: vmess
-  uuid: 5c040f1d-45db-43bd-8d46-e4950e433735
-  alterId: 0
-  cipher: auto
-  tls: true
-  servername: xmfhlpy.com
-  skip-cert-verify: true
-- name: '🇪🇺 AetrisVPN-NL #4'
+- name: '🇪🇺 AetrisVPN-NL #5'
   server: 217.217.212.9
   port: 19999
   type: ss
   cipher: aes-256-gcm
   password: ZRpgaBeGxtENIXgvhpkZBKz9GnWRS2dYcx9O+a2iwN4=
-- name: '🇺🇸 United States, Washington D.C. | [BL] #8'
-  server: 178.83.209.105
+- name: '🇺🇸 United States, Washington D.C. | [BL] #7'
+  server: 151.242.31.132
   port: 11371
   type: vmess
   uuid: 5c040f1d-45db-43bd-8d46-e4950e433735
@@ -245,44 +209,6 @@ proxies:
   tls: true
   servername: xmfhlpy.com
   skip-cert-verify: true
-- name: '🇳🇱 The Netherlands | [*CIDR] #3'
-  server: 45.12.19.163
-  port: 8443
-  type: vless
-  uuid: cc762291-9400-426b-893d-c946555e8686
-  client-fingerprint: qq
-  tls: true
-  servername: veylr.org
-  alpn:
-  - http/1.1
-  skip-cert-verify: true
-  network: ws
-  ws-opts:
-    path: /api/v2/events
-    headers:
-      Host: veylr.org
-- name: '🇪🇺 AetrisVPN-NL #5'
-  server: 89.222.112.211
-  port: 19999
-  type: ss
-  cipher: aes-256-gcm
-  password: ZRpgaBeGxtENIXgvhpkZBKz9GnWRS2dYcx9O+a2iwN4=
-- name: '🇳🇱 The Netherlands | [*CIDR] #4'
-  server: 45.12.19.163
-  port: 8443
-  type: vless
-  uuid: cc762291-9400-426b-893d-c946555e8686
-  client-fingerprint: android
-  tls: true
-  servername: veylr.org
-  alpn:
-  - http/1.1
-  skip-cert-verify: true
-  network: ws
-  ws-opts:
-    path: /api/v2/events
-    headers:
-      Host: veylr.org
 - name: '🇳🇱 AetrisVPN #2'
   server: 13.141.36.33
   port: 443
@@ -299,6 +225,42 @@ proxies:
   xhttp-opts:
     path: /d610f026b146
     host: 80cb66x.nl13.h1clayd.click
+- name: '🇺🇸 United States, Washington D.C. | [BL] #8'
+  server: 151.242.31.150
+  port: 11371
+  type: vmess
+  uuid: 5c040f1d-45db-43bd-8d46-e4950e433735
+  alterId: 0
+  cipher: auto
+  tls: true
+  servername: xmfhlpy.com
+  skip-cert-verify: true
+- name: 🇳🇱 The Netherlands | [*CIDR]
+  server: 45.12.19.163
+  port: 8443
+  type: vless
+  uuid: cc762291-9400-426b-893d-c946555e8686
+  client-fingerprint: android
+  tls: true
+  servername: veylr.org
+  alpn:
+  - http/1.1
+  skip-cert-verify: true
+  network: ws
+  ws-opts:
+    path: /api/v2/events
+    headers:
+      Host: veylr.org
+- name: '🇺🇸 United States, Washington D.C. | [BL] #9'
+  server: 151.242.31.186
+  port: 11371
+  type: vmess
+  uuid: 5c040f1d-45db-43bd-8d46-e4950e433735
+  alterId: 0
+  cipher: auto
+  tls: true
+  servername: xmfhlpy.com
+  skip-cert-verify: true
 - name: 🇳🇱 The Netherlands [*CIDR]
   server: 138.16.203.130
   port: 443
@@ -328,3 +290,51 @@ proxies:
   xhttp-opts:
     path: /transport/xhttp
     host: 138-16-203-130.sslip.io
+- name: '🇳🇱 The Netherlands | [*CIDR] #2'
+  server: 45.12.19.163
+  port: 8443
+  type: vless
+  uuid: cc762291-9400-426b-893d-c946555e8686
+  client-fingerprint: edge
+  tls: true
+  servername: veylr.org
+  alpn:
+  - http/1.1
+  skip-cert-verify: true
+  network: ws
+  ws-opts:
+    path: /api/v2/events
+    headers:
+      Host: veylr.org
+- name: '🇳🇱 The Netherlands | [*CIDR] #3'
+  server: 45.12.19.163
+  port: 8443
+  type: vless
+  uuid: cc762291-9400-426b-893d-c946555e8686
+  client-fingerprint: chrome
+  tls: true
+  servername: veylr.org
+  alpn:
+  - http/1.1
+  skip-cert-verify: true
+  network: ws
+  ws-opts:
+    path: /api/v2/events
+    headers:
+      Host: veylr.org
+- name: '🇳🇱 The Netherlands | [*CIDR] #4'
+  server: 45.12.19.163
+  port: 8443
+  type: vless
+  uuid: cc762291-9400-426b-893d-c946555e8686
+  client-fingerprint: qq
+  tls: true
+  servername: veylr.org
+  alpn:
+  - http/1.1
+  skip-cert-verify: true
+  network: ws
+  ws-opts:
+    path: /api/v2/events
+    headers:
+      Host: veylr.org
