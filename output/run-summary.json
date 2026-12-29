@@ -1,31 +1,31 @@
 {
-  "generated_at": "2026-12-28T22:57:34Z",
+  "generated_at": "2026-12-29T04:56:17Z",
   "outputs": {
     "blacklist": {
-      "count": 9,
+      "count": 10,
       "countries": {
         "NL": 1,
-        "US": 8
+        "US": 9
       },
       "file": "output/subscription-blacklist.txt"
     },
     "clash": {
-      "count": 35,
+      "count": 36,
       "countries": {
         "DE": 6,
         "FR": 7,
         "NL": 14,
-        "US": 8
+        "US": 9
       },
       "file": "output/subscription-clash.yaml"
     },
     "combined": {
-      "count": 35,
+      "count": 36,
       "countries": {
         "DE": 6,
         "FR": 7,
         "NL": 14,
-        "US": 8
+        "US": 9
       },
       "file": "output/subscription.txt"
     },
@@ -76,19 +76,19 @@
       "file": "output/locations/subscription-RU.txt"
     },
     "location_us": {
-      "count": 8,
+      "count": 9,
       "countries": {
-        "US": 8
+        "US": 9
       },
       "file": "output/locations/subscription-US.txt"
     },
     "mix": {
-      "count": 35,
+      "count": 36,
       "countries": {
         "DE": 6,
         "FR": 7,
         "NL": 14,
-        "US": 8
+        "US": 9
       },
       "file": "output/subscription-mix.txt"
     },
@@ -113,16 +113,16 @@
     "lists": {
       "blacklist": {
         "checked": true,
-        "duration_s": 17.3,
+        "duration_s": 23.6,
         "fail_open": false,
         "filtered": true,
         "input": 10,
         "min_alive_to_filter_tcp": 10,
         "min_alive_to_filter_tls": 10,
-        "output_after_health": 9,
+        "output_after_health": 10,
         "output_after_tcp": 10,
         "output_after_tls": 10,
-        "output_after_xray": 9,
+        "output_after_xray": 10,
         "proxy_count": 40,
         "reason": "",
         "singbox_available": true,
@@ -140,7 +140,7 @@
         "tls_checked": 10,
         "tls_drop_unchecked": false,
         "tls_unchecked_passthrough": 0,
-        "xray_alive": 9,
+        "xray_alive": 10,
         "xray_attempts_per_config": 3,
         "xray_available": true,
         "xray_candidates": 10,
@@ -165,31 +165,31 @@
       },
       "whitelist": {
         "checked": true,
-        "duration_s": 15.3,
+        "duration_s": 23.3,
         "fail_open": false,
         "filtered": true,
-        "input": 34,
+        "input": 26,
         "min_alive_to_filter_tcp": 10,
-        "min_alive_to_filter_tls": 10,
+        "min_alive_to_filter_tls": 9,
         "output_after_health": 26,
-        "output_after_tcp": 30,
+        "output_after_tcp": 26,
         "output_after_tls": 26,
         "output_after_xray": 26,
         "proxy_count": 40,
-        "reason": "below_min_alive_tls",
+        "reason": "",
         "singbox_available": true,
         "singbox_candidates": 0,
         "sources": {},
-        "tcp_alive": 30,
-        "tcp_candidates": 34,
-        "tcp_checked": 34,
+        "tcp_alive": 26,
+        "tcp_candidates": 26,
+        "tcp_checked": 26,
         "tcp_max_alive": 0,
         "tcp_search_round_limit": 1,
         "tcp_search_rounds": 1,
         "tcp_skipped_protocol": 0,
         "tls_alive": 9,
-        "tls_candidates": 13,
-        "tls_checked": 13,
+        "tls_candidates": 9,
+        "tls_checked": 9,
         "tls_drop_unchecked": false,
         "tls_unchecked_passthrough": 17,
         "xray_alive": 26,
@@ -200,7 +200,7 @@
         "xray_drop_unsupported": true,
         "xray_fresh_attempts_per_config": 1,
         "xray_fresh_min_attempt_successes": 1,
-        "xray_fresh_verified": 26,
+        "xray_fresh_verified": 0,
         "xray_max_alive": 300,
         "xray_min_attempt_successes": 2,
         "xray_min_probe_successes": 1,
@@ -219,7 +219,7 @@
     "proxy_attempts_per_config": 3,
     "proxy_count": 40,
     "proxy_min_proxies": 15,
-    "proxy_networks": 23,
+    "proxy_networks": 25,
     "proxy_pool_enabled": true,
     "proxy_pool_required": true,
     "proxy_pool_validate": true,
@@ -236,9 +236,9 @@
     "proxy_search_rounds": 1,
     "quality": {
       "blacklist": {
-        "avg_score": 92.4521703257111,
-        "input": 9,
-        "kept": 9,
+        "avg_score": 92.4788121319,
+        "input": 10,
+        "kept": 10,
         "slow_dropped": 0,
         "stability_dropped": 0
       },
@@ -254,7 +254,7 @@
         "blacklist": 9
       },
       "whitelist": {
-        "avg_score": 91.5033161853846,
+        "avg_score": 90.95740131107692,
         "input": 26,
         "kept": 26,
         "slow_dropped": 0,
