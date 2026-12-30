@@ -30,8 +30,29 @@ config/settings.local.yaml
 *.egg-info/
 *.pyo
 *.pyd
+# Redirect accidents. `cmd.exe` has no `/dev/null`, so `2>$null` (POSIX) or a
+# `head -0` in a pipeline creates a FILE with the redirection text as its name —
+# and a name that looks like a shell expression is exactly the kind of thing a
+# reviewer waves through. Listed by name so a recurrence is ignored rather than
+# committed; `make clean` removes them.
+$null
+0)(p.read_bytes())
+*.err
+# Generated packaging output. `python -m build` leaves a full copy of the
+# package tree under build/lib/src; it is a stale snapshot, not a second source
+# of truth (measured here: 41 of 62 copied modules had drifted from src/), so
+# tracking it makes lint/typecheck run twice over the same code and invites
+# approving a diff against the stale copy. `make clean` removes it.
+build/
+dist/
 # hypothesis example database (regenerated per run; never track it)
 .hypothesis/
+# Scratch dirs of the tools/*.py functional proofs. They live in the repo
+# because strict settings validation refuses output paths outside the project
+# root; e2e_run.py keeps its fixtures on purpose for inspection.
+vpnparser-e2e-*/
+chk_run_*/
+chk_agg_*/
 
 # Coverage
 .coverage
@@ -72,6 +93,10 @@ summary.json
 bl.txt
 mix.txt
 wl.txt
+# Scratch dirs of the parallel review passes: agents write their per-zone
+# findings here because a 20 MB answer overflows the workflow transport.
+.review/
+.review2/
 # Debug/scratch artifacts (local leftovers, never runtime outputs)
 check_runs.json
 cr2.json

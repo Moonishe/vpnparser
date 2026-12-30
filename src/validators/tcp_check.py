@@ -16,7 +16,10 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import contextvars
+import functools
 import logging
+import math
 import socket
 import time
 from typing import Any
@@ -30,10 +33,63 @@ from src.validators.address_guard import (
 
 logger = logging.getLogger(__name__)
 
-#: Cap on the total connect attempts one config may cost when the whole proxy
-#: pool is requested (``proxy_attempts_per_config=0``) — otherwise a large pool
-#: keeps one semaphore slot busy for minutes.
-_MAX_ATTEMPTS_PER_CONFIG = 12
+_POOL_WALL_MIN_SECONDS = 1.0
+_POOL_WALL_GRACE_SECONDS = 5.0
+
+
+@functools.lru_cache(maxsize=1)
+def _proxy_error_types() -> tuple[type[BaseException], ...]:
+    """python-socks failures that describe the PROXY, not the target.
+
+    ``ProxyConnectionError`` (the proxy refused or dropped us) is an ``OSError``
+    and ``ProxyTimeoutError`` is a ``TimeoutError``, so both were caught by the
+    plain connect handlers and turned into ``is_alive=False``. A dead entry in
+    the operator's free-proxy pool then looked like a dead VPN server: the
+    health history banned live configs after two runs, and the published list
+    shrank for a reason that had nothing to do with the configs. The Xray stage
+    already treats the same situation as "no verdict"; this matches it.
+    """
+    try:
+        from python_socks import (
+            ProxyConnectionError,
+            ProxyError,
+            ProxyTimeoutError,
+        )
+    except Exception:  # pragma: no cover - python-socks is a hard dependency
+        return ()
+    return (ProxyTimeoutError, ProxyConnectionError, ProxyError)
+
+
+#: SOCKS5 reply codes that describe the DESTINATION, not the proxy hop.
+#: python-socks wraps every ReplyError in a generic ProxyError, so treating
+#: that whole class as "proxy is broken" turned a definitive dead target
+#: into no-verdict: dead configs were never banned and were re-probed in full
+#: on every run.
+_TARGET_REFUSAL_CODES = frozenset({0x03, 0x04, 0x05, 0x06})
+
+
+def _is_proxy_failure(exc: BaseException) -> bool:
+    """True when *exc* came from the SOCKS hop rather than the destination."""
+    if not (_proxy_error_types() and isinstance(exc, _proxy_error_types())):
+        return False
+    from python_socks import ProxyError
+
+    return not (
+        isinstance(exc, ProxyError)
+        and getattr(exc, "error_code", None) in _TARGET_REFUSAL_CODES
+    )
+
+
+#: Why the most recent ``tcp_check`` call in this context produced no verdict.
+#: A ContextVar keeps ``tcp_check``'s public two-value contract (every caller
+#: and test patches it as ``(is_alive, latency_ms)``) while still telling the
+#: pool loop whether another entry is worth trying: a DNS-pin failure is
+#: deterministic per host, a proxy failure is specific to that pool entry.
+_NO_VERDICT_PIN = "pin"
+_NO_VERDICT_PROXY = "proxy"
+_last_no_verdict_reason: contextvars.ContextVar[str | None] = contextvars.ContextVar(
+    "tcp_check_no_verdict_reason", default=None
+)
 
 
 async def _open_connection_direct(host: str, port: int) -> tuple[Any, Any]:
@@ -125,9 +181,10 @@ async def tcp_check(
             as-is — the OS/proxy resolves it, no DNS query is made here.
 
     Returns (is_alive, latency_ms) where is_alive None means no verdict
-    (transient DNS-pin failure — must not count toward health bans,
+    (transient DNS-pin or proxy failure — must not count toward health bans,
     unlike a refused/dead connection).
     """
+    _last_no_verdict_reason.set(None)
     if is_blocked_literal(host):
         _log_refusal("non-public", host, port)
         return (False, None)
@@ -141,6 +198,7 @@ async def tcp_check(
         pinned = await resolve_pinned_addresses(host, timeout=resolve_timeout)
         if not pinned:
             _log_refusal("unpinnable", host, port)
+            _last_no_verdict_reason.set(_NO_VERDICT_PIN)
             return (None, None)
     else:
         # check_hostnames=false skips DNS entirely (same contract as the
@@ -148,6 +206,7 @@ async def tcp_check(
         pinned = [host]
 
     writer: asyncio.StreamWriter | None = None
+    proxy_failed = False
     attempt_start = time.monotonic()
     try:
         for address in pinned:
@@ -174,15 +233,32 @@ async def tcp_check(
                         timeout=timeout,
                     )
                 break
-            except (TimeoutError, ConnectionRefusedError, socket.gaierror, OSError):
+            except (
+                TimeoutError,
+                ConnectionRefusedError,
+                socket.gaierror,
+                OSError,
+            ) as exc:
                 writer = None
+                if _is_proxy_failure(exc):
+                    proxy_failed = True
                 continue
-            except Exception:
+            except Exception as exc:
                 writer = None
+                if _is_proxy_failure(exc):
+                    proxy_failed = True
                 continue
         if writer is None:
+            # A proxy-side failure says nothing about the destination: report
+            # no verdict so the health history does not ban a live config.
+            if proxy_failed:
+                _last_no_verdict_reason.set(_NO_VERDICT_PROXY)
+                return (None, None)
             return (False, None)
-    except Exception:
+    except Exception as exc:
+        if _is_proxy_failure(exc):
+            _last_no_verdict_reason.set(_NO_VERDICT_PROXY)
+            return (None, None)
         return (False, None)
 
     # attempt_start is the top of the iteration that connected: the successful
@@ -283,17 +359,64 @@ async def validate_configs_tcp(
                 is_alive: bool | None = False
                 latency_ms: float | None = None
                 candidate_proxy: str | None = None
-                candidates = _proxies_for(index)[:_MAX_ATTEMPTS_PER_CONFIG]
-                for candidate_proxy in candidates:
-                    is_alive, latency_ms = await tcp_check(
-                        cfg.address,
-                        cfg.port,
-                        timeout=timeout,
-                        proxy_url=candidate_proxy,
-                        resolve_timeout=resolve_timeout,
-                        pin_address=check_hostnames,
+                candidates = _proxies_for(index)
+                # ONE wall-clock ceiling per config, covering every proxy
+                # attempt inside it — the same shape the TLS and Xray stages
+                # use. It used to exist only for the "try the whole pool"
+                # mode, so a FINITE ``proxy_attempts_per_config`` (the shipped
+                # default is 1, pools commonly use 2-3) had no ceiling at all:
+                # N candidates x (connect timeout + SOCKS grace) held a stage
+                # semaphore slot for N*(timeout+5) seconds per config, and
+                # every second of that is a second no other candidate is
+                # probed. Timeout exhaustion is a NO VERDICT, never "dead".
+                pool_deadline = (
+                    asyncio.get_running_loop().time()
+                    + max(
+                        _POOL_WALL_MIN_SECONDS,
+                        float(timeout) + _POOL_WALL_GRACE_SECONDS,
                     )
+                    if len(candidates) > 1
+                    else None
+                )
+                for candidate_proxy in candidates:
+                    # The reason lives in a ContextVar so tcp_check keeps its
+                    # two-value contract, which every caller (and every test)
+                    # patches by name.
+                    _last_no_verdict_reason.set(None)
+                    if pool_deadline is None:
+                        is_alive, latency_ms = await tcp_check(
+                            cfg.address,
+                            cfg.port,
+                            timeout=timeout,
+                            proxy_url=candidate_proxy,
+                            resolve_timeout=resolve_timeout,
+                            pin_address=check_hostnames,
+                        )
+                    else:
+                        remaining = pool_deadline - asyncio.get_running_loop().time()
+                        if remaining <= 0:
+                            is_alive = None
+                            break
+                        try:
+                            async with asyncio.timeout(remaining):
+                                is_alive, latency_ms = await tcp_check(
+                                    cfg.address,
+                                    cfg.port,
+                                    timeout=timeout,
+                                    proxy_url=candidate_proxy,
+                                    resolve_timeout=resolve_timeout,
+                                    pin_address=check_hostnames,
+                                )
+                        except TimeoutError:
+                            is_alive = None
+                            break
                     if is_alive is None:
+                        if _last_no_verdict_reason.get() == _NO_VERDICT_PROXY:
+                            # THIS pool entry failed, the config is unjudged:
+                            # another proxy may still reach it, so keep going
+                            # instead of spending the verdict of the whole pool
+                            # on its worst member.
+                            continue
                         # Transient DNS-pin failure is deterministic per host:
                         # retrying via the next proxy cannot help.
                         break
@@ -317,12 +440,19 @@ async def validate_configs_tcp(
             if latency_ms is not None:
                 # Shed the proxy's own dial hop (mirrors validate_configs_xray):
                 # the recorded latency must describe the SERVER, not whichever
-                # congested free proxy carried the probe.
-                baseline = (
-                    float((proxy_latency_ms or {}).get(str(candidate_proxy), 0.0))
-                    if candidate_proxy
-                    else 0.0
-                )
+                # congested free proxy carried the probe. A corrupt baseline
+                # (hand-built latency map, NaN/inf) must not crash the stage:
+                # fail closed to zero so the raw measurement stands.
+                try:
+                    baseline = (
+                        float((proxy_latency_ms or {}).get(str(candidate_proxy), 0.0))
+                        if candidate_proxy
+                        else 0.0
+                    )
+                except (TypeError, ValueError, OverflowError):
+                    baseline = 0.0
+                if not math.isfinite(baseline) or baseline < 0:
+                    baseline = 0.0
                 cfg.latency_ms = max(latency_ms - baseline, 1.0)
             else:
                 cfg.latency_ms = None

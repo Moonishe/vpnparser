@@ -17,6 +17,7 @@ import pytest
 from src.publisher.github import (
     GitHubPublisher,
     GitHubPublishError,
+    PublishOutcome,
     _clean_repo_path,
     _contents_url,
 )
@@ -103,6 +104,13 @@ def test_publisher_init_defaults() -> None:
     assert pub.branch == "main"
     assert pub.api_base == "https://api.github.com"
     assert pub._timeout == 30.0
+
+
+def test_publisher_init_rejects_unusable_timeout() -> None:
+    """Timeout junk must degrade to the default instead of breaking httpx."""
+    for bad_timeout in (None, True, 0, -5, float("nan"), float("inf"), "fast"):
+        pub = GitHubPublisher(token="t", owner="o", repo="r", timeout=bad_timeout)
+        assert pub._timeout == 30.0
 
 
 def test_publisher_init_raises_on_missing_token() -> None:
@@ -616,8 +624,149 @@ async def test_publish_file_conflict_deleted_file_refuses_recreate(
     result = await pub.publish_file("f.txt", "data", "msg")
 
     assert result is False
-    # Only the initial conflicting PUT happened — no recreate attempt.
     assert fake.put_calls == 1
+
+
+async def test_publish_files_uses_one_git_data_commit(monkeypatch) -> None:
+    import hashlib
+
+    old = b"old"
+    old_sha = hashlib.sha1(
+        b"blob %d\x00" % len(old) + old,
+        usedforsecurity=False,
+    ).hexdigest()
+
+    class _BatchClient:
+        def __init__(self) -> None:
+            self.calls: list[tuple[str, str]] = []
+
+        async def get(self, url: str, **_kwargs: object) -> _FakeResp:
+            self.calls.append(("get", url))
+            if "/ref/" in url:
+                return _FakeResp(200, {"object": {"sha": "base"}})
+            if "/commits/" in url:
+                return _FakeResp(200, {"tree": {"sha": "tree"}})
+            return _FakeResp(
+                200,
+                {"tree": [{"path": "same.txt", "sha": old_sha, "type": "blob"}]},
+            )
+
+        async def post(self, url: str, **_kwargs: object) -> _FakeResp:
+            self.calls.append(("post", url))
+            if url.endswith("/blobs"):
+                return _FakeResp(201, {"sha": "blob"})
+            if url.endswith("/trees"):
+                return _FakeResp(201, {"sha": "tree-new"})
+            return _FakeResp(201, {"sha": "commit-new"})
+
+        async def patch(self, url: str, **_kwargs: object) -> _FakeResp:
+            self.calls.append(("patch", url))
+            return _FakeResp(200, {})
+
+        async def aclose(self) -> None:
+            return None
+
+    client = _BatchClient()
+    pub = GitHubPublisher("t", "o", "r")
+    monkeypatch.setattr(pub, "_get_client", lambda: _client(client))
+    outcome = await pub.publish_files(
+        {"same.txt": "old", "new.txt": "new"},
+        "batch",
+    )
+
+    assert bool(outcome) is True
+    assert outcome.changed == ["new.txt"]
+    assert outcome.unchanged == ["same.txt"]
+    assert [method for method, _url in client.calls].count("post") == 3
+    assert [method for method, _url in client.calls].count("patch") == 1
+
+
+async def test_publish_files_refreshes_head_after_ref_conflict(monkeypatch) -> None:
+    class _BatchConflictClient:
+        def __init__(self) -> None:
+            self.ref_reads = 0
+            self.patch_count = 0
+            self.commit_bodies: list[dict[str, object]] = []
+
+        async def get(self, url: str, **_kwargs: object) -> _FakeResp:
+            if "/git/ref/heads/" in url:
+                self.ref_reads += 1
+                sha = "base-1" if self.ref_reads == 1 else "base-2"
+                return _FakeResp(200, {"object": {"sha": sha}})
+            if "/git/commits/" in url:
+                return _FakeResp(200, {"tree": {"sha": "tree"}})
+            return _FakeResp(200, {"tree": []})
+
+        async def post(self, url: str, **kwargs: object) -> _FakeResp:
+            if url.endswith("/blobs"):
+                return _FakeResp(201, {"sha": "blob"})
+            if url.endswith("/trees"):
+                return _FakeResp(201, {"sha": "tree-new"})
+            if url.endswith("/commits"):
+                body = kwargs.get("json")
+                assert isinstance(body, dict)
+                self.commit_bodies.append(body)
+                return _FakeResp(201, {"sha": f"commit-{len(self.commit_bodies)}"})
+            raise AssertionError("unexpected POST during batch retry")
+
+        async def patch(self, url: str, **_kwargs: object) -> _FakeResp:
+            assert "/git/ref/heads/main" in url
+            self.patch_count += 1
+            if self.patch_count == 1:
+                return _FakeResp(409, text="Conflict")
+            return _FakeResp(200, {})
+
+        async def aclose(self) -> None:
+            return None
+
+    client = _BatchConflictClient()
+    pub = GitHubPublisher("t", "o", "r")
+    monkeypatch.setattr(pub, "_get_client", lambda: _client(client))
+    outcome = await pub.publish_files({"output/status.json": "new"}, "batch")
+
+    assert outcome.succeeded is True
+    assert client.patch_count == 2
+    assert client.ref_reads == 2
+    assert len(client.commit_bodies) == 2
+    assert client.commit_bodies[0]["parents"] == ["base-1"]
+    assert client.commit_bodies[1]["parents"] == ["base-2"]
+
+
+async def test_publish_files_failure_does_not_update_ref(monkeypatch) -> None:
+    class _FailingBatchClient:
+        def __init__(self) -> None:
+            self.calls: list[str] = []
+
+        async def get(self, url: str, **_kwargs: object) -> _FakeResp:
+            self.calls.append(url)
+            if "/ref/" in url:
+                return _FakeResp(200, {"object": {"sha": "base"}})
+            if "/commits/" in url:
+                return _FakeResp(200, {"tree": {"sha": "tree"}})
+            return _FakeResp(200, {"tree": []})
+
+        async def post(self, url: str, **_kwargs: object) -> _FakeResp:
+            self.calls.append(url)
+            return _FakeResp(500)
+
+        async def patch(self, url: str, **_kwargs: object) -> _FakeResp:
+            self.calls.append(url)
+            return _FakeResp(200, {})
+
+        async def aclose(self) -> None:
+            return None
+
+    client = _FailingBatchClient()
+    pub = GitHubPublisher("t", "o", "r")
+    monkeypatch.setattr(pub, "_get_client", lambda: _client(client))
+    outcome = await pub.publish_files({"new.txt": "new"}, "batch")
+
+    assert bool(outcome) is False
+    assert not any("/git/refs/" in url for url in client.calls)
+
+
+async def _client(value: object) -> object:
+    return value
 
 
 async def test_publish_file_conflict_422_hands_off_to_recovery(monkeypatch) -> None:
@@ -939,6 +1088,19 @@ def test_headers_returns_dict() -> None:
     assert "application/vnd.github+json" in headers["Accept"]
 
 
+def test_safe_log_text_redacts_and_bounds_token() -> None:
+    from src.publisher.github import _safe_log_text
+
+    token = "ghp_secret-token-9x7"
+    text = _safe_log_text(
+        f"https://api.github.com/?token={token}\n" + ("x" * 1000),
+        token=token,
+    )
+
+    assert token not in text
+    assert len(text) <= 300
+
+
 # ---------------------------------------------------------------------------
 # _get_client (real, not monkeypatched)
 # ---------------------------------------------------------------------------
@@ -986,9 +1148,8 @@ async def test_get_client_rejects_non_https_api_base(monkeypatch) -> None:
         return True
 
     monkeypatch.setattr("src.publisher.github.is_safe_public_url", _public)
-    pub = GitHubPublisher(token="t", owner="o", repo="r", api_base="http://example.com")
     with pytest.raises(ValueError, match="must use https"):
-        await pub._get_client()
+        GitHubPublisher(token="t", owner="o", repo="r", api_base="http://example.com")
 
 
 async def test_get_client_rejects_non_public_api_base(monkeypatch) -> None:
@@ -998,11 +1159,10 @@ async def test_get_client_rejects_non_public_api_base(monkeypatch) -> None:
         return False
 
     monkeypatch.setattr("src.publisher.github.is_safe_public_url", _unsafe)
-    pub = GitHubPublisher(
-        token="t", owner="o", repo="r", api_base="https://127.0.0.1:8080"
-    )
     with pytest.raises(ValueError, match="non-public"):
-        await pub._get_client()
+        GitHubPublisher(
+            token="t", owner="o", repo="r", api_base="https://127.0.0.1:8080"
+        )
 
 
 async def test_get_client_accepts_public_https_api_base(monkeypatch) -> None:
@@ -1017,6 +1177,24 @@ async def test_get_client_accepts_public_https_api_base(monkeypatch) -> None:
     ) as pub:
         client = await pub._get_client()
         assert client is not None
+
+
+@pytest.mark.parametrize(
+    "api_base",
+    [
+        "https://api.github.com.evil.example",
+        "https://evil.api.github.com",
+        "https://api.github.com@evil.example",
+        "https://xn--api-6of.com",
+        "https://api.github.com/v3",
+        "https://api.github.com:8443",
+        "https://api.github.com?x=1",
+        "https://api.github.com#fragment",
+    ],
+)
+def test_publisher_rejects_non_official_api_origins(api_base: str) -> None:
+    with pytest.raises(ValueError, match="exactly|lookalike|use https"):
+        GitHubPublisher(token="t", owner="o", repo="r", api_base=api_base)
 
 
 # ---------------------------------------------------------------------------
@@ -1055,11 +1233,15 @@ async def test_get_file_sha_rate_limit_then_404(monkeypatch) -> None:
         async def aclose(self) -> None:
             return None
 
-    pub = _make_publisher(monkeypatch, _FakeClient())
+    client = _FakeClient()
+    pub = _make_publisher(monkeypatch, client)
     sha = await pub._get_file_sha("f.txt")
     assert sha is None
     assert len(slept) == 1  # waited once for rate limit
-    assert _FakeClient().get_count == 0  # just a type hint, ignore
+    # Asserted on the client the publisher actually used: a fresh
+    # _FakeClient() here always had get_count == 0, so this line was a
+    # tautology that could not fail.
+    assert client.get_count > 0
 
 
 # ---------------------------------------------------------------------------
@@ -1742,5 +1924,1327 @@ async def test_publish_file_422_deleted_file_refuses_recreate(
     result = await pub.publish_file("f.txt", "data", "msg")
 
     assert result is False
-    # Only the initial PUT happened — no recreate attempt.
     assert fake.put_calls == 1
+
+
+@pytest.mark.parametrize("empty_status", [404, 409])
+async def test_publish_files_bootstraps_missing_branch(
+    monkeypatch, empty_status: int
+) -> None:
+    calls: list[tuple[str, dict[str, object]]] = []
+
+    class _EmptyRepoClient:
+        def __init__(self) -> None:
+            self.ref_reads = 0
+
+        async def get(self, url: str, **kwargs: object) -> _FakeResp:
+            calls.append(("get", {"url": url, **kwargs}))
+            if url == "/repos/o/r":
+                # A 404 on the branch is only evidence of an empty
+                # repository once the repository metadata confirms size=0.
+                return _FakeResp(200, {"size": 0})
+            if "/git/ref/heads/" in url:
+                self.ref_reads += 1
+                if self.ref_reads == 1:
+                    return _FakeResp(empty_status)
+                return _FakeResp(200, {"object": {"sha": "bootstrap"}})
+            if "/git/commits/" in url:
+                return _FakeResp(200, {"tree": {"sha": "bootstrap-tree"}})
+            return _FakeResp(200, {"tree": []})
+
+        async def put(self, url: str, **kwargs: object) -> _FakeResp:
+            calls.append(("put", {"url": url, **kwargs}))
+            return _FakeResp(201, {"commit": {"sha": "bootstrap"}})
+
+        async def post(self, url: str, **kwargs: object) -> _FakeResp:
+            calls.append(("post", {"url": url, **kwargs}))
+            if url.endswith("/blobs"):
+                return _FakeResp(201, {"sha": "blob"})
+            if url.endswith("/trees"):
+                return _FakeResp(201, {"sha": "tree-new"})
+            if url.endswith("/commits"):
+                return _FakeResp(201, {"sha": "commit-new"})
+            raise AssertionError("the Git ref-create API must not bootstrap a repo")
+
+        async def patch(self, url: str, **kwargs: object) -> _FakeResp:
+            calls.append(("patch", {"url": url, **kwargs}))
+            return _FakeResp(200, {})
+
+        async def aclose(self) -> None:
+            return None
+
+    pub = GitHubPublisher("t", "o", "r")
+    client = _EmptyRepoClient()
+    monkeypatch.setattr(pub, "_get_client", lambda: _client(client))
+    outcome = await pub.publish_files({"new.txt": "data"}, "initial")
+
+    assert outcome.succeeded is True
+    assert outcome.changed == ["new.txt"]
+    assert client.ref_reads == 2
+    bootstrap = next(
+        body
+        for method, body in calls
+        if method == "put"
+        and str(body["url"]).endswith("/contents/.vpnparser-bootstrap")
+    )
+    bootstrap_json = bootstrap.get("json")
+    assert isinstance(bootstrap_json, dict)
+    assert bootstrap_json["branch"] == "main"
+    assert "sha" not in bootstrap_json
+    assert not any(
+        method == "post" and str(body["url"]).endswith("/refs")
+        for method, body in calls
+    )
+    tree_body = next(
+        body
+        for method, body in calls
+        if method == "post" and str(body["url"]).endswith("/trees")
+    )
+    commit_body = next(
+        body
+        for method, body in calls
+        if method == "post" and str(body["url"]).endswith("/commits")
+    )
+    tree_json = tree_body.get("json")
+    commit_json = commit_body.get("json")
+    assert isinstance(tree_json, dict)
+    assert isinstance(commit_json, dict)
+    assert tree_json["base_tree"] == "bootstrap-tree"
+    assert commit_json["parents"] == ["bootstrap"]
+
+
+def test_publish_outcome_aliases_and_states() -> None:
+    outcome = PublishOutcome(
+        requested=True,
+        succeeded=True,
+        changed=["a"],
+        unchanged=["b"],
+        metadata_only=False,
+        withheld=["c"],
+        published=["a"],
+    )
+    assert outcome["changed"] == ["a"]
+    assert outcome.to_dict() == outcome.as_dict()
+    assert outcome.failed_files == []
+    assert outcome.changed_paths == ["a"]
+    assert outcome.unchanged_paths == ["b"]
+    assert outcome.withheld_paths == ["c"]
+    assert outcome.published_paths == ["a"]
+    assert outcome.is_success is True
+    assert outcome.is_failed is False
+    assert outcome.is_metadata_only is False
+    assert outcome.is_withheld is True
+    assert outcome.state == "published"
+    assert PublishOutcome(requested=True, metadata_only=True).state == "metadata_only"
+    assert PublishOutcome(requested=True, succeeded=True).state == "unchanged"
+    assert PublishOutcome(requested=True, succeeded=False).state == "failed"
+    assert PublishOutcome(requested=False).state == "no_publish"
+    assert PublishOutcome(requested=True, no_publish=True).state == "no_publish"
+    assert PublishOutcome.from_bool(False, paths=["x"]).failed_paths == ["x"]
+
+
+async def test_request_response_error_and_retry_branches(monkeypatch) -> None:
+    pub = GitHubPublisher("t", "o", "r")
+    monkeypatch.setattr(pub, "_get_client", lambda: _client(object()))
+    with pytest.raises(GitHubPublishError, match="no get method"):
+        await pub._request_response("get", "/x")
+
+    class _RetryClient:
+        def __init__(self) -> None:
+            self.calls = 0
+
+        async def get(self, url: str, **kwargs: object) -> _FakeResp:
+            self.calls += 1
+            if self.calls == 1:
+                return _FakeResp(500)
+            return _FakeResp(200, {"ok": True})
+
+    async def no_sleep(_seconds: float) -> None:
+        return None
+
+    monkeypatch.setattr(asyncio, "sleep", no_sleep)
+    client = _RetryClient()
+    monkeypatch.setattr(pub, "_get_client", lambda: _client(client))
+    response = await pub._request_response("get", "/x")
+    assert response.status_code == 200
+    assert client.calls == 2
+
+    class _RateClient:
+        def __init__(self) -> None:
+            self.calls = 0
+
+        async def get(self, url: str, **kwargs: object) -> _FakeResp:
+            self.calls += 1
+            if self.calls == 1:
+                return _FakeResp(403, headers={"X-RateLimit-Remaining": "0"})
+            return _FakeResp(200)
+
+    async def no_wait(_response: httpx.Response) -> None:
+        return None
+
+    monkeypatch.setattr(pub, "_wait_for_rate_limit", no_wait)
+    client = _RateClient()
+    monkeypatch.setattr(pub, "_get_client", lambda: _client(client))
+    assert (await pub._request_response("get", "/x")).status_code == 200
+    assert client.calls == 2
+
+    class _AuthResponse:
+        status_code = 401
+        headers: dict[str, str] = {}
+
+        def raise_for_status(self) -> None:
+            return None
+
+    class _AuthClient:
+        async def get(self, url: str, **kwargs: object) -> _AuthResponse:
+            return _AuthResponse()
+
+    monkeypatch.setattr(pub, "_get_client", lambda: _client(_AuthClient()))
+    with pytest.raises(GitHubPublishError, match="auth failed"):
+        await pub._request_response("get", "/x")
+
+    class _ErrorClient:
+        async def get(self, url: str, **kwargs: object) -> _FakeResp:
+            return _FakeResp(400)
+
+    monkeypatch.setattr(pub, "_get_client", lambda: _client(_ErrorClient()))
+    with pytest.raises(GitHubPublishError, match="HTTP 400"):
+        await pub._request_response("get", "/x")
+
+    class _MissingClient:
+        async def get(self, url: str, **kwargs: object) -> _FakeResp:
+            return _FakeResp(404)
+
+    monkeypatch.setattr(pub, "_get_client", lambda: _client(_MissingClient()))
+    assert (
+        await pub._request_response(
+            "get",
+            "/x",
+            allow_status=frozenset({404}),
+        )
+    ).status_code == 404
+
+
+async def test_publisher_response_validation_branches(monkeypatch) -> None:
+    pub = GitHubPublisher("t", "o", "r")
+    with pytest.raises(GitHubPublishError, match="invalid JSON"):
+        pub._response_json(_FakeResp(200), "x")
+    with pytest.raises(GitHubPublishError, match="non-object"):
+        pub._response_json(_FakeResp(200, []), "x")
+    with pytest.raises(GitHubPublishError, match="no SHA"):
+        pub._required_sha({}, "x")
+
+    async def ref_response(*args: object, **kwargs: object) -> _FakeResp:
+        return _FakeResp(200, {"sha": "direct"})
+
+    async def commit_response(*args: object, **kwargs: object) -> _FakeResp:
+        return _FakeResp(200, {"tree_sha": "tree"})
+
+    async def tree_response(*args: object, **kwargs: object) -> _FakeResp:
+        return _FakeResp(200, {"tree": {"a": "sha-a", "bad": 1}})
+
+    monkeypatch.setattr(pub, "_request_response", ref_response)
+    assert await pub._git_ref_sha() == "direct"
+    monkeypatch.setattr(pub, "_request_response", commit_response)
+    assert await pub._git_commit_tree("commit") == "tree"
+    monkeypatch.setattr(pub, "_request_response", tree_response)
+    assert await pub._git_tree_entries("tree") == {"a": "sha-a"}
+
+    async def missing_ref(*args: object, **kwargs: object) -> _FakeResp:
+        return _FakeResp(200, {})
+
+    monkeypatch.setattr(pub, "_request_response", missing_ref)
+    with pytest.raises(GitHubPublishError, match="no commit SHA"):
+        await pub._git_ref_sha()
+
+    class _AsyncTreeResponse:
+        status_code = 200
+
+        def json(self) -> object:
+            return {"tree": []}
+
+    async def empty_tree_response(
+        *args: object, **kwargs: object
+    ) -> _AsyncTreeResponse:
+        return _AsyncTreeResponse()
+
+    monkeypatch.setattr(pub, "_request_response", empty_tree_response)
+    assert await pub._git_tree_entries("tree") == {}
+
+    class _BadTreeResponse:
+        status_code = 200
+
+        def json(self) -> object:
+            return {"tree": "bad"}
+
+    async def bad_tree_response(*args: object, **kwargs: object) -> _BadTreeResponse:
+        return _BadTreeResponse()
+
+    monkeypatch.setattr(pub, "_request_response", bad_tree_response)
+    with pytest.raises(GitHubPublishError, match="no entries"):
+        await pub._git_tree_entries("tree")
+
+
+async def test_publish_files_input_validation_branches(monkeypatch) -> None:
+    pub = GitHubPublisher("t", "o", "r")
+    cases = [
+        [{"path": "../bad", "content": "x"}],
+        [("bad", b"\xff")],
+        [("bad", 1)],
+        [("same", "a"), ("same", "b")],
+    ]
+    for files in cases:
+        outcome = await pub.publish_files(files, "msg")
+        assert outcome.failed is True
+    assert (await pub.publish_files([], "msg")).no_publish is True
+    assert (
+        await pub.publish_files({"x": "y"}, "msg", metadata_paths={"../bad"})
+    ).failed is True
+
+    async def broken_ref() -> str:
+        raise RuntimeError("broken")
+
+    monkeypatch.setattr(pub, "_git_ref_sha", broken_ref)
+    outcome = await pub.publish_files({"x": "y"}, "msg")
+    assert outcome.failed is True
+
+
+async def test_publisher_remaining_response_and_alias_branches(monkeypatch) -> None:
+    pub = GitHubPublisher("t", "o", "r")
+    request_error = httpx.RequestError(
+        "network",
+        request=httpx.Request("GET", "https://api.github.com"),
+    )
+
+    class _InitialError:
+        async def get(self, url: str, **kwargs: object) -> _FakeResp:
+            raise request_error
+
+    monkeypatch.setattr(pub, "_get_client", lambda: _client(_InitialError()))
+    with pytest.raises(GitHubPublishError, match="request failed"):
+        await pub._request_response("get", "/x")
+
+    class _RetryError:
+        def __init__(self) -> None:
+            self.calls = 0
+
+        async def get(self, url: str, **kwargs: object) -> _FakeResp:
+            self.calls += 1
+            if self.calls == 1:
+                return _FakeResp(500)
+            raise request_error
+
+    async def no_sleep(_seconds: float) -> None:
+        return None
+
+    monkeypatch.setattr(asyncio, "sleep", no_sleep)
+    retry = _RetryError()
+    monkeypatch.setattr(pub, "_get_client", lambda: _client(retry))
+    with pytest.raises(GitHubPublishError, match="retry failed"):
+        await pub._request_response("get", "/x")
+
+    class _RateError:
+        def __init__(self) -> None:
+            self.calls = 0
+
+        async def get(self, url: str, **kwargs: object) -> _FakeResp:
+            self.calls += 1
+            if self.calls == 1:
+                return _FakeResp(429)
+            raise request_error
+
+    async def no_wait(_response: httpx.Response) -> None:
+        return None
+
+    monkeypatch.setattr(pub, "_wait_for_rate_limit", no_wait)
+    monkeypatch.setattr(
+        pub,
+        "_get_client",
+        lambda: _client(_RateError()),
+    )
+    with pytest.raises(GitHubPublishError, match="rate-limit retry failed"):
+        await pub._request_response("get", "/x")
+
+    class _WeirdError:
+        status_code = 400
+        headers: dict[str, str] = {}
+
+        def raise_for_status(self) -> None:
+            return None
+
+    class _WeirdClient:
+        async def get(self, url: str, **kwargs: object) -> _WeirdError:
+            return _WeirdError()
+
+    monkeypatch.setattr(pub, "_get_client", lambda: _client(_WeirdClient()))
+    with pytest.raises(GitHubPublishError, match="HTTP 400"):
+        await pub._request_response("get", "/x")
+
+    async def commit_fallback(*args: object, **kwargs: object) -> _FakeResp:
+        return _FakeResp(200, {"sha": "fallback"})
+
+    monkeypatch.setattr(pub, "_request_response", commit_fallback)
+    # The top-level commit "sha" is the commit object, not its tree: using it as
+    # base_tree would build a tree on a non-tree object, so it must fail closed.
+    with pytest.raises(GitHubPublishError, match="no tree SHA"):
+        await pub._git_commit_tree("commit")
+
+    async def commit_nested_tree(*args: object, **kwargs: object) -> _FakeResp:
+        return _FakeResp(200, {"sha": "commit", "tree": {"sha": "nested"}})
+
+    monkeypatch.setattr(pub, "_request_response", commit_nested_tree)
+    assert await pub._git_commit_tree("commit") == "nested"
+
+    async def commit_missing(*args: object, **kwargs: object) -> _FakeResp:
+        return _FakeResp(200, {})
+
+    monkeypatch.setattr(pub, "_request_response", commit_missing)
+    with pytest.raises(GitHubPublishError, match="no tree SHA"):
+        await pub._git_commit_tree("commit")
+
+    async def tree_items(*args: object, **kwargs: object) -> _FakeResp:
+        return _FakeResp(200, {"tree": [None, {}, {"path": "x", "sha": "s"}]})
+
+    monkeypatch.setattr(pub, "_request_response", tree_items)
+    assert await pub._git_tree_entries("tree") == {"x": "s"}
+
+    class BadText(str):
+        def encode(self, *args: object, **kwargs: object) -> bytes:
+            raise UnicodeError("bad")
+
+    assert (await pub.publish_files({"x": BadText("x")}, "msg")).failed is True
+
+    async def no_op_ref() -> str:
+        return "base"
+
+    async def no_op_tree(_sha: str) -> str:
+        return "tree"
+
+    original_sha = (
+        __import__("hashlib")
+        .sha1(
+            b"blob 1\x00x",
+            usedforsecurity=False,
+        )
+        .hexdigest()
+    )
+
+    async def no_op_entries(_sha: str) -> dict[str, str]:
+        return {"x": original_sha}
+
+    monkeypatch.setattr(pub, "_git_ref_sha", no_op_ref)
+    monkeypatch.setattr(pub, "_git_commit_tree", no_op_tree)
+    monkeypatch.setattr(pub, "_git_tree_entries", no_op_entries)
+    assert (await pub.publish_files({"x": "x"}, "msg")).unchanged == ["x"]
+
+    async def alias_publish(
+        files: object, message: str, **kwargs: object
+    ) -> PublishOutcome:
+        return PublishOutcome(requested=True, succeeded=True)
+
+    monkeypatch.setattr(pub, "publish_files", alias_publish)
+    assert (await pub.publish_batch({"x": "x"}, "msg")).succeeded is True
+
+    class _PatchClient:
+        async def patch(self, url: str, **kwargs: object) -> None:
+            return None
+
+    async def delegated(*args: object, **kwargs: object) -> PublishOutcome:
+        return PublishOutcome(requested=True, succeeded=True, changed=["x"])
+
+    monkeypatch.setattr(pub, "_get_client", lambda: _client(_PatchClient()))
+    monkeypatch.setattr(pub, "publish_files", delegated)
+    assert await pub.publish_file("x", "x", "msg") is True
+
+
+async def test_publisher_legacy_conflict_and_retry_branches(monkeypatch) -> None:
+    class _AuthClient:
+        async def get(self, url: str, **kwargs: object) -> _FakeResp:
+            return _FakeResp(401)
+
+    pub = _make_publisher(monkeypatch, _AuthClient())
+    with pytest.raises(GitHubPublishError, match="auth failed"):
+        await pub._get_file_sha("x")
+
+    class _FiveClient:
+        def __init__(self) -> None:
+            self.put_calls = 0
+
+        async def get(self, url: str, **kwargs: object) -> _FakeResp:
+            return _FakeResp(404)
+
+        async def put(self, url: str, **kwargs: object) -> _FakeResp:
+            self.put_calls += 1
+            if self.put_calls == 1:
+                return _FakeResp(500)
+            raise httpx.RequestError(
+                "retry",
+                request=httpx.Request("PUT", "https://api.github.com"),
+            )
+
+    async def no_sleep(_seconds: float) -> None:
+        return None
+
+    monkeypatch.setattr(asyncio, "sleep", no_sleep)
+    pub = _make_publisher(monkeypatch, _FiveClient())
+    assert await pub.publish_file("x", "x", "msg") is False
+
+    class _ConflictClient:
+        def __init__(self, error: Exception) -> None:
+            self.error = error
+            self.get_calls = 0
+
+        async def get(self, url: str, **kwargs: object) -> _FakeResp:
+            self.get_calls += 1
+            if self.get_calls == 1:
+                return _FakeResp(404)
+            raise self.error
+
+        async def put(self, url: str, **kwargs: object) -> _FakeResp:
+            return _FakeResp(409)
+
+    for error in (GitHubPublishError("stop"), ValueError("bad")):
+        pub = _make_publisher(monkeypatch, _ConflictClient(error))
+        with pytest.raises(type(error)):
+            await pub.publish_file("x", "x", "msg")
+
+    class _RateRecoveryClient:
+        def __init__(self) -> None:
+            self.put_calls = 0
+
+        async def get(self, url: str, **kwargs: object) -> _FakeResp:
+            return _FakeResp(404)
+
+        async def put(self, url: str, **kwargs: object) -> _FakeResp:
+            self.put_calls += 1
+            if self.put_calls == 1:
+                return _FakeResp(422)
+            if self.put_calls == 2:
+                return _FakeResp(429)
+            raise httpx.RequestError(
+                "rate",
+                request=httpx.Request("PUT", "https://api.github.com"),
+            )
+
+    async def no_wait(_response: httpx.Response) -> None:
+        return None
+
+    pub = _make_publisher(monkeypatch, _RateRecoveryClient())
+    monkeypatch.setattr(pub, "_wait_for_rate_limit", no_wait)
+    assert await pub.publish_file("x", "x", "msg") is False
+
+    class _CreateAfter422:
+        def __init__(self) -> None:
+            self.put_calls = 0
+
+        async def get(self, url: str, **kwargs: object) -> _FakeResp:
+            return _FakeResp(404)
+
+        async def put(self, url: str, **kwargs: object) -> _FakeResp:
+            self.put_calls += 1
+            return _FakeResp(201) if self.put_calls == 2 else _FakeResp(422)
+
+    pub = _make_publisher(monkeypatch, _CreateAfter422())
+    assert await pub.publish_file("x", "x", "msg") is True
+
+
+async def test_conflict_retry_can_recreate_file_deleted_before_initial_put(
+    monkeypatch,
+) -> None:
+    get_count = 0
+    put_bodies: list[dict[str, object]] = []
+
+    class _FakeClient:
+        async def __aenter__(self) -> _FakeClient:
+            return self
+
+        async def __aexit__(self, *_exc: object) -> None:
+            return None
+
+        async def get(self, _url: str, **_kwargs: object) -> _FakeResp:
+            nonlocal get_count
+            get_count += 1
+            return _FakeResp(404)
+
+        async def put(self, _url: str, **kwargs: object) -> _FakeResp:
+            body = kwargs.get("json")
+            assert isinstance(body, dict)
+            put_bodies.append(body)
+            if len(put_bodies) == 1:
+                return _FakeResp(409)
+            return _FakeResp(201)
+
+        async def aclose(self) -> None:
+            return None
+
+    pub = _make_publisher(monkeypatch, _FakeClient())
+    result = await pub.publish_file("output/sub.txt", "data", "msg")
+
+    assert result is True
+    assert get_count == 2
+    assert "sha" not in put_bodies[0]
+    assert "sha" not in put_bodies[1]
+
+
+@pytest.mark.parametrize(
+    "error",
+    [GitHubPublishError("rate limit exhausted"), ValueError("unsafe api base")],
+)
+async def test_422_recovery_propagates_deliberate_abort(
+    monkeypatch,
+    error: Exception,
+) -> None:
+    get_count = 0
+
+    class _FakeClient:
+        async def __aenter__(self) -> _FakeClient:
+            return self
+
+        async def __aexit__(self, *_exc: object) -> None:
+            return None
+
+        async def get(self, _url: str, **_kwargs: object) -> _FakeResp:
+            nonlocal get_count
+            get_count += 1
+            if get_count == 1:
+                return _FakeResp(404)
+            raise error
+
+        async def put(self, _url: str, **_kwargs: object) -> _FakeResp:
+            return _FakeResp(422)
+
+        async def aclose(self) -> None:
+            return None
+
+    pub = _make_publisher(monkeypatch, _FakeClient())
+    with pytest.raises(type(error), match=str(error)):
+        await pub.publish_file("output/sub.txt", "data", "msg")
+
+
+async def test_metadata_only_batch_has_typed_atomic_outcome(monkeypatch) -> None:
+    class _BatchClient:
+        def __init__(self) -> None:
+            self.refs_patched = False
+
+        async def get(self, url: str, **_kwargs: object) -> _FakeResp:
+            if "/ref/" in url:
+                return _FakeResp(200, {"object": {"sha": "base"}})
+            if "/commits/" in url:
+                return _FakeResp(200, {"tree": {"sha": "tree"}})
+            return _FakeResp(200, {"tree": []})
+
+        async def post(self, url: str, **_kwargs: object) -> _FakeResp:
+            if url.endswith("/blobs"):
+                return _FakeResp(201, {"sha": "blob"})
+            if url.endswith("/trees"):
+                return _FakeResp(201, {"sha": "tree-new"})
+            return _FakeResp(201, {"sha": "commit-new"})
+
+        async def patch(self, url: str, **_kwargs: object) -> _FakeResp:
+            assert "/git/ref/" in url
+            self.refs_patched = True
+            return _FakeResp(200, {})
+
+        async def aclose(self) -> None:
+            return None
+
+    client = _BatchClient()
+    pub = GitHubPublisher("token", "owner", "repo")
+    monkeypatch.setattr(pub, "_get_client", lambda: _client(client))
+    outcome = await pub.publish_files(
+        {"output/status.json": "new metadata"},
+        "refresh metadata",
+        metadata_paths={"output/status.json"},
+        subscription_paths={"output/subscription.txt"},
+    )
+
+    assert outcome.succeeded is True
+    assert outcome.state == "metadata_only"
+    assert outcome.changed == ["output/status.json"]
+    assert outcome.published == ["output/status.json"]
+    assert outcome.metadata_only is True
+    assert client.refs_patched is True
+
+
+def test_publish_outcome_post_init_keeps_state_atomic() -> None:
+    outcome = PublishOutcome(
+        requested=True,
+        succeeded=False,
+        changed=["output/new.txt"],
+        published=["output/new.txt"],
+    )
+    snapshot = outcome.as_dict()
+
+    assert outcome.failed is True
+    assert outcome.succeeded is False
+    assert outcome.state == "failed"
+    assert snapshot["failed"] is True
+    assert snapshot["succeeded"] is False
+    assert snapshot["state"] == "failed"
+
+    outcome.changed.append("later")
+    outcome.published.append("later")
+    assert snapshot["changed"] == ["output/new.txt"]
+    assert snapshot["published"] == ["output/new.txt"]
+
+    failed_by_path = PublishOutcome(
+        requested=True,
+        succeeded=True,
+        failed_paths=["output/bad.txt"],
+    )
+    assert failed_by_path.failed is True
+    assert failed_by_path.succeeded is False
+    assert failed_by_path.state == "failed"
+
+
+# ---------------------------------------------------------------------------
+# Final ref update: 422 conflict, bounded transient retry, applied-then-error
+# ---------------------------------------------------------------------------
+
+
+class _RefUpdateClient:
+    """Batch client whose final ref PATCH follows a scripted script.
+
+    Every other step of the Git Data API batch answers normally, so the
+    assertions can look purely at what the ref update did.
+    """
+
+    def __init__(
+        self,
+        patch_results: list[_FakeResp],
+        *,
+        head_after: dict[str, str] | None = None,
+        ref_reads: list[str] | None = None,
+    ) -> None:
+        self.patch_results = list(patch_results)
+        self.patch_calls = 0
+        self.patch_bodies: list[dict[str, object]] = []
+        self.ref_reads = 0
+        self.commit_parents: list[object] = []
+        self.head_after = head_after or {}
+        self.heads = list(ref_reads or [])
+
+    async def get(self, url: str, **_kwargs: object) -> _FakeResp:
+        if "/git/ref/heads/" in url:
+            index = self.ref_reads
+            self.ref_reads += 1
+            if index < len(self.heads):
+                return _FakeResp(200, {"object": {"sha": self.heads[index]}})
+            head = self.heads[-1] if self.heads else "base"
+            return _FakeResp(200, {"object": {"sha": self.head_after.get(head, head)}})
+        if "/git/commits/" in url:
+            return _FakeResp(200, {"tree": {"sha": "tree"}})
+        return _FakeResp(200, {"tree": []})
+
+    async def post(self, url: str, **kwargs: object) -> _FakeResp:
+        if url.endswith("/blobs"):
+            return _FakeResp(201, {"sha": "blob"})
+        if url.endswith("/trees"):
+            return _FakeResp(201, {"sha": "tree-new"})
+        body = kwargs.get("json")
+        if isinstance(body, dict):
+            self.commit_parents.append(body.get("parents"))
+        return _FakeResp(201, {"sha": f"commit-{self.patch_calls + 1}"})
+
+    async def patch(self, url: str, **kwargs: object) -> _FakeResp:
+        assert "/git/ref/heads/main" in url
+        body = kwargs.get("json")
+        assert isinstance(body, dict)
+        assert body["force"] is False
+        self.patch_bodies.append(dict(body))
+        self.patch_calls += 1
+        if self.patch_calls <= len(self.patch_results):
+            return self.patch_results[self.patch_calls - 1]
+        return _FakeResp(200, {})
+
+    async def aclose(self) -> None:
+        return None
+
+
+async def test_final_ref_update_recomputes_after_422_non_fast_forward(
+    monkeypatch,
+) -> None:
+    """A 422 on the ref PATCH is a head conflict, not a publish failure.
+
+    GitHub answers a non-fast-forward Git Data API ref update with 422, so
+    treating only 409 as a conflict threw away a fully uploaded batch instead
+    of refreshing the head and recomputing against the commit the branch
+    actually points at now.
+    """
+    client = _RefUpdateClient(
+        [_FakeResp(422, text="Update is not a fast forward")],
+        ref_reads=["base-1", "base-2"],
+    )
+    pub = GitHubPublisher("t", "o", "r")
+    monkeypatch.setattr(pub, "_get_client", lambda: _client(client))
+
+    outcome = await pub.publish_files({"output/subscription.txt": "new"}, "batch")
+
+    assert outcome.succeeded is True
+    assert outcome.changed == ["output/subscription.txt"]
+    assert client.patch_calls == 2
+    assert client.commit_parents == [["base-1"], ["base-2"]]
+    # The stale sha was never re-sent blindly: the retry recomputed a fresh commit.
+    assert client.patch_bodies[0]["sha"] == "commit-1"
+    assert client.patch_bodies[1]["sha"] == "commit-2"
+
+
+async def test_final_ref_update_gives_up_after_bounded_422_retries(monkeypatch) -> None:
+    """422 conflicts are bounded by _CONFLICT_RETRIES, then fail truthfully."""
+    from src.publisher.github import _CONFLICT_RETRIES
+
+    client = _RefUpdateClient(
+        [_FakeResp(422) for _ in range(_CONFLICT_RETRIES + 1)],
+        ref_reads=[f"base-{index}" for index in range(_CONFLICT_RETRIES + 2)],
+    )
+    pub = GitHubPublisher("t", "o", "r")
+    monkeypatch.setattr(pub, "_get_client", lambda: _client(client))
+
+    outcome = await pub.publish_files({"output/subscription.txt": "new"}, "batch")
+
+    assert outcome.succeeded is False
+    assert outcome.state == "failed"
+    assert client.patch_calls == _CONFLICT_RETRIES + 1
+
+
+@pytest.mark.parametrize("status", [500, 502, 503, 504])
+async def test_final_ref_update_retries_transient_5xx(monkeypatch, status: int) -> None:
+    """A transient 5xx on the ref PATCH is retried before giving up.
+
+    The update is an idempotent {sha, force: false} write, so retrying it is
+    safe: the batch is only discarded when the retry also fails.
+    """
+
+    async def no_sleep(_seconds: float) -> None:
+        return None
+
+    monkeypatch.setattr(asyncio, "sleep", no_sleep)
+    client = _RefUpdateClient(
+        [_FakeResp(status), _FakeResp(200, {})],
+        ref_reads=["base"],
+    )
+    pub = GitHubPublisher("t", "o", "r")
+    monkeypatch.setattr(pub, "_get_client", lambda: _client(client))
+
+    outcome = await pub.publish_files({"output/subscription.txt": "new"}, "batch")
+
+    assert outcome.succeeded is True
+    assert client.patch_calls == 2
+    assert client.patch_bodies[0] == client.patch_bodies[1]
+
+
+async def test_final_ref_update_waits_out_429_rate_limit(monkeypatch) -> None:
+    """A rate-limited ref PATCH sleeps and retries instead of failing the run."""
+    waits: list[httpx.Response] = []
+
+    async def fake_wait(response: httpx.Response) -> None:
+        waits.append(response)
+
+    client = _RefUpdateClient(
+        [
+            _FakeResp(429, headers={"Retry-After": "1"}),
+            _FakeResp(200, {}),
+        ],
+        ref_reads=["base"],
+    )
+    pub = GitHubPublisher("t", "o", "r")
+    monkeypatch.setattr(pub, "_get_client", lambda: _client(client))
+    monkeypatch.setattr(pub, "_wait_for_rate_limit", fake_wait)
+
+    outcome = await pub.publish_files({"output/subscription.txt": "new"}, "batch")
+
+    assert outcome.succeeded is True
+    assert client.patch_calls == 2
+    assert len(waits) == 1
+
+
+async def test_final_ref_update_verifies_applied_update_after_error(
+    monkeypatch,
+) -> None:
+    """An errored PATCH whose update did land is a success, verified by GET.
+
+    GitHub can apply the ref update and still answer with a 5xx. The batch
+    blobs are already uploaded, so the only honest check is the branch head.
+    """
+
+    async def no_sleep(_seconds: float) -> None:
+        return None
+
+    monkeypatch.setattr(asyncio, "sleep", no_sleep)
+    client = _RefUpdateClient(
+        [_FakeResp(502), _FakeResp(502)],
+        ref_reads=["base"],
+        head_after={"base": "commit-1"},
+    )
+    pub = GitHubPublisher("t", "o", "r")
+    monkeypatch.setattr(pub, "_get_client", lambda: _client(client))
+
+    outcome = await pub.publish_files({"output/subscription.txt": "new"}, "batch")
+
+    assert outcome.succeeded is True
+    assert outcome.published == ["output/subscription.txt"]
+    assert client.patch_calls == 2
+    # The verification read the ref a second time (once per PATCH attempt).
+    assert client.ref_reads == 2
+
+
+async def test_final_ref_update_fails_when_head_differs_after_error(
+    monkeypatch,
+) -> None:
+    """A persistently failed PATCH is never reported as published."""
+
+    async def no_sleep(_seconds: float) -> None:
+        return None
+
+    monkeypatch.setattr(asyncio, "sleep", no_sleep)
+    client = _RefUpdateClient(
+        [_FakeResp(500), _FakeResp(500)],
+        ref_reads=["base"],
+        head_after={"base": "some-other-commit"},
+    )
+    pub = GitHubPublisher("t", "o", "r")
+    monkeypatch.setattr(pub, "_get_client", lambda: _client(client))
+
+    outcome = await pub.publish_files({"output/subscription.txt": "new"}, "batch")
+
+    assert outcome.succeeded is False
+    assert outcome.state == "failed"
+    assert outcome.published == []
+    assert client.ref_reads == 2
+
+
+async def test_final_ref_update_fails_when_head_cannot_be_verified(
+    monkeypatch,
+) -> None:
+    """A failed verification lookup must not be read as a published branch."""
+
+    class _UnverifiableClient(_RefUpdateClient):
+        def __init__(self) -> None:
+            super().__init__([_FakeResp(500), _FakeResp(500)], ref_reads=["base"])
+
+        async def get(self, url: str, **kwargs: object) -> _FakeResp:
+            response = await super().get(url, **kwargs)
+            # The head reads fine while the batch is built, then GitHub answers
+            # the verification read with a body that carries no commit SHA.
+            if "/git/ref/heads/" in url and self.ref_reads > 1:
+                return _FakeResp(200, {})
+            return response
+
+    async def no_sleep(_seconds: float) -> None:
+        return None
+
+    monkeypatch.setattr(asyncio, "sleep", no_sleep)
+    client = _UnverifiableClient()
+    pub = GitHubPublisher("t", "o", "r")
+    monkeypatch.setattr(pub, "_get_client", lambda: _client(client))
+
+    outcome = await pub.publish_files({"output/subscription.txt": "new"}, "batch")
+
+    assert outcome.succeeded is False
+    assert outcome.published == []
+    assert client.ref_reads == 2
+
+
+async def test_ref_update_failure_message_names_status_and_retries() -> None:
+    """The operator-facing conflict error names the status and the bound."""
+    from src.publisher.github import GitHubPublisher as _GitHubPublisher
+
+    with pytest.raises(GitHubPublishError) as excinfo:
+        _GitHubPublisher._raise_batch_conflict(422, 2)
+    assert "422" in str(excinfo.value)
+    assert "2 retries" in str(excinfo.value)
+
+
+# ---------------------------------------------------------------------------
+# Commit/tree reads: nested tree SHA required, truncated trees rejected
+# ---------------------------------------------------------------------------
+
+
+async def test_git_commit_tree_requires_nested_tree_sha(monkeypatch) -> None:
+    """A commit body without a nested tree SHA fails closed.
+
+    The commit's own top-level "sha" is the commit object, so accepting it
+    would send a non-tree object as base_tree and silently build the new tree
+    on the wrong root.
+    """
+    pub = GitHubPublisher("t", "o", "r")
+
+    async def top_level_only(*_args: object, **_kwargs: object) -> _FakeResp:
+        return _FakeResp(200, {"sha": "commit-object-sha"})
+
+    monkeypatch.setattr(pub, "_request_response", top_level_only)
+    with pytest.raises(GitHubPublishError, match="no tree SHA"):
+        await pub._git_commit_tree("commit")
+
+    async def wrong_type(*_args: object, **_kwargs: object) -> _FakeResp:
+        return _FakeResp(200, {"sha": "commit", "tree": "tree-object-sha"})
+
+    monkeypatch.setattr(pub, "_request_response", wrong_type)
+    with pytest.raises(GitHubPublishError, match="no tree SHA"):
+        await pub._git_commit_tree("commit")
+
+    async def empty_nested(*_args: object, **_kwargs: object) -> _FakeResp:
+        return _FakeResp(200, {"sha": "commit", "tree": {"sha": ""}})
+
+    monkeypatch.setattr(pub, "_request_response", empty_nested)
+    with pytest.raises(GitHubPublishError, match="no tree SHA"):
+        await pub._git_commit_tree("commit")
+
+
+async def test_git_tree_entries_rejects_truncated_listing(monkeypatch) -> None:
+    """A truncated tree is a partial listing and must abort the publish.
+
+    Paths missing from a truncated tree look changed, so the publisher would
+    re-upload blobs that are already there and could replace a live file.
+    """
+    pub = GitHubPublisher("t", "o", "r")
+
+    async def truncated(*_args: object, **_kwargs: object) -> _FakeResp:
+        return _FakeResp(
+            200,
+            {"truncated": True, "tree": [{"path": "kept.txt", "sha": "sha"}]},
+        )
+
+    monkeypatch.setattr(pub, "_request_response", truncated)
+    with pytest.raises(GitHubPublishError, match="truncated"):
+        await pub._git_tree_entries("tree")
+
+
+async def test_publish_files_fails_closed_on_truncated_tree(monkeypatch) -> None:
+    """A truncated branch listing aborts the batch before any blob is written."""
+    posted: list[str] = []
+    patched: list[str] = []
+
+    class _TruncatedClient:
+        async def get(self, url: str, **_kwargs: object) -> _FakeResp:
+            if "/git/ref/heads/" in url:
+                return _FakeResp(200, {"object": {"sha": "base"}})
+            if "/git/commits/" in url:
+                return _FakeResp(200, {"tree": {"sha": "tree"}})
+            return _FakeResp(
+                200,
+                {"truncated": True, "tree": [{"path": "other.txt", "sha": "s"}]},
+            )
+
+        async def post(self, url: str, **_kwargs: object) -> _FakeResp:
+            posted.append(url)
+            return _FakeResp(201, {"sha": "created"})
+
+        async def patch(self, url: str, **_kwargs: object) -> _FakeResp:
+            patched.append(url)
+            return _FakeResp(200, {})
+
+        async def aclose(self) -> None:
+            return None
+
+    pub = GitHubPublisher("t", "o", "r")
+    monkeypatch.setattr(pub, "_get_client", lambda: _client(_TruncatedClient()))
+
+    outcome = await pub.publish_files({"output/subscription.txt": "new"}, "batch")
+
+    assert outcome.succeeded is False
+    assert outcome.state == "failed"
+    assert posted == []
+    assert patched == []
+
+
+# ---------------------------------------------------------------------------
+# _get_client: the SSRF preflight is cached for the client lifetime
+# ---------------------------------------------------------------------------
+
+
+async def test_warm_client_skips_repeated_preflight_dns(monkeypatch) -> None:
+    """The DNS-backed preflight runs once per client, not once per API call.
+
+    Re-resolving api.github.com before every call duplicated the pinned
+    transport's per-request resolution and let one transient resolver failure
+    fail a whole batch against an already-verified client.
+    """
+    checks: list[str] = []
+
+    async def counted(_url: str, *, timeout: float = 5.0) -> bool:
+        checks.append(_url)
+        return True
+
+    monkeypatch.setattr("src.publisher.github.is_safe_public_url", counted)
+    pub = GitHubPublisher("t", "o", "r", api_base="https://api.github.com")
+
+    client = await pub._get_client()
+    for _ in range(4):
+        assert await pub._get_client() is client
+
+    assert checks == ["https://api.github.com"]
+    await pub.aclose()
+
+
+async def test_warm_client_preflight_cache_resets_on_reuse(monkeypatch) -> None:
+    """A closed client re-runs the preflight: the verdict is per client."""
+    checks: list[str] = []
+
+    async def counted(_url: str, *, timeout: float = 5.0) -> bool:
+        checks.append(_url)
+        return True
+
+    monkeypatch.setattr("src.publisher.github.is_safe_public_url", counted)
+    pub = GitHubPublisher("t", "o", "r", api_base="https://api.github.com")
+
+    await pub._get_client()
+    await pub.aclose()
+    assert pub._client is None
+    await pub._get_client()
+
+    assert checks == ["https://api.github.com", "https://api.github.com"]
+    await pub.aclose()
+
+
+async def test_warm_client_preflight_cache_rechecks_new_api_base(
+    monkeypatch,
+) -> None:
+    """A changed api_base is re-validated instead of trusting the cache."""
+    checks: list[str] = []
+
+    async def counted(url: str, *, timeout: float = 5.0) -> bool:
+        checks.append(url)
+        return url == "https://api.github.com"
+
+    monkeypatch.setattr("src.publisher.github.is_safe_public_url", counted)
+    pub = GitHubPublisher("t", "o", "r", api_base="https://api.github.com")
+    await pub._get_client()
+
+    # A lookalike host is rejected by the official-origin check itself, and a
+    # warm client must not keep serving the previous verdict.
+    pub.api_base = "https://api.github.com.evil.example"
+    with pytest.raises(ValueError, match="exactly|lookalike"):
+        await pub._get_client()
+    await pub.aclose()
+
+    assert checks == ["https://api.github.com"]
+
+
+async def test_warm_client_dns_failure_after_verified_preflight(
+    monkeypatch,
+) -> None:
+    """A resolver hiccup cannot fail a batch against a warm client."""
+    verdicts = [True]
+
+    async def flaky(_url: str, *, timeout: float = 5.0) -> bool:
+        verdict = verdicts[0]
+        verdicts[0] = False
+        return verdict
+
+    monkeypatch.setattr("src.publisher.github.is_safe_public_url", flaky)
+    pub = GitHubPublisher("t", "o", "r", api_base="https://api.github.com")
+    client = await pub._get_client()
+
+    assert await pub._get_client() is client
+    await pub.aclose()
+
+
+async def test_preflight_refusal_never_reaches_the_transport(
+    monkeypatch,
+    caplog,
+) -> None:
+    """A non-public answer for the official host blocks the credentials.
+
+    api.github.com is pinned to the official origin by the api_base check, so
+    this is the only shape the preflight refusal can still take: the hostname
+    resolves into a non-public range. No client is built, so the bearer token
+    never leaves the process.
+    """
+
+    async def hijacked(_url: str, *, timeout: float = 5.0) -> bool:
+        return False
+
+    monkeypatch.setattr("src.publisher.github.is_safe_public_url", hijacked)
+    pub = GitHubPublisher("t", "secret", "o", "r", api_base="https://api.github.com")
+
+    with pytest.raises(ValueError, match="non-public"):
+        await pub._get_client()
+    assert pub._client is None
+    assert pub._preflight_api_base is None
+    assert "secret" not in caplog.text
+
+
+async def test_rejected_preflight_verdict_is_not_cached(monkeypatch) -> None:
+    """Only an affirmative verdict is remembered, so a retry can succeed."""
+    verdicts = [False, True]
+
+    async def recovering(_url: str, *, timeout: float = 5.0) -> bool:
+        verdict = verdicts[0]
+        verdicts[0] = True
+        return verdict
+
+    monkeypatch.setattr("src.publisher.github.is_safe_public_url", recovering)
+    pub = GitHubPublisher("t", "o", "r", api_base="https://api.github.com")
+
+    with pytest.raises(ValueError, match="non-public"):
+        await pub._get_client()
+
+    client = await pub._get_client()
+    assert client is not None
+    await pub.aclose()
+
+
+# ---------------------------------------------------------------------------
+# 3xx: never read a redirect target as metadata
+# ---------------------------------------------------------------------------
+
+
+class _RedirectBatchClient:
+    """A batch client whose every GET answers with a redirect + GitHub-shaped body.
+
+    The body carries exactly the fields the batch reads (``object.sha`` for the
+    ref, ``tree.sha`` for the commit, ``sha`` for a blob), because a 3xx is
+    handed back as a normal successful response and there is nothing
+    distinguishing its body from a real answer except the status.
+    """
+
+    def __init__(self, status: int) -> None:
+        self.status = status
+        self.calls: list[str] = []
+
+    async def get(self, url: str, **_kwargs: object) -> _FakeResp:
+        self.calls.append(f"get {url}")
+        if "/ref/" in url:
+            return _FakeResp(self.status, {"object": {"sha": "from-a-redirect"}})
+        if "/commits/" in url:
+            return _FakeResp(self.status, {"tree": {"sha": "from-a-redirect"}})
+        return _FakeResp(self.status, {"tree": [], "sha": "from-a-redirect"})
+
+    async def post(self, url: str, **_kwargs: object) -> _FakeResp:
+        self.calls.append(f"post {url}")
+        return _FakeResp(self.status, {"sha": "from-a-redirect"})
+
+    async def patch(self, url: str, **_kwargs: object) -> _FakeResp:
+        self.calls.append(f"patch {url}")
+        return _FakeResp(self.status, {"sha": "from-a-redirect"})
+
+    async def aclose(self) -> None:
+        return None
+
+
+@pytest.mark.parametrize("status", [301, 302, 307, 308])
+async def test_batch_never_publishes_from_a_redirect_body(
+    monkeypatch,
+    status: int,
+) -> None:
+    """A 3xx is refused before any metadata is read off the body.
+
+    The refusal used to sit inside the ``status >= 400`` block, so it never ran:
+    the batch parsed the redirect's JSON, found the ``sha`` fields it was
+    looking for, and reported a complete commit that GitHub had never made.
+    """
+    client = _RedirectBatchClient(status)
+    pub = GitHubPublisher("t", "o", "r")
+    monkeypatch.setattr(pub, "_get_client", lambda: _client(client))
+
+    outcome = await pub.publish_files({"output/subscription.txt": "data"}, "batch")
+
+    assert outcome.succeeded is False
+    assert outcome.failed is True
+    assert outcome.state == "failed"
+    # The whole batch is reported as failed, and the branch ref is never touched.
+    assert outcome.failed_paths == ["output/subscription.txt"]
+    assert outcome.published == []
+    assert [call for call in client.calls if call.startswith("patch")] == []
+    assert [call for call in client.calls if call.startswith("post")] == []
+
+
+@pytest.mark.parametrize("status", [301, 302, 307, 308])
+async def test_batch_redirect_names_the_status_and_stays_quiet_about_the_target(
+    monkeypatch,
+    status: int,
+    caplog,
+) -> None:
+    """The error says what happened, and never echoes the redirect target.
+
+    The ``Location`` is a URL from an untrusted response and this string lands in
+    ``run-summary.json``, so the message carries the status and nothing else.
+    """
+    client = _RedirectBatchClient(status)
+    pub = GitHubPublisher("t", "secret", "o", "r")
+    monkeypatch.setattr(pub, "_get_client", lambda: _client(client))
+
+    with pytest.raises(GitHubPublishError, match=f"HTTP {status}"):
+        await pub._request_response("get", "/repos/o/r/git/ref/heads/main")
+
+    assert "secret" not in caplog.text
+
+
+@pytest.mark.parametrize("status", [301, 302, 307, 308])
+async def test_legacy_sha_lookup_refuses_a_redirect_body(
+    monkeypatch,
+    status: int,
+) -> None:
+    """The legacy path must not adopt a redirect's ``sha`` as the file's.
+
+    That ``sha`` is the optimistic-lock token every later PUT carries, so
+    accepting one means the whole publish is built on a body GitHub never meant
+    us to read. It fails closed instead: no sha, no PUT, and the caller hears
+    about it.
+    """
+
+    class _RedirectGetClient:
+        def __init__(self) -> None:
+            self.put_calls = 0
+
+        async def get(self, _url: str, **_kwargs: object) -> _FakeResp:
+            return _FakeResp(status, {"sha": "from-a-redirect"})
+
+        async def put(self, _url: str, **_kwargs: object) -> _FakeResp:
+            self.put_calls += 1
+            return _FakeResp(201, {})
+
+        async def aclose(self) -> None:
+            return None
+
+    client = _RedirectGetClient()
+    pub = _make_publisher(monkeypatch, client)
+
+    with pytest.raises(GitHubPublishError, match="unexpected redirect"):
+        await pub._get_file_sha("output/subscription.txt")
+    assert client.put_calls == 0
+
+
+@pytest.mark.parametrize("status", [301, 302, 307, 308])
+async def test_legacy_put_refuses_to_report_a_redirect_as_published(
+    monkeypatch,
+    status: int,
+    caplog,
+) -> None:
+    """A 3xx PUT is a failed publish, in the primary and in both retry paths.
+
+    The verdict alone is not the point — a 3xx falls through to ``False`` either
+    way. The refusal is: each of the three places a PUT answer is read reports
+    the redirect as a redirect instead of letting it fall through to the 422
+    recovery or the generic ``raise_for_status`` tail, so a mislabelled error
+    cannot send an operator chasing a conflict that never happened.
+    """
+
+    class _RedirectPutClient:
+        def __init__(self, statuses: list[int]) -> None:
+            self.statuses = list(statuses)
+            self.put_bodies: list[dict[str, Any]] = []
+
+        async def get(self, _url: str, **_kwargs: object) -> _FakeResp:
+            return _FakeResp(404)
+
+        async def put(self, _url: str, **kwargs: object) -> _FakeResp:
+            body = kwargs.get("json")
+            assert isinstance(body, dict)
+            self.put_bodies.append(body)
+            return _FakeResp(self.statuses.pop(0) if self.statuses else status)
+
+        async def aclose(self) -> None:
+            return None
+
+    # Primary PUT, the 409-conflict retry and the 422 retry all land on the
+    # refusal: a redirect body must never be read as a publish.
+    for statuses in ([status], [409, status], [422, status]):
+        caplog.clear()
+        client = _RedirectPutClient(statuses)
+        pub = _make_publisher(monkeypatch, client)
+        assert await pub.publish_file("output/subscription.txt", "d", "m") is False
+        assert len(client.put_bodies) == len(statuses)
+        assert f"unexpected redirect (HTTP {status})" in caplog.text
+        assert "GitHub 422 publishing" not in caplog.text

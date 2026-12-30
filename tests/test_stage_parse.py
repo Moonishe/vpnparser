@@ -6,18 +6,23 @@ import logging
 import types
 from unittest.mock import AsyncMock, MagicMock, patch
 
+import httpx
 import pytest
 
 from src.parsers.base import Config
 from src.parsers.subscription import SubscriptionParser
 from src.scheduler.context import PipelineContext, PipelineState
 from src.scheduler.settings import Settings
+from src.scheduler.stages.filter import CountryFilter
 from src.scheduler.stages.parse import (
     LinkParser,
+    LLMFallbackParser,
     _result_default_country,
     _result_files,
     _result_name,
+    _RetryLimitedClient,
 )
+from src.sources.github import SourceBudget
 
 # Standard test UUID
 _UUID = "11111111-1111-4111-8111-111111111111"
@@ -311,12 +316,76 @@ class TestParseAllByList:
         grouped = await lp.parse_all_by_list([result])
         assert grouped == {}
 
+    async def test_total_link_budget_stops_before_config_creation(self) -> None:
+        lp = LinkParser(_make_context({"sources": {"max_total_links": 1}}))
+        result = _ns(
+            list_type="mixed",
+            files=[
+                ("one.txt", _vless("one.example")),
+                ("two.txt", _vless("two.example")),
+            ],
+            name="src",
+        )
+
+        with patch.object(
+            LinkParser, "parse_one_link", wraps=LinkParser.parse_one_link
+        ) as parse_link:
+            grouped = await lp.parse_all_by_list([result])
+
+        assert sum(len(bucket) for bucket in grouped.values()) == 1
+        assert parse_link.call_count == 1
+
+    async def test_total_link_byte_budget_stops_before_config_creation(self) -> None:
+        first = _vless("one.example")
+        lp = LinkParser(
+            _make_context(
+                {"sources": {"max_total_link_bytes": len(first.encode("utf-8"))}}
+            )
+        )
+        result = _ns(
+            list_type="mixed",
+            files=[("one.txt", first), ("two.txt", _vless("two.example"))],
+            name="src",
+        )
+
+        grouped = await lp.parse_all_by_list([result])
+
+        assert len(grouped["mixed"]) == 1
+        assert grouped["mixed"][0].address == "one.example"
+
+    async def test_oversized_link_is_rejected_before_parser(self) -> None:
+        lp = LinkParser(_make_context({"sources": {"max_link_chars": 32}}))
+        oversized = _vless("too-long.example") + "x" * 64
+
+        async def fake_extract(*_args):
+            return [oversized]
+
+        with (
+            patch.object(lp, "extract_links", side_effect=fake_extract),
+            patch.object(
+                LinkParser, "parse_one_link", wraps=LinkParser.parse_one_link
+            ) as parse_link,
+        ):
+            grouped = await lp.parse_all_by_list(
+                [_ns(list_type="mixed", files=[("f.txt", "x")], name="src")]
+            )
+
+        assert grouped == {}
+        assert parse_link.call_count == 0
+
     async def test_geoip_enriched(self) -> None:
         """GeoIP enrichment runs when enabled."""
-        ctx = _make_context({"validator": {"geoip_enabled": True}})
+        ctx = _make_context(
+            {
+                "validator": {
+                    "geoip_enabled": True,
+                    "geoip_api_url": "https://ip-api.com/json/{ip}",
+                }
+            }
+        )
         lp = LinkParser(ctx)
 
-        async def fake_enrich(configs, api_url="http://ip-api.com/json/{ip}", **_kw):
+        async def fake_enrich(configs, api_url="", **_kw):
             for c in configs:
                 c.country = "DE"
 
@@ -333,10 +402,8 @@ class TestParseAllByList:
             grouped = await lp.parse_all_by_list([result])
         assert grouped["blacklist"][0].country == "DE"
 
-    async def test_geoip_default_api_url_is_free_tier_http(self) -> None:
-        """The default endpoint is http: the free ip-api.com tier refuses
-        https (403 per request), which silently killed API enrichment while
-        still burning the rate limit."""
+    async def test_geoip_without_api_url_does_not_fall_back(self) -> None:
+        """An empty API setting fails closed instead of using a stale URL."""
         ctx = _make_context({"validator": {"geoip_enabled": True}})
         lp = LinkParser(ctx)
         seen_urls: list[str] = []
@@ -354,7 +421,7 @@ class TestParseAllByList:
                 name="src",
             )
             await lp.parse_all_by_list([result])
-        assert seen_urls == ["http://ip-api.com/json/{ip}"]
+        assert seen_urls == []
 
     async def test_geoip_respects_per_run_lookup_cap(
         self, caplog: pytest.LogCaptureFixture
@@ -365,6 +432,7 @@ class TestParseAllByList:
             {
                 "validator": {
                     "geoip_enabled": True,
+                    "geoip_api_url": "https://ip-api.com/json/{ip}",
                     "geoip_max_lookups": 2,
                     "geoip_requests_per_minute": 40,
                 },
@@ -402,6 +470,7 @@ class TestParseAllByList:
             {
                 "validator": {
                     "geoip_enabled": True,
+                    "geoip_api_url": "https://ip-api.com/json/{ip}",
                     "geoip_max_lookups": 2,
                 },
             },
@@ -441,7 +510,14 @@ class TestParseAllByList:
     ) -> None:
         """GeoIP exception is caught and logged as warning."""
         caplog.set_level(logging.WARNING)
-        ctx = _make_context({"validator": {"geoip_enabled": True}})
+        ctx = _make_context(
+            {
+                "validator": {
+                    "geoip_enabled": True,
+                    "geoip_api_url": "https://ip-api.com/json/{ip}",
+                }
+            }
+        )
         lp = LinkParser(ctx)
 
         with patch(
@@ -636,6 +712,48 @@ class TestLlmFallback:
             result = await lp.llm_fallback("x" * 200, "f.txt", "src")
         assert result == [_vless("x.com")]
 
+    async def test_hard_call_budget_caps_retries(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        lp = LinkParser(
+            _make_context(
+                {
+                    "llm": {
+                        "enabled": True,
+                        "min_text_length": 10,
+                        "max_calls_per_run": 1,
+                        "max_calls_per_source": 1,
+                    }
+                }
+            )
+        )
+        monkeypatch.setenv("LLM_API_KEY", "test-key")
+        calls = 0
+
+        class _Client:
+            async def post(self, url, **_kwargs):
+                nonlocal calls
+                calls += 1
+                return httpx.Response(503, request=httpx.Request("POST", url))
+
+            async def aclose(self) -> None:
+                return None
+
+        async def safe_url(_url: str, *, timeout: float = 5.0) -> bool:
+            return True
+
+        monkeypatch.setattr(
+            "src.parsers.llm_fallback.httpx.AsyncClient", lambda *a, **kw: _Client()
+        )
+        monkeypatch.setattr("src.utils.net.is_safe_public_url", safe_url)
+
+        result = await lp.llm_fallback("x" * 200, "f.txt", "src")
+
+        assert result == []
+        assert calls == 1
+        assert lp._llm_calls_made == 1
+        assert lp._llm_calls_per_source["src"] == 1
+
     async def test_llm_extract_exception(self, monkeypatch: pytest.MonkeyPatch) -> None:
         """LLM extract raises exception -> []."""
         ctx = _make_context({"llm": {"enabled": True}})
@@ -812,7 +930,13 @@ class TestGeoIPCandidateSelection:
         configs that only GeoIP can resolve were left behind.
         """
         ctx = _make_context(
-            {"validator": {"geoip_enabled": True, "geoip_max_lookups": 2}},
+            {
+                "validator": {
+                    "geoip_enabled": True,
+                    "geoip_api_url": "https://ip-api.com/json/{ip}",
+                    "geoip_max_lookups": 2,
+                }
+            },
         )
         lp = LinkParser(ctx)
         enriched: list[str] = []
@@ -857,6 +981,102 @@ class TestGeoIPCandidateSelection:
             await lp.parse_all_by_list([result])
 
         assert enriched == []
+
+    async def test_hostname_stamp_is_not_frozen_before_geoip(self) -> None:
+        """A host-only match must stay correctable, not be stamped at parse.
+
+        "de01.example.com" is a hostname inference — hostings stamp the
+        fronting POP into the name, so a German-looking host can be anywhere.
+        Assigning it in the parse stage set Config.country, which is exactly
+        what made filter_countries skip the config and what the lookup was
+        supposed to confirm. GeoIP's answer must win when it has one.
+        """
+        ctx = _make_context(
+            {
+                "validator": {
+                    "geoip_enabled": True,
+                    "geoip_api_url": "https://ip-api.com/json/{ip}",
+                }
+            }
+        )
+        lp = LinkParser(ctx)
+        enriched: list[str] = []
+
+        async def fake_enrich(configs, api_url=None, **kwargs):
+            enriched.extend(cfg.address for cfg in configs)
+            for cfg in configs:
+                cfg.country = "NL"
+
+        with patch(
+            "src.validators.geoip.enrich_configs_geoip",
+            side_effect=fake_enrich,
+        ):
+            result = _ns(
+                list_type="blacklist",
+                files=[("a.txt", _vless("de01.example.com", remark="node-7"))],
+                name="src",
+            )
+            grouped = await lp.parse_all_by_list([result])
+
+        assert enriched == ["de01.example.com"]
+        assert grouped["blacklist"][0].country == "NL"
+
+    async def test_remark_stamp_is_still_frozen_at_parse(self) -> None:
+        """The opposite side of the same rule: an operator label is settled.
+
+        Stamping it here is what keeps the country filter from re-running the
+        same regex-heavy detection over the whole corpus a second time.
+        """
+        ctx = _make_context(
+            {
+                "validator": {
+                    "geoip_enabled": True,
+                    "geoip_api_url": "https://ip-api.com/json/{ip}",
+                }
+            }
+        )
+        lp = LinkParser(ctx)
+        enriched: list[str] = []
+
+        async def fake_enrich(configs, api_url=None, **kwargs):
+            enriched.extend(cfg.address for cfg in configs)
+
+        with patch(
+            "src.validators.geoip.enrich_configs_geoip",
+            side_effect=fake_enrich,
+        ):
+            result = _ns(
+                list_type="blacklist",
+                files=[("a.txt", _vless("de01.example.com", remark="DE-01"))],
+                name="src",
+            )
+            grouped = await lp.parse_all_by_list([result])
+
+        assert enriched == []
+        assert grouped["blacklist"][0].country == "DE"
+
+    async def test_hostname_only_stamp_still_reaches_the_country_filter(
+        self,
+    ) -> None:
+        """Deferring the guess to the filter must not lose it.
+
+        With GeoIP off there is no second opinion, so the country filter has to
+        apply the same hostname rule itself — otherwise a host-only stamp
+        would disappear entirely instead of merely being deferred.
+        """
+        ctx = _make_context({"validator": {"geoip_enabled": False}})
+        lp = LinkParser(ctx)
+        result = _ns(
+            list_type="blacklist",
+            files=[("a.txt", _vless("de01.example.com", remark="node-7"))],
+            name="src",
+        )
+        grouped = await lp.parse_all_by_list([result])
+        assert grouped["blacklist"][0].country is None
+
+        stage = CountryFilter(ctx)
+        kept = stage.filter_countries(grouped["blacklist"], list_type="blacklist")
+        assert [c.country for c in kept] == ["DE"]
 
 
 # ===========================================================================
@@ -950,3 +1170,278 @@ def test_geoip_priority_sorts_unsupported_iso_last() -> None:
     cfgs = [no, de, plain]
     cfgs.sort(key=_geoip_priority)
     assert [c.address for c in cfgs] == ["a.example", "c.example", "b.example"]
+
+
+class TestParserBudgetEdges:
+    def test_prepare_links_reports_file_and_character_drops(self) -> None:
+        lp = LinkParser(_make_context())
+        budget = SourceBudget(max_bytes=100, max_links=10)
+        links = [_vless("one.example"), "v" * 40, _vless("two.example")]
+        prepared, dropped = lp._prepare_links(
+            links,
+            budget,
+            max_links_per_file=2,
+            max_link_chars=20,
+        )
+        assert prepared == []
+        assert dropped == 3
+
+    def test_prepare_links_stops_at_total_byte_boundary(self) -> None:
+        lp = LinkParser(_make_context())
+        first = "vless://one"
+        second = "trojan://two"
+        budget = SourceBudget(max_bytes=len(first), max_links=10)
+        prepared, dropped = lp._prepare_links(
+            [first, second],
+            budget,
+            max_links_per_file=2,
+            max_link_chars=100,
+        )
+        assert prepared == [first]
+        assert dropped == 1
+        assert budget.remaining_bytes == 0
+
+    async def test_total_link_budget_allows_exact_limit(self) -> None:
+        link = _vless("exact.example")
+        lp = LinkParser(
+            _make_context(
+                {
+                    "sources": {
+                        "max_total_links": 1,
+                        "max_total_link_bytes": len(link.encode("utf-8")),
+                    }
+                }
+            )
+        )
+        result = _ns(
+            list_type="mixed",
+            files=[("exact.txt", link), ("extra.txt", _vless("extra.example"))],
+            name="src",
+        )
+        grouped = await lp.parse_all_by_list([result])
+        assert len(grouped["mixed"]) == 1
+        assert grouped["mixed"][0].address == "exact.example"
+
+    async def test_oversized_link_is_dropped_before_budget_charge(self) -> None:
+        lp = LinkParser(_make_context({"sources": {"max_link_chars": 8}}))
+        budget = SourceBudget(max_bytes=100, max_links=10)
+        prepared, dropped = lp._prepare_links(
+            [_vless("large.example")],
+            budget,
+            max_links_per_file=10,
+            max_link_chars=8,
+        )
+        assert prepared == []
+        assert dropped == 1
+        assert budget.remaining_bytes == 100
+
+
+class TestLlmHardCaps:
+    async def test_zero_run_budget_disables_calls(self, monkeypatch) -> None:
+        monkeypatch.setenv("LLM_API_KEY", "key")
+        lp = LinkParser(
+            _make_context({"llm": {"enabled": True, "max_calls_per_run": 0}})
+        )
+        assert await lp.llm_fallback("x" * 200, "f.txt", "src") == []
+
+    async def test_exhausted_run_budget_stops_before_parser(self, monkeypatch) -> None:
+        monkeypatch.setenv("LLM_API_KEY", "key")
+        lp = LinkParser(
+            _make_context({"llm": {"enabled": True, "max_calls_per_run": 1}})
+        )
+        lp._llm_calls_made = 1
+        assert await lp.llm_fallback("x" * 200, "f.txt", "src") == []
+
+    async def test_exhausted_source_budget_stops_before_parser(
+        self, monkeypatch
+    ) -> None:
+        monkeypatch.setenv("LLM_API_KEY", "key")
+        lp = LinkParser(
+            _make_context(
+                {
+                    "llm": {
+                        "enabled": True,
+                        "max_calls_per_run": 10,
+                        "max_calls_per_source": 1,
+                    }
+                }
+            )
+        )
+        lp._llm_calls_per_source["src"] = 1
+        assert await lp.llm_fallback("x" * 200, "f.txt", "src") == []
+
+    async def test_zero_source_cap_is_unlimited(self, monkeypatch) -> None:
+        monkeypatch.setenv("LLM_API_KEY", "key")
+        fake = MagicMock()
+        fake.http_attempts = 1
+        fake.extract_links = AsyncMock(return_value=[])
+        monkeypatch.setattr(
+            "src.scheduler.stages.parse.LLMFallbackParser",
+            lambda **_kwargs: fake,
+        )
+        monkeypatch.setattr(
+            "src.scheduler.stages.parse.should_use_llm",
+            lambda *_args, **_kwargs: True,
+        )
+        lp = LinkParser(
+            _make_context(
+                {
+                    "llm": {
+                        "enabled": True,
+                        "max_calls_per_run": 10,
+                        "max_calls_per_source": 0,
+                    }
+                }
+            )
+        )
+        assert await lp.llm_fallback("x" * 200, "f.txt", "src") == []
+        assert lp._llm_calls_made == 1
+
+    async def test_malformed_attempt_counter_is_charged_once(self, monkeypatch) -> None:
+        monkeypatch.setenv("LLM_API_KEY", "key")
+
+        class _BadAttempts:
+            @property
+            def http_attempts(self):
+                raise TypeError("not numeric")
+
+            async def extract_links(self, _text: str) -> list[str]:
+                return []
+
+        fake = _BadAttempts()
+        monkeypatch.setattr(
+            "src.scheduler.stages.parse.LLMFallbackParser",
+            lambda **_kwargs: fake,
+        )
+        monkeypatch.setattr(
+            "src.scheduler.stages.parse.should_use_llm",
+            lambda *_args, **_kwargs: True,
+        )
+        lp = LinkParser(_make_context({"llm": {"enabled": True}}))
+        lp._llm_parser = fake
+        assert await lp.llm_fallback("x" * 200, "f.txt", "src") == []
+        assert lp._llm_calls_made == 1
+
+    async def test_exception_with_malformed_counter_is_still_charged(
+        self, monkeypatch
+    ) -> None:
+        monkeypatch.setenv("LLM_API_KEY", "key")
+
+        class _BadAttempts:
+            @property
+            def http_attempts(self):
+                raise TypeError("not numeric")
+
+            async def extract_links(self, _text: str) -> list[str]:
+                raise RuntimeError("provider failed")
+
+        fake = _BadAttempts()
+        monkeypatch.setattr(
+            "src.scheduler.stages.parse.LLMFallbackParser",
+            lambda **_kwargs: fake,
+        )
+        monkeypatch.setattr(
+            "src.scheduler.stages.parse.should_use_llm",
+            lambda *_args, **_kwargs: True,
+        )
+        lp = LinkParser(_make_context({"llm": {"enabled": True}}))
+        lp._llm_parser = fake
+        assert await lp.llm_fallback("x" * 200, "f.txt", "src") == []
+        assert lp._llm_calls_made == 1
+        assert lp._llm_calls_per_source["src"] == 1
+
+
+class TestLlmClientLifecycle:
+    async def test_retry_limited_client_blocks_over_budget_request(self) -> None:
+        owner = types.SimpleNamespace(
+            _retry_attempts=2,
+            max_retries=2,
+            http_attempts=2,
+        )
+        underlying = MagicMock()
+        limited = _RetryLimitedClient(underlying, owner)
+        response = await limited.post("https://api.example")
+        assert response.status_code == 400
+        assert owner.http_attempts == 1
+        underlying.post.assert_not_called()
+
+    async def test_retry_limited_client_closes_underlying_client(self) -> None:
+        owner = types.SimpleNamespace(_retry_attempts=0, max_retries=2, http_attempts=0)
+        underlying = MagicMock()
+        underlying.aclose = AsyncMock()
+        limited = _RetryLimitedClient(underlying, owner)
+        await limited.aclose()
+        underlying.aclose.assert_awaited_once()
+
+    async def test_link_parser_aclose_handles_missing_and_failing_closers(self) -> None:
+        lp = LinkParser(_make_context())
+        await lp.aclose()
+        lp._llm_parser = object()
+        await lp.aclose()
+
+        class _FailingCloser:
+            async def aclose(self) -> None:
+                raise RuntimeError("close failed")
+
+        lp._llm_parser = _FailingCloser()
+        await lp.aclose()
+        assert lp._llm_parser is None
+
+    async def test_wrapped_llm_parser_clears_retry_client(self) -> None:
+        parser = object.__new__(LLMFallbackParser)
+        parser._retry_limited_client = object()
+        parser._client = None
+        await parser.aclose()
+        assert parser._retry_limited_client is None
+
+
+class TestOfflineGeoipFallback:
+    async def test_offline_database_path_enriches_configs(self, monkeypatch) -> None:
+        seen: dict[str, object] = {}
+
+        async def ensure(**kwargs):
+            seen.update(kwargs)
+            return "geo.mmdb"
+
+        async def enrich(configs, path):
+            seen["path"] = path
+            for config in configs:
+                config.country = "DE"
+
+        monkeypatch.setattr("src.validators.geoip.ensure_geoip_database", ensure)
+        monkeypatch.setattr("src.validators.geoip.enrich_configs_geoip_offline", enrich)
+        lp = LinkParser(
+            _make_context(
+                {
+                    "validator": {
+                        "geoip_enabled": True,
+                        "geoip_mmdb_file": "geo.mmdb",
+                        "geoip_mmdb_url": "https://example.com/geo",
+                        "geoip_mmdb_sha256": "abc",
+                    }
+                }
+            )
+        )
+        result = _ns(
+            list_type="mixed",
+            files=[("f.txt", _vless("offline.example"))],
+            name="src",
+        )
+        grouped = await lp.parse_all_by_list([result])
+        assert grouped["mixed"][0].country == "DE"
+        assert seen["path"] == "geo.mmdb"
+        assert seen["url"] == "https://example.com/geo"
+        assert seen["sha256"] == "abc"
+
+    async def test_offline_database_failure_falls_back(
+        self, monkeypatch, caplog
+    ) -> None:
+        caplog.set_level("WARNING")
+
+        async def fail(**_kwargs):
+            raise RuntimeError("database unavailable")
+
+        monkeypatch.setattr("src.validators.geoip.ensure_geoip_database", fail)
+        lp = LinkParser(_make_context())
+        assert await lp._ensure_offline_geoip({}, "geo.mmdb") is None
+        assert "Offline GeoIP database unavailable" in caplog.text

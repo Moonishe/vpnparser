@@ -3,8 +3,10 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import sys
 import tempfile
+from dataclasses import replace
 from pathlib import Path
 
 # Ensure src is importable
@@ -25,10 +27,10 @@ def test_edge1_empty_sources_writes_empty_splits(tmp_path):
     sources = tmp_path / "sources.json"
     sources.write_text('{"sources": []}', encoding="utf-8")
 
-    # Use absolute paths inside tmp_path for split outputs
-    bl_path = str(tmp_path / "subscription-blacklist.txt")
-    wl_path = str(tmp_path / "subscription-whitelist.txt")
-    combined = str(tmp_path / "subscription.txt")
+    root = Path(resolve_safe_output_path("."))
+    bl_path = str(root / "subscription-blacklist.txt")
+    wl_path = str(root / "subscription-whitelist.txt")
+    combined = str(root / "subscription.txt")
 
     settings = tmp_path / "settings.yaml"
     settings.write_text(
@@ -263,9 +265,22 @@ def test_edge5_tls_validator_security_types(monkeypatch):
 # --- Edge Case 5b: TLS with is_alive pre-set from TCP check -----------------
 
 
-def test_edge5b_tls_with_pre_set_is_alive(monkeypatch):
-    """BUG CHECK: if is_alive=False from TCP check and security='none',
-    TLS validator passes it - is this correct?"""
+def test_edge5b_tls_stage_ignores_tcp_verdict_for_plaintext(monkeypatch):
+    """Characterization: the TLS stage does not re-judge a TCP-dead plaintext config.
+
+    With ``security='none'`` there is no TLS to validate, so ``validate_configs_tls``
+    passes the config through and only the TCP stage's ``is_alive`` verdict
+    applies. The behaviour is deliberate (TLS has nothing to say about a
+    plaintext transport) and is named for what it asserts — the previous name
+    called it ``BUG CHECK`` and embedded "BUG: ..." in the assertion message,
+    which pinned a known-bad contract with no ``xfail``: anyone who later made
+    the TLS stage honour a TCP failure would get a red test with no way to tell
+    whether the change was intended.
+
+    If the stage is ever changed to drop ``is_alive=False`` configs
+    unconditionally, this test must be rewritten, not deleted: the drop is a
+    pipeline behaviour change and belongs in CHANGELOG.
+    """
 
     async def fake_tls_check(*args, **kwargs):
         return True
@@ -282,11 +297,16 @@ def test_edge5b_tls_with_pre_set_is_alive(monkeypatch):
         is_alive=False,  # TCP check said it's dead
     )
     result = asyncio.run(tls_module.validate_configs_tls([cfg]))
-    # BUG: This config passes TLS check even though TCP said it's dead!
-    # The TLS filter only checks is_alive for tls/reality, not for none
-    assert result == [cfg], "BUG: security=none with is_alive=False passes TLS"
+    assert result == [cfg]
+    # The pass-through happens because a plaintext config is not a TLS
+    # candidate at all — the contrast that makes this intentional rather than
+    # accidental. Checked through the stage's own predicate, not by running a
+    # second handshake.
+    assert tls_module._is_tls_config(cfg) is False
+    assert tls_module._is_tls_config(replace(cfg, security="tls")) is True
     print(
-        "EDGE 5b: NOTED - security=none + is_alive=False passes TLS (by design, TLS only checks TLS)"
+        "EDGE 5b: PASS - plaintext (security=none) is not a TLS candidate and "
+        "passes through; tls/reality is checked"
     )
 
 
@@ -357,12 +377,17 @@ def test_edge7_publish_files_dedup(monkeypatch):
     print("EDGE 7: PASS - dict.fromkeys deduplicates correctly")
 
 
-def test_empty_run_publishes_all_subscription_outputs(tmp_path, monkeypatch):
-    """With min_publish_configs: 0 an empty run publishes the full artifact set.
+def test_empty_run_publishes_only_metadata_even_with_the_floor_disabled(
+    tmp_path, monkeypatch
+):
+    """With min_publish_configs: 0 an empty run still publishes no placeholder.
 
-    Default behavior keeps remote subscription files untouched (see
-    test_finish_empty_run_keeps_remote_subscription_by_default); the opt-out
-    preserves the historical publish-everything contract.
+    The opt-out disables the *count* floor only: every artifact of an empty run
+    is a watermark-only placeholder, and publishing one replaces a working
+    published subscription with nothing. See also
+    test_finish_empty_run_keeps_remote_subscription_by_default, which is the
+    same contract under the default floor; the local placeholders are still
+    written, because the workflow's verify step reads them.
     """
     sources = tmp_path / "sources.json"
     sources.write_text('{"sources": []}', encoding="utf-8")
@@ -371,7 +396,7 @@ def test_empty_run_publishes_all_subscription_outputs(tmp_path, monkeypatch):
     # by _repo_path_for instead of committed as a garbage commit path), and
     # the settings/output tree must live under the isolated project root.
     root = Path(resolve_safe_output_path("."))
-    settings_out = root / "out"
+    settings_out = root / "output"
     settings_out.mkdir(exist_ok=True)
 
     combined = str(settings_out / "subscription.txt")
@@ -379,7 +404,7 @@ def test_empty_run_publishes_all_subscription_outputs(tmp_path, monkeypatch):
     bl = str(settings_out / "subscription-blacklist.txt")
     wl = str(settings_out / "subscription-whitelist.txt")
     summary = str(settings_out / "run-summary.json")
-    health = str(tmp_path / "health-history.json")
+    health = str(settings_out / "health-history.json")
 
     settings = tmp_path / "settings.yaml"
     settings.write_text(
@@ -416,9 +441,21 @@ publisher:
 
     for path in (combined, mix, bl, wl, summary):
         assert Path(path).exists(), f"missing local artifact {path}"
-        assert path in published, f"empty run did not publish {path}; got {published}"
-
-    print("EMPTY PUBLISH: PASS - all subscription outputs published on empty run")
+    for path in (combined, mix, bl, wl):
+        assert path not in published, (
+            f"empty run published the placeholder {path}; got {published}"
+        )
+    # Metadata is still published, so tooling sees the empty status.
+    assert summary in published
+    # ...and the summary says so itself, naming every withheld artifact
+    # (repo-relative, the way the summary reports paths).
+    withheld = json.loads(Path(summary).read_text(encoding="utf-8"))["publish"][
+        "withheld"
+    ]
+    assert sorted(Path(item).name for item in withheld) == sorted(
+        Path(item).name for item in (combined, mix, bl, wl)
+    )
+    print("EMPTY PUBLISH: PASS - empty run publishes metadata only")
 
 
 # --- FIXED: _split_output_files collision — first wins, warn ---------------

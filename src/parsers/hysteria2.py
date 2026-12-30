@@ -6,10 +6,8 @@ Hysteria2 links look like:
 
 Query parameters:
     sni       — TLS SNI
-    insecure  — skip cert verification (0/1).  Accepted but NOT validated or
-                stored: Config has no field for it, so the value only
-                survives inside ``raw_link`` (the pipeline publishes links
-                verbatim and clients apply it themselves).
+    insecure  — skip certificate verification
+    pinSHA256 — pinned certificate SHA-256
     alpn      — TLS ALPN
     obfs      — obfuscation type (salamander)
     obfs-password — obfuscation password
@@ -19,26 +17,30 @@ Query parameters:
 Hysteria2 also supports *port hopping*: the port component may be a range or a
 comma-separated list (``host:443-500``, ``host:443,8443``); panels that cannot
 put the range into the authority emit the same spec as the ``mport`` query
-param instead.
+param instead. The two spellings are MERGED into one port set rather than
+picking a winner, so ``host:8443?mport=443-500`` keeps both ports; the port
+stored on the :class:`~src.parsers.base.Config` is the one the authority named
+(else the lowest of the set), and the full spec survives in
+``hopping_port_range`` for the Clash ``ports`` field and the dedup key.
 """
 
 from __future__ import annotations
 
 import re
 from typing import ClassVar
-from urllib.parse import unquote
+from urllib.parse import quote
 
 from src.parsers.base import (
     BaseParser,
     Config,
+    _rewrite_userinfo,
+    _safe_unquote,
     extract_remark,
     parse_qs_single,
     split_host_port,
+    tls_verification_from_query,
 )
 
-# Port-hopping spec: at least two ports joined by "-" (range) or "," (list).
-# ASCII digits only — ``\d`` would also match e.g. Arabic-Indic numerals, which
-# no client accepts.
 _PORT_HOPPING_RE = re.compile(r"[0-9]{1,5}(?:[-,][0-9]{1,5})+")
 
 
@@ -47,52 +49,125 @@ def _clean_obfs(value: str | None) -> str | None:
     return value.strip() if value and value.strip() else None
 
 
-def _collapse_port_hopping(hostport: str) -> str:
-    """Reduce a hysteria2 port-hopping ``host:port`` to its first port.
+def _validate_port_spec(value: str) -> tuple[str | None, int] | None:
+    if not value or not value.isascii() or not _PORT_HOPPING_RE.fullmatch(value):
+        single = value.isascii() and value.isdigit()
+        if not single:
+            return None
+    first_port: int | None = None
+    hopping = "," in value
+    for entry in value.split(","):
+        parts = entry.split("-")
+        if len(parts) == 1:
+            start_text = end_text = parts[0]
+        elif len(parts) == 2:
+            start_text, end_text = parts
+            hopping = True
+        else:
+            return None
+        if not start_text or not end_text:
+            return None
+        if not start_text.isascii() or not start_text.isdigit():
+            return None
+        if not end_text.isascii() or not end_text.isdigit():
+            return None
+        try:
+            start = int(start_text)
+            end = int(end_text)
+        except (ValueError, OverflowError):
+            # int() rejects over-long digit strings (sys digit limit) —
+            # a port spec that cannot become an int is not a valid spec.
+            return None
+        if not (1 <= start <= 65535 and 1 <= end <= 65535 and start <= end):
+            return None
+        if first_port is None:
+            first_port = start
+    if first_port is None:
+        return None
+    return (value if hopping else None, first_port)
 
-    Port hopping (``host:443-500``, ``host:443,8443``) is standard hysteria2 and
-    appears in public subscriptions, but :func:`split_host_port` needs a single
-    integer.  Clients connect to the first port of the spec, so that is what the
-    :class:`Config` gets; ``raw_link`` keeps the full spec for the output files.
+
+def _port_spans(value: str) -> list[tuple[int, int]]:
+    """Expand a validated port spec into inclusive ``(first, last)`` spans."""
+    spans: list[tuple[int, int]] = []
+    for entry in value.split(","):
+        start_text, separator, end_text = entry.partition("-")
+        try:
+            start = int(start_text)
+            end = int(end_text) if separator else start
+        except (ValueError, TypeError):
+            msg = f"invalid port spec {value!r}"
+            raise ValueError(msg) from None
+        spans.append((start, end))
+    return spans
+
+
+def merge_port_specs(specs: list[str]) -> tuple[str, int]:
+    """Merge authority-port and ``?mport=`` specs into ONE port set.
+
+    Both spellings describe the same endpoint and a panel may emit both (an
+    explicit port plus a hopping range), so they are combined instead of one
+    winning: letting the authority port win silently threw the hopping range
+    away, and the link then hashed like a non-hopping one — deduplicate()
+    published the same server twice and the "ports" hint vanished from the
+    Clash entry.
 
     Args:
-        hostport: ``host:port`` component with the path/query already stripped.
+        specs: Non-empty list of validated port specs (single port, ``a-b``
+            range or ``a,b`` list), in authority-then-query order. Only the
+            first one is dialled.
 
     Returns:
-        *hostport* with a port-hopping spec replaced by its first port, or
-        *hostport* unchanged when the port is a plain number (or absent).
+        ``(merged, first_port)`` where *merged* is the canonical spec of the
+        union (sorted, overlapping/adjacent spans merged, single ports kept as
+        ``n``) and *first_port* is the port the authority named, else the
+        lowest port of the merged set — the one :class:`Config` stores.
+
+    Raises:
+        ValueError: *specs* is empty (nothing to merge, no port to dial) or
+            holds an unvalidated spec (fail-closed with a clear reason
+            instead of an ``int()`` conversion error).
     """
-    host_part, sep, port_part = hostport.rpartition(":")
-    if not sep or not _PORT_HOPPING_RE.fullmatch(port_part):
-        return hostport
-    first_port = port_part.replace(",", "-").split("-", 1)[0]
-    return f"{host_part}:{first_port}"
+    if not specs:
+        msg = "merge_port_specs needs at least one validated port spec"
+        raise ValueError(msg)
+    if not isinstance(specs, list) or any(
+        not isinstance(spec, str) or _validate_port_spec(spec) is None for spec in specs
+    ):
+        msg = f"merge_port_specs needs validated port specs, got {specs!r}"
+        raise ValueError(msg)
+    spans: list[tuple[int, int]] = []
+    for spec in specs:
+        spans.extend(_port_spans(spec))
+    merged: list[tuple[int, int]] = []
+    for start, end in sorted(spans):
+        if merged and start <= merged[-1][1] + 1:
+            previous_start, previous_end = merged[-1]
+            merged[-1] = (previous_start, max(previous_end, end))
+        else:
+            merged.append((start, end))
+    canonical = ",".join(
+        str(start) if start == end else f"{start}-{end}" for start, end in merged
+    )
+    return canonical, _port_spans(specs[0])[0][0]
 
 
-def _extract_hopping_range(hostport: str) -> str | None:
-    """Return the original port-hopping spec from *hostport*, if any.
-
-    Called on the authority *before* :func:`_collapse_port_hopping` so the
-    full range/list (``443-500``, ``443,8443``) survives in
-    ``Config.hopping_port_range`` and the dedup key. A plain port returns
-    ``None``. Bracketed IPv6 is handled without rpartitioning inside ``[]``.
-    """
-    hp = (hostport or "").strip()
-    if not hp:
-        return None
-    if hp.startswith("["):
-        close = hp.find("]")
+def _authority_port(hostport: str) -> str | None:
+    value = (hostport or "").strip()
+    if value.startswith("["):
+        close = value.find("]")
         if close == -1:
             return None
-        rest = hp[close + 1 :]
-        if not rest.startswith(":"):
-            return None
-        port_part = rest[1:]
-        return port_part if _PORT_HOPPING_RE.fullmatch(port_part) else None
-    if ":" not in hp:
+        rest = value[close + 1 :]
+        # ``host:`` (and ``[::1]:``) carry an EMPTY port. That is a missing
+        # port, not a broken one: returning "" made _validate_port_spec fail
+        # and the whole link was rejected even when ?mport= held a valid
+        # hopping range.
+        return rest[1:] if rest.startswith(":") and len(rest) > 1 else None
+    if value.count(":") != 1:
         return None
-    port_part = hp.rpartition(":")[2]
-    return port_part if _PORT_HOPPING_RE.fullmatch(port_part) else None
+    port = value.rsplit(":", 1)[1].strip()
+    return port or None
 
 
 class Hysteria2Parser(BaseParser):
@@ -108,7 +183,7 @@ class Hysteria2Parser(BaseParser):
 
         Returns ``False`` (never raises) for ``None`` or empty input.
         """
-        if not link:
+        if not isinstance(link, str) or not link:
             return False
         low = link.strip().lower()
         return low.startswith("hysteria2://") or low.startswith("hy2://")
@@ -151,9 +226,19 @@ class Hysteria2Parser(BaseParser):
                 hostport, query_str = body, ""
 
             # Split userinfo (password)
+            userinfo_changed = False
+            userinfo = ""
             if "@" in hostport:
                 userinfo, hostport = hostport.rsplit("@", 1)
-                password = unquote(userinfo).strip()
+                decoded = _safe_unquote(userinfo)
+                password = decoded.strip()
+                # raw_link is published verbatim, so a normalized credential
+                # must be written back into it: otherwise the subscriber's
+                # client receives the original "%20" tail the probe never
+                # tested (see parse_password_host_port).
+                userinfo_changed = password != decoded
+                if userinfo_changed:
+                    userinfo = quote(password, safe="")
             else:
                 password = ""
 
@@ -168,46 +253,56 @@ class Hysteria2Parser(BaseParser):
 
             query = parse_qs_single(query_str)
 
-            # ``mport`` is the query-param spelling of port hopping (some
-            # panels cannot put a range into the authority).  It only fills
-            # in a MISSING authority port: an explicit plain port in the
-            # authority always wins, so ``host:8443?mport=443-500`` dials
-            # 8443, not 443.  An explicit authority range keeps precedence;
-            # a plain (non-range) ``mport`` is ignored.
             mport = (query.get("mport") or "").strip()
-            if hostport.startswith("[") and hostport.endswith("]"):
-                _has_authority_port = False
-            elif hostport.startswith("["):
-                _close = hostport.find("]")
-                _rest = hostport[_close + 1 :] if _close != -1 else ""
-                _has_authority_port = _rest.startswith(":") and len(_rest) > 1
-            else:
-                _has_authority_port = ":" in hostport
-            if (
-                mport
-                and not _has_authority_port
-                and not _PORT_HOPPING_RE.fullmatch(hostport.rpartition(":")[2])
-                and _PORT_HOPPING_RE.fullmatch(mport)
-            ):
-                # Authority without a port (panels that cannot put a range
-                # there): "host" + mport, not ":mport" (which lost the host).
-                # Bracketed IPv6 without a port ("[::1]") contains ":" inside
-                # the brackets — do not rpartition it.
-                if hostport.startswith("[") and hostport.endswith("]"):
-                    hostport = f"{hostport}:{mport}"
-                elif ":" in hostport:
-                    hostport = f"{hostport.rpartition(':')[0]}:{mport}"
-                else:
-                    hostport = f"{hostport}:{mport}"
+            parsed_mport = _validate_port_spec(mport) if mport else None
+            if mport and parsed_mport is None:
+                return None
 
-            # Split host:port (handles bracketed IPv6, rejects bare IPv6).
-            # Preserve the hopping spec before collapsing: the first port goes
-            # to Config.port, the full range to hopping_port_range (dedup).
-            hopping_range = _extract_hopping_range(hostport)
-            parsed_hp = split_host_port(_collapse_port_hopping(hostport))
+            authority_port = _authority_port(hostport)
+            parsed_authority: tuple[str | None, int] | None = None
+            if authority_port is not None:
+                parsed_authority = _validate_port_spec(authority_port)
+                if parsed_authority is None:
+                    return None
+
+            # Authority port and ?mport= are two spellings of ONE port set, so
+            # they are merged (see merge_port_specs). A hop range used to be
+            # dropped whenever the authority also carried a port.
+            specs = [
+                spec
+                for spec, parsed in (
+                    (authority_port, parsed_authority),
+                    (mport, parsed_mport),
+                )
+                if spec is not None and parsed is not None
+            ]
+            if specs:
+                merged_spec, port = merge_port_specs(specs)
+                # A merged set of a single port is no hopping at all: it must
+                # stay out of hopping_port_range so it hashes like a plain
+                # port-only link.
+                hopping_range = (
+                    merged_spec if ("," in merged_spec or "-" in merged_spec) else None
+                )
+                # Write the dialled port back into the authority — with a
+                # single-port mport the authority carried none, and with a
+                # merged spec the authority spelling is not what gets dialled.
+                if hostport.startswith("["):
+                    close = hostport.find("]")
+                    hostport = f"{hostport[: close + 1]}:{port}"
+                else:
+                    hostport = f"{hostport.rsplit(':', 1)[0]}:{port}"
+            else:
+                # No port anywhere: leave the authority as it is so
+                # split_host_port rejects it (there is nothing to dial).
+                hopping_range, port = None, 0
+
+            parsed_hp = split_host_port(hostport)
             if parsed_hp is None:
                 return None
-            host, port = parsed_hp
+            host, parsed_port = parsed_hp
+            if parsed_port != port:
+                return None
 
             _sni_raw = query.get("sni")
             sni = _sni_raw.strip() if _sni_raw and _sni_raw.strip() else None
@@ -221,6 +316,15 @@ class Hysteria2Parser(BaseParser):
                 # Explicit "no obfuscation": same as the parameter missing.
                 # Rejecting it used to drop live configs.
                 _obfs = None
+            try:
+                # ``tls_verification_from_query`` keeps "the link said nothing"
+                # (``None``) apart from "the link asks for verification"
+                # (``False``): with ``False`` a plain hy2 link overrode the
+                # operator's ``tls_verify_certificates: false`` and every
+                # self-signed server was reported DEAD.
+                tls_insecure, certificate_pin = tls_verification_from_query(query)
+            except ValueError:
+                return None
             # Hysteria2 is always TLS-based.
             cfg = Config(
                 protocol=self.protocol,
@@ -231,6 +335,8 @@ class Hysteria2Parser(BaseParser):
                 security="tls",
                 sni=sni,
                 alpn=alpn,
+                tls_insecure=tls_insecure,
+                certificate_pin=certificate_pin,
                 fp=None,
                 pbk=None,
                 sid=None,
@@ -248,7 +354,9 @@ class Hysteria2Parser(BaseParser):
                 ),
                 hopping_port_range=hopping_range,
                 remark=remark,
-                raw_link=link.strip(),
+                raw_link=_rewrite_userinfo(normalized, userinfo)
+                if userinfo_changed
+                else link.strip(),
             )
             return cfg
         except Exception:

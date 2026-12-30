@@ -16,24 +16,35 @@ import hashlib
 import ipaddress
 import json
 import logging
+import math
 import os
 import re
 import shutil
 import socket
 import ssl
-import subprocess
 import tempfile
 import time
+from collections.abc import Callable, Sequence
 from pathlib import Path
 from typing import Any, BinaryIO
 from urllib.parse import unquote, urlparse
 
-from src.parsers.base import Config
+from src.parsers.base import (
+    Config,
+    _coerce_port,
+    config_transport,
+    resolve_verification,
+    tcp_http_obfuscated,
+    transport_verdict,
+)
 from src.utils.net import redact_proxy_url
+from src.utils.paths import project_root
+from src.utils.win_job import ProcessJob
 from src.validators.address_guard import (
+    classify_host,
     filter_public_configs,
     is_blocked_literal,
-    resolve_pinned_address,
+    resolve_pinned_addresses,
 )
 
 logger = logging.getLogger(__name__)
@@ -60,6 +71,41 @@ _LAST_CHUNK = b"0\r\n\r\n"
 _UNFRAMED_BODY_IDLE_SECONDS = 2.0
 #: Interval of the stage heartbeat ("X checked, Y alive") in long probe runs.
 _PROBE_HEARTBEAT_SECONDS = 60
+#: Share of the per-URL budget a failure has to burn to count as "the tunnel
+#: never answered" instead of a definitive rejection. See
+#: :func:`_raise_if_timeout_only`.
+_PROBE_TIMEOUT_FRACTION = 0.9
+#: How many back-to-back full timeouts abort the rest of the URL chain.
+_PROBE_TIMEOUTS_TO_BAIL = 2
+#: Grace period a terminated probe child gets before it is killed.
+_TERMINATE_GRACE_SECONDS = 2.0
+#: Bounded wait for the killed child to be reaped. A child that outlives it is
+#: treated as possibly still listening, so its port number is never released.
+_KILL_GRACE_SECONDS = 2.0
+#: Bytes read back from a captured probe output file. The child keeps writing
+#: for the whole probe, so only the head of the file is ever read.
+_PROBE_LOG_READ_BYTES = 8192
+#: Tail length actually logged.
+_PROBE_LOG_TAIL_CHARS = 2000
+#: Secrets shorter than this are left alone when masking probe output: a
+#: one-character password would otherwise shred every unrelated word.
+_MIN_REDACTED_SECRET_LENGTH = 4
+_CHILD_ENV_NAMES = (
+    "COMSPEC",
+    "PATH",
+    "PATHEXT",
+    "SSL_CERT_DIR",
+    "SSL_CERT_FILE",
+    "SYSTEMROOT",
+    "TEMP",
+    "TMP",
+    "WINDIR",
+    "XRAY_LOCATION_ASSET",
+)
+
+
+def _child_env() -> dict[str, str]:
+    return {name: os.environ[name] for name in _CHILD_ENV_NAMES if name in os.environ}
 
 
 class _NoVerdictError(Exception):
@@ -70,6 +116,22 @@ class _NoVerdictError(Exception):
     it to ``xray_was_checked=False, is_alive=None`` so health history
     records nothing instead of a false failure.
     """
+
+
+class _MalformedDialProxyError(Exception):
+    """The dial-proxy URL cannot be expressed as an outbound.
+
+    Distinct from a plain "config unsupported" no-verdict on purpose: a pool
+    entry that no builder can use says nothing about the config under test, so
+    the stage skips that entry and tries the next proxy instead of abandoning
+    every remaining attempt. With no other proxy left it degrades to a logged
+    no-verdict.
+    """
+
+    def __init__(self, proxy_url: str, reason: str) -> None:
+        super().__init__(reason)
+        self.proxy_url = proxy_url
+        self.reason = reason
 
 
 def _is_rooted_path(candidate: str) -> bool:
@@ -95,11 +157,6 @@ def _which_in_path(name: str) -> str | None:
     return None
 
 
-#: Repository root, derived from this file rather than the working directory:
-#: ``src/validators/xray_probe.py`` -> ``<root>``.
-_PROJECT_ROOT = Path(__file__).resolve().parents[2]
-
-
 def _resolve_configured_path(candidate: str) -> str | None:
     """Resolve an operator-supplied Xray path without consulting the CWD.
 
@@ -119,10 +176,41 @@ def _resolve_configured_path(candidate: str) -> str | None:
     """
     if _is_rooted_path(candidate):
         return candidate if Path(candidate).exists() else None
-    anchored = _PROJECT_ROOT / candidate
+    anchored = project_root() / candidate
     if anchored.is_file():
         return str(anchored)
     return _which_in_path(candidate)
+
+
+def apply_xray_location_asset(explicit_asset: str | None = None) -> str | None:
+    """Point ``XRAY_LOCATION_ASSET`` at the configured asset directory.
+
+    ``validator.xray_location_asset`` is a schema-valid setting that used to be
+    read by nobody: only the ``XRAY_LOCATION_ASSET`` env var reached the child
+    process, so an operator who set the key got a silently ignored knob while
+    the identically named env var worked. Resolved the same way as the
+    executable (rooted as given, relative anchored at the project root), and
+    only an existing directory is exported.
+    """
+    for candidate in (explicit_asset, os.environ.get("XRAY_LOCATION_ASSET")):
+        if not candidate:
+            continue
+        text = str(candidate).strip()
+        if not text:
+            continue
+        resolved = text if _is_rooted_path(text) else str(project_root() / text)
+        if Path(resolved).is_dir():
+            os.environ["XRAY_LOCATION_ASSET"] = resolved
+            return resolved
+        logger.warning("Xray location asset %r is not a directory — ignored.", text)
+    # No candidate resolved, and the environment value — if there was one — was
+    # just evaluated above and rejected. Handing it back anyway returned a path
+    # that does not exist, un-stripped and unresolved, to a caller that had just
+    # been told to distrust it; `None` is the honest answer. The variable itself
+    # is left alone: it is the operator's, and the child process inherits it
+    # either way (an explicitly exported bad path fails loudly in Xray, which is
+    # more debuggable than a silently removed knob).
+    return None
 
 
 def find_xray_executable(explicit_path: str | None = None) -> str | None:
@@ -210,16 +298,81 @@ def _clean_transport_field(value: str | None) -> bool:
     return not any(ord(char) < 0x20 or char == "\x7f" for char in value)
 
 
-def _stream_settings(cfg: Config) -> dict[str, Any] | None:
-    network = str(cfg.network or "tcp").lower()
-    security = str(cfg.security or "none").lower()
-    # The old H2 transport ("h2", and v2rayN's ``type=http`` alias) was
-    # removed from Xray-core in v24.12.18 — such configs cannot be probed on
-    # the pinned core at all, so they stay "unsupported" instead of dying on
-    # an Xray startup error. ``splithttp`` is the old name of xhttp; both
-    # spellings still load.
-    if network == "splithttp":
-        network = "xhttp"
+def _http_request_headers(cfg: Config) -> dict[str, list[str]]:
+    """Host headers for the HTTP-request header obfuscation.
+
+    Xray's ``HTTPRequest.headers`` is a ``map[string][]string``: a single
+    ``"Host": "a"`` made the core reject the whole config, so every value is
+    a one-element list.
+    """
+    host = _first_csv(cfg.host) or cfg.host
+    return {"Host": [host]} if host else {}
+
+
+def _tcp_http_header(cfg: Config) -> dict[str, Any] | None:
+    """Xray ``tcpSettings.header`` for ``net=tcp, type=http``, or ``None``.
+
+    The standard HTTP request obfuscation: a plain-TCP stream whose first
+    bytes are an HTTP/1.1 request. ``request.path`` is a LIST in Xray (a bare
+    string is rejected) and defaults to ``/`` — the same default the Clash
+    twin emits, so the probe dials exactly what subscribers get.
+    """
+    if not tcp_http_obfuscated(cfg):
+        return None
+    request: dict[str, Any] = {
+        "version": "1.1",
+        "method": "GET",
+        "path": [str(cfg.path or "").strip() or "/"],
+    }
+    headers = _http_request_headers(cfg)
+    if headers:
+        request["headers"] = headers
+    return {"type": "http", "request": request}
+
+
+def _stream_settings(
+    cfg: Config,
+    *,
+    allow_insecure_tls: bool = False,
+) -> dict[str, Any] | None:
+    network = config_transport(cfg)
+    security = str(cfg.security or "").lower()
+    if cfg.tls_insecure is not None and not isinstance(cfg.tls_insecure, bool):
+        return None
+    verification = resolve_verification(
+        cfg,
+        supports_pin=True,
+        allow_insecure_tls=allow_insecure_tls,
+    )
+    certificate_pin = verification.pin
+    if not verification.allowed:
+        logger.debug(
+            "Refusing to probe %s:%s: %s.",
+            cfg.address,
+            cfg.port,
+            verification.reason,
+        )
+        return None
+    if security not in ("tls", "reality") and (
+        verification.bypass or certificate_pin is not None
+    ):
+        return None
+    # The old H2 transport ("h2" and v2rayN's ``net=http``/``type=http`` alias,
+    # which normalize_transport folds onto "h2") was removed from Xray-core in
+    # v24.12.18, and a TCP header obfuscation Xray cannot express is probed as
+    # something it is not. Both are refused here through transport_verdict() —
+    # the same rule the twins apply — so a config can never be reported alive
+    # here and published there as something else. ``splithttp`` is the old
+    # name of xhttp and is folded onto it above; both spellings still load.
+    transport = transport_verdict(cfg)
+    if not transport.allowed:
+        logger.debug(
+            "Refusing to probe %s:%s: %s.",
+            cfg.address,
+            cfg.port,
+            transport.reason,
+        )
+        return None
     if network not in _SUPPORTED_NETWORKS:
         return None
     if not _clean_transport_field(cfg.path) or not _clean_transport_field(cfg.host):
@@ -227,7 +380,10 @@ def _stream_settings(cfg: Config) -> dict[str, Any] | None:
 
     stream: dict[str, Any] = {"network": network}
 
-    if network == "ws":
+    header = _tcp_http_header(cfg)
+    if header is not None:
+        stream["tcpSettings"] = {"header": header}
+    elif network == "ws":
         ws: dict[str, Any] = {}
         if cfg.path:
             ws["path"] = cfg.path
@@ -257,7 +413,7 @@ def _stream_settings(cfg: Config) -> dict[str, Any] | None:
         stream["xhttpSettings"] = xhttp
 
     if security == "reality":
-        if network not in _REALITY_NETWORKS:
+        if network not in _REALITY_NETWORKS or certificate_pin is not None:
             return None
         if not cfg.pbk:
             return None
@@ -271,7 +427,34 @@ def _stream_settings(cfg: Config) -> dict[str, Any] | None:
         stream["security"] = "reality"
         stream["realitySettings"] = reality
     elif security == "tls":
+        # Fail closed by default — see INSECURE_L3_POLICY. With the shipped
+        # ``allow_insecure_tls: false`` resolve_verification above already
+        # refused every config that asked to skip certificate verification
+        # without a usable pin, so the flag never becomes Xray's
+        # allowInsecure. An earlier attempt honoured it and marked such servers
+        # alive without ever checking the certificate — a silent downgrade of
+        # the trust posture. Keep the pin as the only way to accept a
+        # self-signed endpoint.
+        #
+        # ``allowInsecure`` is NOT emitted. Xray-core removed the option
+        # (26.x exits 23: 'The feature "allowInsecure" has been removed and
+        # migrated to "pinnedPeerCertSha256"'), so a config carrying it never
+        # starts and every such bypass config came back with no verdict at all
+        # — silently unprobed. There is no way to reproduce "skip verification"
+        # in the current core without a pin, so the probe cannot make the
+        # handshake a subscriber's client will make: _xray_probe_check_body
+        # returns NO VERDICT for such a config rather than letting a
+        # self-signed endpoint read as dead and feed the ban history.
+        # A pinned config is verified by chain AND digest, and
+        # ``verification.bypass`` is False for it.
         tls: dict[str, Any] = {}
+        if verification.bypass:
+            logger.debug(
+                "Probing %s:%s with certificate verification ENABLED: this Xray "
+                "core no longer supports allowInsecure (validator.allow_insecure_tls).",
+                cfg.address,
+                cfg.port,
+            )
         server_name = _server_name(cfg)
         if server_name:
             tls["serverName"] = server_name
@@ -280,24 +463,8 @@ def _stream_settings(cfg: Config) -> dict[str, Any] | None:
         alpn = _alpn(cfg.alpn)
         if alpn:
             tls["alpn"] = alpn
-        # NOTE, verified against bin/xray.exe (Xray 26.3.27) on 2026-09-12:
-        # this tunnel endpoint IS certificate-verified. The previous comment
-        # here claimed a "non-verifying tunnel endpoint, as before"; that was
-        # wrong on both counts. Xray >= 24 removed `allowInsecure` (26.x
-        # rejects it with exit 23), and `pinnedPeerCertSha256: []` is a schema
-        # error rather than a no-op: the field is a hex STRING, and a JSON
-        # array fails to unmarshal. Neither key is emitted below, so both the
-        # chain and the hostname of the endpoint are checked.
-        #
-        # Measured cost of that, on the live corpus: 147 reachable TLS
-        # endpoints were sampled and NONE was self-signed, so this does not
-        # currently drop configs. A handshake against a genuinely self-signed
-        # endpoint does fail with "x509: certificate signed by unknown
-        # authority"; to probe one, obtain the leaf SHA-256 out of band (TOFU)
-        # and set `pinnedPeerCertSha256` to that hex string.
-        #
-        # Probe integrity is provided separately by verifying the PROBE
-        # TARGET's certificate (_probe_ssl_context).
+        if certificate_pin is not None:
+            tls["pinnedPeerCertSha256"] = certificate_pin
         stream["security"] = "tls"
         stream["tlsSettings"] = tls
     elif security != "none":
@@ -326,6 +493,10 @@ def _proxy_outbound(proxy_url: str) -> dict[str, Any] | None:
         return None
     scheme = parsed.scheme.lower()
     if scheme not in {"socks", "socks5", "http"} or not parsed.hostname:
+        logger.warning(
+            "Skipping unusable proxy url (unsupported scheme or no host): %r",
+            redact_proxy_url(proxy_url),
+        )
         return None
 
     server: dict[str, Any] = {
@@ -346,12 +517,60 @@ def _proxy_outbound(proxy_url: str) -> dict[str, Any] | None:
     }
 
 
+#: Malformed dial-proxy entries already reported this process, with how many
+#: configs they cost. The pool is small but every candidate walks it, so one
+#: operator typo would otherwise print the same WARNING thousands of times.
+_malformed_proxies_reported: dict[str, int] = {}
+
+
+def _note_malformed_dial_proxy(proxy_url: str, reason: str) -> None:
+    """Report a dial-proxy entry no builder can use — once per URL."""
+    key = redact_proxy_url(proxy_url)
+    count = _malformed_proxies_reported.get(key, 0)
+    _malformed_proxies_reported[key] = count + 1
+    if count == 0:
+        logger.warning("Skipping unusable probe proxy %s: %s.", key, reason)
+    else:
+        logger.debug(
+            "Skipping unusable probe proxy %s again (%s, %d time(s) so far).",
+            key,
+            reason,
+            count + 1,
+        )
+
+
+def _reject_malformed_dial_proxy(
+    dial_proxy_url: str | None,
+    *,
+    check: Callable[[str], Any] | None = None,
+) -> None:
+    """Fail fast when *dial_proxy_url* cannot be turned into an outbound.
+
+    Called before the port is reserved and the child is spawned: an unusable
+    proxy must cost a warning and a skipped attempt, not a subprocess.
+
+    Args:
+        dial_proxy_url: The URL the attempt would dial through, if any.
+        check: Builder-specific probe for the URL (sing-box passes its own);
+            defaults to the Xray outbound builder.
+    """
+    if not dial_proxy_url:
+        return
+    usable = (_proxy_outbound if check is None else check)(dial_proxy_url)
+    if usable is None:
+        _note_malformed_dial_proxy(dial_proxy_url, "no outbound could be built from it")
+        raise _MalformedDialProxyError(
+            dial_proxy_url, "no outbound could be built from it"
+        )
+
+
 def build_xray_config(
     cfg: Config,
     socks_port: int,
     *,
     dial_proxy_url: str | None = None,
     pinned_address: str | None = None,
+    allow_insecure_tls: bool = False,
 ) -> dict[str, Any] | None:
     """Build a minimal Xray config for one outbound.
 
@@ -359,14 +578,28 @@ def build_xray_config(
     in the *connect* fields while SNI/Host keep the hostname: handing the
     raw hostname to Xray lets the core resolve it itself, reopening the
     resolve-then-connect window the TCP/TLS stages close via
-    :func:`resolve_pinned_address`.
+    :func:`resolve_pinned_addresses`.
+
+    ``allow_insecure_tls`` is the operator's
+    :data:`~src.parsers.base.ALLOW_INSECURE_TLS_SETTING` value. With it set, a
+    link that asks to skip certificate verification stops being an
+    unsupported config and is built, but the core receives NO bypass flag:
+    Xray-core 26.x removed ``allowInsecure`` and exits 23 on a config that
+    carries it. No attempt is made to reproduce the bypass, so
+    :func:`_xray_probe_check_body` returns NO VERDICT for such a config
+    instead of letting it read as dead — the probe cannot make the handshake
+    the subscriber's client will make, and a false "dead" also feeds the
+    health history that bans configs.
     """
     connect_address = pinned_address or cfg.address
     protocol = str(cfg.protocol or "").lower()
     if protocol not in _SUPPORTED_PROTOCOLS:
         return None
+    port = _coerce_port(cfg.port)
+    if port is None:
+        return None
 
-    stream = _stream_settings(cfg)
+    stream = _stream_settings(cfg, allow_insecure_tls=allow_insecure_tls)
     if stream is None:
         return None
 
@@ -388,7 +621,7 @@ def build_xray_config(
             "vnext": [
                 {
                     "address": connect_address,
-                    "port": int(cfg.port),
+                    "port": port,
                     "users": [user],
                 },
             ],
@@ -398,7 +631,7 @@ def build_xray_config(
             "servers": [
                 {
                     "address": connect_address,
-                    "port": int(cfg.port),
+                    "port": port,
                     "password": cfg.uuid_or_password,
                 },
             ],
@@ -415,7 +648,7 @@ def build_xray_config(
             "vnext": [
                 {
                     "address": connect_address,
-                    "port": int(cfg.port),
+                    "port": port,
                     "users": [user],
                 },
             ],
@@ -427,7 +660,7 @@ def build_xray_config(
             "servers": [
                 {
                     "address": connect_address,
-                    "port": int(cfg.port),
+                    "port": port,
                     "method": cfg.ss_method,
                     "password": cfg.uuid_or_password,
                 },
@@ -456,12 +689,114 @@ def build_xray_config(
     }
 
 
-def is_xray_supported(cfg: Config) -> bool:
-    return build_xray_config(cfg, 1) is not None
+def is_xray_supported(cfg: Config, *, allow_insecure_tls: bool = False) -> bool:
+    """Whether *cfg* can be expressed as an Xray outbound (and probed).
+
+    ``allow_insecure_tls`` is the operator's
+    :data:`~src.parsers.base.ALLOW_INSECURE_TLS_SETTING` value: without it a
+    link asking to skip certificate verification is unsupported here, exactly
+    as it is at publication.
+    """
+    return build_xray_config(cfg, 1, allow_insecure_tls=allow_insecure_tls) is not None
 
 
 #: Port numbers already handed out by _free_local_port() and not released yet.
 _reserved_ports: set[int] = set()
+#: Numbers whose probe child could not be confirmed dead, in the order they
+#: were quarantined. This order IS the reaper's cursor: a number that is still
+#: listening is moved to the back by
+#: :func:`_reclaim_quarantined_ports`, so a permanently live entry cannot
+#: occupy the re-proving window forever. They stay in
+#: :data:`_reserved_ports` — the number must not reach another probe — and are
+#: retired only once an exclusive bind shows the listener is gone.
+_quarantined_ports: dict[int, None] = {}
+#: How many quarantined numbers one reservation re-proves at most. Each proof
+#: is one loopback bind, so a probe pays a bounded price for the retry and the
+#: reaper still makes progress on a long --continuous process.
+_QUARANTINE_CHECK_BUDGET = 8
+#: Upper bound on quarantined numbers. An ambiguous termination burns one
+#: number per probe, so a long-lived process would otherwise leak them until
+#: the reservation set covered the whole ephemeral range. At the cap a probe is
+#: refused a number (NO verdict, retried next run) rather than handed one whose
+#: owner is still unconfirmed — that is what makes the set bounded instead of
+#: merely "usually reclaimed". The rotating re-proving window is what keeps the
+#: set shrinking well before this cap on a long --continuous run.
+_MAX_QUARANTINED_PORTS = 64
+
+
+def _port_is_free(port: int) -> bool:
+    """Whether *port* can be bound exclusively on loopback right now.
+
+    A proof, not a guess: while an unconfirmed child still listens, a second
+    bind of the number fails (neither side opts into address reuse, on Windows
+    or Linux), so only a *successful* bind retires a quarantined number. The
+    bind is released immediately, which is the same hand-over the OS-assigned
+    numbers get.
+    """
+    sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    try:
+        sock.bind(("127.0.0.1", port))
+    except OSError:
+        return False
+    finally:
+        sock.close()
+    return True
+
+
+def _quarantine_local_port(port: int) -> None:
+    """Keep *port* out of circulation: its child was never confirmed gone.
+
+    The caller discards the verdict; this is the other half. A number whose
+    owner may still be listening must not be handed to the next probe, which
+    would read the old child's answers as its own. The record is what makes the
+    number reclaimable later: :func:`_reclaim_quarantined_ports` retires it as
+    soon as a bind proves the listener gone, and never otherwise.
+    """
+    _reserved_ports.add(port)
+    # setdefault, so a number that somehow arrives twice keeps its place in the
+    # queue instead of moving to the back — it has been waiting longer.
+    _quarantined_ports.setdefault(port, None)
+
+
+def _reclaim_quarantined_ports(
+    *,
+    budget: int = _QUARANTINE_CHECK_BUDGET,
+) -> list[int]:
+    """Re-prove a rotating window of quarantined numbers; return the free ones.
+
+    Bounded by *budget* because it runs on the reservation path of every
+    probe and each proof is a syscall. A number whose listener is still up
+    fails the bind and stays quarantined — nothing here can race a live
+    listener, because a live listener is exactly what makes the bind fail.
+    Retiring a number removes it from both the quarantine and the reservation
+    set; reusing it is the caller's decision.
+
+    The window rotates: a number that is still live is moved to the BACK of
+    :data:`_quarantined_ports` and is therefore not examined again until every
+    number behind it has had a turn. The reaper used to leave the head in
+    place, so the first ``budget`` permanently live children (a probe process
+    that outlives every kill attempt) consumed the entire window for the rest
+    of the process: nothing behind them was ever re-proved, the quarantine only
+    shrank at :data:`_MAX_QUARANTINED_PORTS`, and from there every reservation
+    failed closed with no verdict at all.
+    """
+    reclaimed: list[int] = []
+    for port in list(_quarantined_ports)[: max(0, budget)]:
+        if _port_is_free(port):
+            del _quarantined_ports[port]
+            _reserved_ports.discard(port)
+            reclaimed.append(port)
+            continue
+        # The rotation: re-inserting at the back is the cursor advancing. The
+        # oldest queue entry is checked first within every turn, so a number
+        # whose child has had the most time to exit is still favoured.
+        _quarantined_ports[port] = _quarantined_ports.pop(port)
+    if reclaimed:
+        logger.info(
+            "Reclaimed %d SOCKS port(s) whose probe process was unconfirmed.",
+            len(reclaimed),
+        )
+    return reclaimed
 
 
 def _free_local_port(*, attempts: int = 20) -> int:
@@ -470,15 +805,35 @@ def _free_local_port(*, attempts: int = 20) -> int:
     The probing socket is closed before Xray binds the number, so the OS may
     hand the same port to a second concurrent probe. Numbers handed out in this
     process are tracked until :func:`_release_local_port`, which removes the
-    in-process half of that race.
+    in-process half of that race, or until :func:`_quarantine_local_port` takes
+    them over for good.
 
     Raises:
-        OSError: When no *unreserved* port could be bound, or when binding
-            itself failed. Returning an unreserved number instead would hand
-            out a port another probe is still using — and the caller's
+        OSError: When no *unreserved* port could be bound, when binding itself
+            failed, or when the quarantine is full and no quarantined number
+            could be proved free. Returning an unreserved number instead would
+            hand out a port another probe is still using — and the caller's
             ``_release_local_port`` would then drop that probe's reservation,
             leaving a third probe free to collide with it.
     """
+    # Quarantined numbers first: they are the only ones that need proving, and
+    # a number re-proved here was bound by this process moments ago, so taking
+    # it costs no OS attempt.
+    reclaimed = _reclaim_quarantined_ports()
+    if reclaimed:
+        port = reclaimed[0]
+        _reserved_ports.add(port)
+        return port
+    if len(_quarantined_ports) >= _MAX_QUARANTINED_PORTS:
+        # Fail closed instead of growing: an unconfirmed listener must never be
+        # probed through, and burning the whole ephemeral range would stop
+        # every later probe too.
+        msg = (
+            f"{len(_quarantined_ports)} SOCKS port(s) quarantined after "
+            "unconfirmed probe terminations, none of them provably free"
+        )
+        logger.debug("Cannot reserve a local SOCKS port: %s.", msg)
+        raise OSError(msg)
     for _ in range(max(1, attempts)):
         sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
         try:
@@ -494,7 +849,13 @@ def _free_local_port(*, attempts: int = 20) -> int:
 
 
 def _release_local_port(port: int) -> None:
-    """Give a reserved port number back to the pool."""
+    """Give a reserved port number back to the pool.
+
+    A quarantine record is dropped with it: the two are mutually exclusive, and
+    a live reservation that kept one would let the reaper retire the number
+    under the probe that is about to bind it.
+    """
+    _quarantined_ports.pop(port, None)
     _reserved_ports.discard(port)
 
 
@@ -575,16 +936,104 @@ async def _wait_for_port(
     return False
 
 
+async def _wait_probe_exit(proc: asyncio.subprocess.Process, timeout: float) -> bool:
+    """Bounded wait for *proc*; ``True`` only when it is known to be gone.
+
+    ``False`` covers both "still running" and a failing ``wait()``: an ordinary
+    wait failure leaves the exit state unknown, which is exactly the case that
+    must not be treated as a clean shutdown. A cancellation is *not* swallowed
+    here (``CancelledError`` is a ``BaseException``) — the caller re-raises it
+    after still issuing the kill.
+    """
+    try:
+        await asyncio.wait_for(proc.wait(), timeout)
+    except TimeoutError:
+        pass
+    except Exception as exc:
+        # Any other wait failure (transport error, closed transport) leaves
+        # the exit state unknown, which is what the caller must act on.
+        logger.debug("Probe process wait() failed: %s: %s", type(exc).__name__, exc)
+    else:
+        return True
+    # A recorded exit code is proof even when wait() itself misbehaved.
+    return proc.returncode is not None
+
+
+async def _terminate_probe_process(
+    proc: asyncio.subprocess.Process,
+) -> tuple[bool, bool]:
+    """Stop a probe child, escalating to a kill. Returns ``(exited, cancelled)``.
+
+    ``exited=False`` means the child could not be confirmed dead and may still
+    be holding the SOCKS listener it was bound to. The caller must then keep
+    the reserved port number and discard the verdict: handing the number back
+    would let a later probe bind it and read this child's answers as its own.
+    Burning one port number is the cheap side of that trade.
+
+    ``cancelled=True`` means a cancellation landed inside the wait; the kill
+    was still issued and re-raised by the caller, which keeps its own
+    cancellation semantics.
+    """
+    if proc.returncode is not None:
+        return (True, False)
+    with contextlib.suppress(OSError, ProcessLookupError):
+        proc.terminate()
+    try:
+        if await _wait_probe_exit(proc, _TERMINATE_GRACE_SECONDS):
+            return (True, False)
+        with contextlib.suppress(OSError, ProcessLookupError):
+            proc.kill()
+        return (await _wait_probe_exit(proc, _KILL_GRACE_SECONDS), False)
+    except asyncio.CancelledError:
+        with contextlib.suppress(OSError, ProcessLookupError):
+            proc.kill()
+        exited = await _wait_probe_exit(proc, _KILL_GRACE_SECONDS)
+        return (exited, True)
+
+
+def _attach_probe_to_job(
+    job: ProcessJob,
+    proc: asyncio.subprocess.Process,
+) -> None:
+    """Put *proc* in *job* so the OS kills it when THIS process dies.
+
+    The net under :func:`_terminate_probe_process`, never a replacement for it:
+    terminate/kill/wait and the port quarantine decide a probe's outcome while
+    this process is still alive, and only the job covers the interrupt that
+    removes this process before it can run any of that (an interrupted run
+    used to leave every in-flight ``xray.exe`` running and holding its port).
+
+    Fail-safe by construction. Off Windows there is no job and nothing is
+    reported — the cleanup above is the whole story there, as it always was.
+    On Windows a refusal (a child already in a job that does not allow nesting,
+    a child that exited before it could be reached) leaves the process running
+    with exactly the protection it had before and is reported ONCE per reason
+    by :mod:`src.utils.win_job`; a run with thousands of probes must not print
+    thousands of identical warnings.
+
+    A process object without a usable ``pid`` is left unprotected rather than
+    reported: the only such object is a test double, and the real
+    :class:`asyncio.subprocess.Process` always has one.
+    """
+    pid = getattr(proc, "pid", None)
+    if isinstance(pid, int) and pid > 0:
+        job.assign(pid)
+
+
 def _http_status_code(chunk: bytes) -> int | None:
     if not chunk.startswith(b"HTTP/"):
         return None
     parts = chunk.split(maxsplit=2)
     if len(parts) < 2:
         return None
-    try:
-        return int(parts[1])
-    except ValueError:
+    code = parts[1]
+    # A truncated status line ("HTTP/1.1 2") is not a verdict: int() would
+    # happily accept it as status 2 and the caller would treat a hung tunnel
+    # as an answered probe. HTTP statuses are exactly three digits, 100..599.
+    if len(code) != 3 or not code.isdigit():
         return None
+    value = int(code)
+    return value if 100 <= value <= 599 else None
 
 
 def _content_length(header: bytes) -> int | None:
@@ -648,7 +1097,8 @@ def _probe_response_is_unframed(chunk: bytes) -> bool:
 #: ranges (TEST-NET-1/2/3), which the pipeline's fixtures and logs treat as
 #: public addresses. What must be rejected is space no routable server lives
 #: in: RFC1918, loopback, link-local (incl. the cloud metadata endpoint),
-#: CGNAT, this-host and broadcast.
+#: CGNAT, this-host, broadcast, and the benchmark/reserved blocks a hostile
+#: body can name just as easily.
 _LOCAL_OUTBOUND_V4_NETWORKS = (
     ipaddress.IPv4Network("0.0.0.0/8"),
     ipaddress.IPv4Network("10.0.0.0/8"),
@@ -656,10 +1106,17 @@ _LOCAL_OUTBOUND_V4_NETWORKS = (
     ipaddress.IPv4Network("127.0.0.0/8"),
     ipaddress.IPv4Network("169.254.0.0/16"),
     ipaddress.IPv4Network("172.16.0.0/12"),
+    # RFC 2544 benchmarking space: never a real subscriber egress.
+    ipaddress.IPv4Network("198.18.0.0/15"),
     ipaddress.IPv4Network("192.168.0.0/16"),
-    ipaddress.IPv4Network("255.255.255.255/32"),
+    # 240/4 — reserved, "this network" class E (includes the broadcast
+    # address 255.255.255.255 this tuple used to list separately).
+    ipaddress.IPv4Network("240.0.0.0/4"),
 )
 _LOCAL_OUTBOUND_V6_NETWORKS = (
+    # "::" is the unspecified address: a body answering it (or "::0") is not
+    # an identity, and ``addr in ::1/128`` does not catch it.
+    ipaddress.IPv6Network("::/128"),
     ipaddress.IPv6Network("::1/128"),
     ipaddress.IPv6Network("fe80::/10"),
     ipaddress.IPv6Network("fc00::/7"),
@@ -733,31 +1190,19 @@ def _probe_ssl_context(verify_tls: bool) -> ssl.SSLContext:
     return context
 
 
-# Probe hosts are operator-configured; cache the SSRF verdict per run so a
-# large batch does not re-check the same host on every config/attempt.
-# lru_cache with a cap instead of a bare dict: the dict grew for the life of
-# a --continuous process, and while the cardinality is config-bounded today,
-# the cap makes that a property rather than an assumption.
-@functools.lru_cache(maxsize=256)
-def _probe_host_blocked(host: str) -> bool:
-    """Return ``True`` when *host* is a non-public IP literal (SSRF guard)."""
-    return is_blocked_literal(host)
+async def _validated_probe_addresses(host: str, timeout: float) -> list[str]:
+    if await classify_host(host, timeout=timeout) != "public":
+        return []
+    return await resolve_pinned_addresses(host, timeout=timeout)
 
 
-async def _safe_probe_host(host: str) -> bool:
-    """Return ``True`` unless *host* is a non-public IP literal (SSRF guard).
+async def _safe_probe_host(host: str, timeout: float = 5.0) -> bool:
+    return bool(await _validated_probe_addresses(host, timeout))
 
-    Only IP literals are rejected: hostnames resolve through the operator's DNS
-    and are trusted (mirrors the LLM api_base guard). Checking a literal needs
-    no network, so a probe never depends on live name resolution.
 
-    Judged through :func:`is_blocked_literal`, not bare ``ip_address()``: the
-    latter rejects non-canonical spellings (``2130706433``, ``0x7f000001``,
-    ``127.1``), which then fell into the "not an IP, therefore a hostname,
-    therefore trusted" branch — a fail-open hole for exactly the loopback and
-    metadata addresses this guard exists to block.
-    """
-    return not _probe_host_blocked(host)
+def _http_host_header(host: str, port: int) -> str:
+    wire_host = f"[{host}]" if ":" in host else host
+    return wire_host if port == 443 else f"{wire_host}:{port}"
 
 
 def _is_https_probe_url(url: str) -> bool:
@@ -768,9 +1213,20 @@ def _is_https_probe_url(url: str) -> bool:
         # on ``:99999``/``:abc``, and in _https_probe_response that raise sits
         # outside the try block — one typo in probe_urls aborted the whole
         # liveness stage instead of dropping the entry.
-        return parsed.scheme == "https" and bool(parsed.hostname) and parsed.port != 0
+        if parsed.scheme != "https" or not parsed.hostname or parsed.port == 0:
+            return False
     except ValueError:
         return False
+    # The request line is built as an HTTP/1.1 ASCII string and .encode("ascii")
+    # happens OUTSIDE every handler on the probe path, so a non-ASCII path or
+    # query raised UnicodeEncodeError that no `except _NoVerdictError` caught:
+    # the whole L3 pass reset every verdict and returned zero configs. The
+    # contract in _normalize_probe_urls is that one typo cannot abort the stage.
+    try:
+        url.encode("ascii")
+    except UnicodeEncodeError:
+        return False
+    return True
 
 
 def _normalize_probe_urls(
@@ -802,7 +1258,12 @@ def _normalize_probe_urls(
             continue
         seen.add(cleaned)
         if not _is_https_probe_url(cleaned):
-            logger.warning("Ignoring probe URL %r: not an HTTPS URL.", cleaned)
+            logger.warning(
+                "Ignoring probe URL %r: not a usable HTTPS probe target "
+                "(wrong scheme, no host, unusable port, or non-ASCII text "
+                "that cannot go on an HTTP request line).",
+                cleaned,
+            )
             continue
         normalized.append(cleaned)
     return normalized or list(_DEFAULT_PROBE_URLS)
@@ -816,117 +1277,163 @@ async def _https_probe_response(
     proxy_url: str | None = None,
     verify_tls: bool = True,
 ) -> tuple[int | None, str]:
+    try:
+        async with asyncio.timeout(timeout):
+            return await _https_probe_response_body(
+                probe_url=probe_url,
+                timeout=timeout,
+                socks_port=socks_port,
+                proxy_url=proxy_url,
+                verify_tls=verify_tls,
+            )
+    except TimeoutError:
+        logger.warning(
+            "HTTPS probe of %s exceeded its %.3fs wall-clock budget.",
+            redact_proxy_url(proxy_url or probe_url),
+            timeout,
+        )
+        return (None, "")
+
+
+def _address_probe_budget(timeout: float, addresses: Sequence[str]) -> list[float]:
+    """Split the wall-clock budget across known probe addresses.
+
+    One deadline shared by every address let the first dead IP (usually AAAA)
+    consume the entire budget; every later address got ``remaining <= 0`` and
+    was never dialled. A per-address share keeps the total bounded by the
+    caller's timeout while giving each address a real chance.
+    """
+    count = len(addresses)
+    if count <= 0:
+        return []
+    share = timeout / count
+    return [share] * count
+
+
+async def _https_probe_response_body(
+    *,
+    probe_url: str,
+    timeout: float,
+    socks_port: int | None,
+    proxy_url: str | None,
+    verify_tls: bool,
+) -> tuple[int | None, str]:
     parsed = urlparse(probe_url)
     host = parsed.hostname
     if parsed.scheme != "https" or not host:
         raise ValueError(f"probe_url must be HTTPS: {probe_url!r}")
-    # ``.port`` raises on ``:99999``/``:abc``. Callers reach this through
-    # _normalize_probe_urls (which now rejects those), but a direct caller must
-    # not be able to abort the liveness stage with one malformed URL either.
     try:
         port = parsed.port or 443
     except ValueError:
         logger.warning("Ignoring probe URL %r: invalid port.", probe_url)
         return (None, "")
-    # Config-driven SSRF guard: never connect the probe (which can carry a proxy
-    # credential in dial_proxy_url) to a host that resolves into a private/loopback
-    # range (e.g. 169.254.169.254). Fail closed. (Normal callers pass through
-    # _normalize_probe_urls which rejects bad ports upfront, so a bad probe URL
-    # cannot mass-ban the run via per-config failures.)
-    if not await _safe_probe_host(host):
+
+    addresses = await _validated_probe_addresses(host, timeout)
+    if not addresses:
         logger.warning(
             "Refusing probe to non-public host %s (SSRF guard).",
             redact_proxy_url(host),
         )
         return (None, "")
+
     path = parsed.path or "/"
     if parsed.query:
         path = f"{path}?{parsed.query}"
+    host_header = _http_host_header(host, port)
+    request = (
+        f"GET {path} HTTP/1.1\r\n"
+        f"Host: {host_header}\r\n"
+        "User-Agent: vpn-config-parser/1.0\r\n"
+        "Connection: close\r\n\r\n"
+    ).encode("ascii")
+    context = _probe_ssl_context(verify_tls)
+    loop = asyncio.get_running_loop()
+    budgets = _address_probe_budget(timeout, addresses)
 
-    writer = None
-    sock = None
-    try:
-        if socks_port is not None or proxy_url:
-            from python_socks.async_.asyncio import Proxy
-
-            proxy = Proxy.from_url(proxy_url or f"socks5://127.0.0.1:{socks_port}")
-            sock = await proxy.connect(dest_host=host, dest_port=port, timeout=timeout)
-        # The probe target is a public host with a valid certificate, unlike the
-        # VPN endpoint itself — verify it, see _probe_ssl_context().
-        context = _probe_ssl_context(verify_tls)
-        if sock is not None:
-            reader, writer = await asyncio.wait_for(
-                asyncio.open_connection(sock=sock, ssl=context, server_hostname=host),
-                timeout=timeout,
-            )
-        else:
-            reader, writer = await asyncio.wait_for(
-                asyncio.open_connection(host, port, ssl=context, server_hostname=host),
-                timeout=timeout,
-            )
-        request = (
-            f"GET {path} HTTP/1.1\r\n"
-            f"Host: {host}\r\n"
-            "User-Agent: vpn-config-parser/1.0\r\n"
-            "Connection: close\r\n\r\n"
-        )
-        if writer is None:
-            return (None, "")
-        writer.write(request.encode("ascii"))
-        await writer.drain()
-        # Headers and body usually arrive in separate TLS records, so a single
-        # read() often yields the headers only and loses the identity body.
-        # Stop as soon as the response is provably complete; EOF, the deadline
-        # and the size cap are only the fallbacks for servers that do not say
-        # how long the body is.
-        loop = asyncio.get_running_loop()
-        deadline = loop.time() + timeout
-        buffer = bytearray()
-        while len(buffer) < _MAX_PROBE_RESPONSE_BYTES:
+    async def probe_address(
+        address: str, address_timeout: float
+    ) -> tuple[int | None, str]:
+        writer: asyncio.StreamWriter | None = None
+        sock: Any | None = None
+        deadline = loop.time() + address_timeout
+        try:
             remaining = deadline - loop.time()
             if remaining <= 0:
-                break
-            if _probe_response_is_unframed(bytes(buffer)):
-                # Wait for the missing EOF only briefly: an unframed response is
-                # already usable, and a server that keeps the socket open would
-                # otherwise cost the full timeout on every probe of every config.
-                remaining = min(remaining, _UNFRAMED_BODY_IDLE_SECONDS)
-            try:
-                piece = await asyncio.wait_for(reader.read(4096), timeout=remaining)
-            except TimeoutError:
-                break
-            if not piece:
-                break
-            buffer += piece
-            if _probe_response_is_complete(bytes(buffer)):
-                break
-        chunk = bytes(buffer)
-    except Exception as exc:
-        # A probe is best-effort: report the failure instead of swallowing it
-        # silently, so a misconfigured endpoint or proxy surfaces in logs
-        # rather than degrading to an "unreachable" verdict. Still return the
-        # fail-closed (None, "") tuple — never raise out of a probe.
-        logger.warning(
-            "xray probe read failed for %s: %s",
-            redact_proxy_url(proxy_url or probe_url),
-            exc,
-        )
-        return (None, "")
-    finally:
-        if writer is None and sock is not None:
-            # open_connection never took ownership of the raw SOCKS socket
-            # (it raised or was cancelled before a transport existed) — close
-            # it here or every failed proxied probe leaks one file descriptor.
-            # A double close of an already-dead socket is a harmless no-op.
-            with contextlib.suppress(Exception):
-                sock.close()
-        with contextlib.suppress(Exception):
-            if writer is not None:
-                writer.close()
-                await writer.wait_closed()
+                return (None, "")
+            if socks_port is not None or proxy_url:
+                from python_socks.async_.asyncio import Proxy
 
-    header, _, body = chunk.partition(b"\r\n\r\n")
-    return (_http_status_code(header), body.decode("utf-8", errors="ignore"))
+                proxy = Proxy.from_url(proxy_url or f"socks5://127.0.0.1:{socks_port}")
+                sock = await proxy.connect(
+                    dest_host=address,
+                    dest_port=port,
+                    timeout=remaining,
+                )
+                reader, writer = await asyncio.wait_for(
+                    asyncio.open_connection(
+                        sock=sock,
+                        ssl=context,
+                        server_hostname=host,
+                    ),
+                    timeout=remaining,
+                )
+            else:
+                reader, writer = await asyncio.wait_for(
+                    asyncio.open_connection(
+                        address,
+                        port,
+                        ssl=context,
+                        server_hostname=host,
+                    ),
+                    timeout=remaining,
+                )
+            if writer is None:
+                return (None, "")
+            writer.write(request)
+            await writer.drain()
+            buffer = bytearray()
+            while len(buffer) < _MAX_PROBE_RESPONSE_BYTES:
+                remaining = deadline - loop.time()
+                if remaining <= 0:
+                    break
+                if _probe_response_is_unframed(bytes(buffer)):
+                    remaining = min(remaining, _UNFRAMED_BODY_IDLE_SECONDS)
+                try:
+                    piece = await asyncio.wait_for(reader.read(4096), timeout=remaining)
+                except TimeoutError:
+                    break
+                if not piece:
+                    break
+                buffer += piece
+                if _probe_response_is_complete(bytes(buffer)):
+                    break
+            header, _, body = bytes(buffer).partition(b"\r\n\r\n")
+            return (
+                _http_status_code(header),
+                body.decode("utf-8", errors="ignore"),
+            )
+        except Exception as exc:
+            logger.warning(
+                "xray probe read failed for %s via %s: %s",
+                redact_proxy_url(probe_url),
+                address,
+                exc,
+            )
+            return (None, "")
+        finally:
+            if writer is None and sock is not None:
+                with contextlib.suppress(Exception):
+                    sock.close()
+            with contextlib.suppress(Exception):
+                if writer is not None:
+                    writer.close()
+                    await writer.wait_closed()
+
+    for address, address_timeout in zip(addresses, budgets, strict=False):
+        result = await probe_address(address, address_timeout)
+        if result != (None, ""):
+            return result
+    return (None, "")
 
 
 async def _https_probe_via_socks(
@@ -964,7 +1471,7 @@ async def discover_public_ip(
         if status_code not in _DEFAULT_ACCEPTED_STATUS_CODES:
             continue
         found = _extract_probe_ip(body)
-        if found:
+        if found and _is_ip(found) and not _is_local_outbound_ip(found):
             return found
     return None
 
@@ -977,28 +1484,155 @@ def _rotated_proxy_urls_for_config(
     urls = [str(url).strip() for url in proxy_urls if str(url).strip()]
     if len(urls) <= 1:
         return urls
-    key = f"{cfg.address}:{cfg.port}:{cfg.uuid_or_password}".encode()
+    # errors="surrogatepass": a credential can carry a byte the source encoding
+    # could not represent (it survives as U+DC80-U+DCFF, see
+    # src.utils.http.read_limited_text), and a strict encode of that raises
+    # UnicodeEncodeError — a cache key must never be the thing that kills a run.
+    # surrogatepass keeps it encodable AND distinct, so two configs with
+    # different raw bytes still rotate differently.
+    key = f"{cfg.address}:{cfg.port}:{cfg.uuid_or_password}".encode(
+        "utf-8",
+        errors="surrogatepass",
+    )
     offset = int.from_bytes(hashlib.sha256(key).digest()[:4], "big") % len(urls)
     return [*urls[offset:], *urls[:offset]]
 
 
-def _log_probe_stderr(fh: BinaryIO, *, tool: str) -> None:
-    """Log a bounded tail of a probe process's stderr temp file.
+def _close_probe_logs(*handles: BinaryIO | None) -> None:
+    """Close captured output handles, ignoring a handle that is already gone."""
+    for handle in handles:
+        with contextlib.suppress(Exception):
+            if handle is not None:
+                handle.close()
+
+
+def _redact_probe_output(text: str, secrets: Sequence[str]) -> str:
+    """Mask proxy userinfo and known credentials in a probe's own output.
+
+    The child echoes the generated config back when it rejects it, and that
+    config holds the config's password/uuid plus the dial-proxy credentials.
+    URL-shaped secrets go through :func:`redact_proxy_url`; anything else is
+    masked literally. Very short secrets are left alone so a two-character
+    password cannot shred every unrelated word in the message.
+    """
+    redacted = redact_proxy_url(text)
+    for secret in secrets:
+        if len(secret) >= _MIN_REDACTED_SECRET_LENGTH:
+            redacted = redacted.replace(secret, "***")
+    return redacted
+
+
+def _probe_output_secrets(cfg: Config, dial_proxy_url: str | None) -> tuple[str, ...]:
+    """Credentials the child could echo back in its startup output."""
+    secrets: list[str] = []
+    credential = str(cfg.uuid_or_password or "").strip()
+    if credential:
+        # ``user:password`` shapes are masked in both halves: a partial echo of
+        # the pair must not leak the password half.
+        secrets.extend(part.strip() for part in credential.split(":") if part.strip())
+    # Hysteria2's salamander obfuscation password is written into the child's
+    # config too (``obfs-password``). The probe output is captured and logged
+    # on a startup failure, so leaving it out of this list printed the secret
+    # in the clear — the same class of leak the credential masking above
+    # exists to prevent.
+    obfs_password = str(getattr(cfg, "obfs_password", None) or "").strip()
+    if obfs_password:
+        secrets.append(obfs_password)
+    if dial_proxy_url:
+        try:
+            parsed = urlparse(dial_proxy_url)
+        except ValueError:
+            parsed = None
+        if parsed is not None:
+            secrets.extend(
+                part
+                for part in (parsed.username, parsed.password)
+                if part and unquote(part)
+            )
+            secrets.extend(
+                unquote(part) for part in (parsed.username, parsed.password) if part
+            )
+    return tuple(secret for secret in secrets if secret)
+
+
+def _log_probe_output(
+    fh: BinaryIO | None,
+    *,
+    tool: str,
+    stream: str,
+    secrets: Sequence[str] = (),
+) -> None:
+    """Log a bounded, redacted tail of one captured stream of a probe process.
 
     DEVNULL made a startup failure undiagnosable: the exit code was logged,
     but WHY the generated config was rejected (bad inbound, port clash,
-    unsupported option) lived only in stderr. The file handle stays open for
-    the whole probe — reading via the same handle avoids Windows sharing
-    issues — and no pipe is involved, so a chatty process cannot deadlock.
+    unsupported option) lived in the child's output. Both streams are captured
+    because Xray reports config errors on **stdout** at loglevel warning, so a
+    stderr-only capture dropped exactly the useful line. The file handle stays
+    open for the whole probe — reading via the same handle avoids Windows
+    sharing issues — and no pipe is involved, so a chatty process cannot
+    deadlock.
+
+    Reading is best effort: a handle that is not seekable/readable (or already
+    closed) must never turn a diagnostic into a probe failure.
     """
+    if fh is None:
+        return
     try:
         fh.seek(0)
-        data = fh.read(8192)
-    except OSError:
+        data = fh.read(_PROBE_LOG_READ_BYTES)
+    except (OSError, ValueError):
         return
-    text = data.decode("utf-8", errors="replace").strip()
+    text = _redact_probe_output(
+        data.decode("utf-8", errors="replace").strip(), secrets
+    ).strip()
     if text:
-        logger.warning("%s startup output: %s", tool, text[-2000:])
+        logger.warning("%s %s: %s", tool, stream, text[-_PROBE_LOG_TAIL_CHARS:])
+
+
+def _log_probe_stderr(
+    fh: BinaryIO | None,
+    *,
+    tool: str,
+    secrets: Sequence[str] = (),
+) -> None:
+    """Log a bounded tail of a probe process's stderr capture."""
+    _log_probe_output(fh, tool=tool, stream="stderr", secrets=secrets)
+
+
+def _log_probe_stdout(
+    fh: BinaryIO | None,
+    *,
+    tool: str,
+    secrets: Sequence[str] = (),
+) -> None:
+    """Log a bounded tail of a probe process's stdout capture."""
+    _log_probe_output(fh, tool=tool, stream="stdout", secrets=secrets)
+
+
+def _raise_if_timeout_only(
+    *,
+    failures: int,
+    saw_definitive_failure: bool,
+    tool: str,
+    url: str,
+) -> None:
+    """Turn a dead verdict earned by nothing but timeouts into a no-verdict.
+
+    Every failure of the attempt burned the whole per-URL budget and no
+    response ever came back, so nothing in the exchange said the server is
+    gone. Recording that as a failure poisons the health history of a config
+    that may well be alive (a saturated runner, a burst of free proxies dying),
+    and with three or more probe URLs it takes only two stalled requests to do
+    it. A definitive non-timeout failure (a status code, a refused connection,
+    a rejected certificate) is real evidence and still reads as dead.
+
+    Raises:
+        _NoVerdictError: when every failure was a full-budget timeout.
+    """
+    if failures <= 0 or saw_definitive_failure:
+        return
+    raise _NoVerdictError(f"{tool} probe timed out on every URL (last: {url})")
 
 
 async def xray_probe_check(
@@ -1018,6 +1652,7 @@ async def xray_probe_check(
     pin_address: bool = True,
     resolve_timeout: float = 5.0,
     per_config_timeout: float | None = None,
+    allow_insecure_tls: bool = False,
 ) -> float | None:
     """Run real HTTPS probes through one Xray outbound.
 
@@ -1033,6 +1668,14 @@ async def xray_probe_check(
             seconds, starving every other candidate. A timeout leaves no
             verdict (the caller's ``xray_was_checked`` bookkeeping treats
             the config as not-yet-probed, so it retries first next run).
+        allow_insecure_tls: The operator's
+            ``validator.allow_insecure_tls`` value. Only with it set does a
+            link that asks to skip certificate verification reach this
+            function; the default ``False`` keeps such a config unsupported.
+            Even then it gets NO VERDICT: Xray-core 26.x removed
+            ``allowInsecure``, so the child would verify the chain while the
+            subscriber's client skips it, and a self-signed endpoint — the
+            reason the link carries the flag — would be reported dead.
 
     Returns:
         Latency in seconds of the successful probe request, or ``None``
@@ -1058,6 +1701,7 @@ async def xray_probe_check(
             startup_timeout=startup_timeout,
             pin_address=pin_address,
             resolve_timeout=resolve_timeout,
+            allow_insecure_tls=allow_insecure_tls,
         )
     try:
         async with asyncio.timeout(per_config_timeout):
@@ -1076,6 +1720,7 @@ async def xray_probe_check(
                 startup_timeout=startup_timeout,
                 pin_address=pin_address,
                 resolve_timeout=resolve_timeout,
+                allow_insecure_tls=allow_insecure_tls,
             )
     except TimeoutError:
         logger.warning(
@@ -1106,6 +1751,7 @@ async def _xray_probe_check_body(
     startup_timeout: float = 4.0,
     pin_address: bool = True,
     resolve_timeout: float = 5.0,
+    allow_insecure_tls: bool = False,
 ) -> float | None:
     """Single-config probe body: spawn Xray, run the probe URLs, clean up."""
     if is_blocked_literal(cfg.address):
@@ -1115,14 +1761,35 @@ async def _xray_probe_check_body(
             cfg.port,
         )
         return None
-
-    pinned_address: str | None = None
-    if pin_address:
-        pinned_address = await resolve_pinned_address(
+    # A config that asks to skip certificate verification (operator opt-in, no
+    # pin) cannot be judged here: Xray-core 26.x removed allowInsecure, so the
+    # child would dial with the chain verified while the subscriber's client
+    # dials with skip-cert-verify. A self-signed endpoint — the whole reason
+    # the link carries the flag — then fails the handshake, and reporting that
+    # as a verdict marks a live server dead AND records a health failure that
+    # can ban it. No verdict is the honest answer: nothing was proven about
+    # the handshake the subscriber will actually make.
+    if resolve_verification(
+        cfg, supports_pin=True, allow_insecure_tls=allow_insecure_tls
+    ).bypass:
+        logger.warning(
+            "Xray probe of %s:%s skipped: the link asks to skip certificate "
+            "verification and Xray-core can no longer do that, so the probe "
+            "cannot reproduce the subscriber's handshake. No verdict recorded.",
             cfg.address,
-            timeout=resolve_timeout,
+            cfg.port,
         )
-        if pinned_address is None:
+        raise _NoVerdictError("Xray-core cannot skip certificate verification")
+
+    pinned_addresses: list[str | None] = []
+    if pin_address:
+        pinned_addresses.extend(
+            await resolve_pinned_addresses(
+                cfg.address,
+                timeout=resolve_timeout,
+            )
+        )
+        if not pinned_addresses:
             logger.warning(
                 "Xray probe of %s:%s skipped — no validated public address "
                 "(DNS pin failed).",
@@ -1130,26 +1797,80 @@ async def _xray_probe_check_body(
                 cfg.port,
             )
             raise _NoVerdictError("DNS pin failed")
+    else:
+        pinned_addresses = [None]
 
+    for pinned_address in pinned_addresses:
+        result = await _xray_probe_pinned(
+            cfg,
+            xray_path=xray_path,
+            probe_url=probe_url,
+            probe_urls=probe_urls,
+            min_probe_successes=min_probe_successes,
+            accepted_status_codes=accepted_status_codes,
+            dial_proxy_url=dial_proxy_url,
+            require_distinct_outbound_ip=require_distinct_outbound_ip,
+            reject_outbound_ips=reject_outbound_ips,
+            verify_probe_tls=verify_probe_tls,
+            timeout=timeout,
+            startup_timeout=startup_timeout,
+            pinned_address=pinned_address,
+            # Forwarded, not dropped: the child runs the outbound this builds,
+            # so an opt-in accepted by is_xray_supported() but not handed on
+            # here produced a config the builder refuses — the probe died on
+            # "cannot build xray config" and the config got NO verdict at all
+            # instead of the dial the operator asked for.
+            allow_insecure_tls=allow_insecure_tls,
+        )
+        if result is not None:
+            return result
+    return None
+
+
+async def _xray_probe_pinned(
+    cfg: Config,
+    *,
+    xray_path: str,
+    probe_url: str | None,
+    probe_urls: list[str] | tuple[str, ...] | None,
+    min_probe_successes: int,
+    accepted_status_codes: set[int] | None,
+    dial_proxy_url: str | None,
+    require_distinct_outbound_ip: bool,
+    reject_outbound_ips: set[str] | None,
+    verify_probe_tls: bool,
+    timeout: float,
+    startup_timeout: float,
+    pinned_address: str | None,
+    allow_insecure_tls: bool = False,
+) -> float | None:
+    # An unusable dial proxy is not this config's fault and must not abort the
+    # caller's whole attempt loop, so it is rejected before anything is
+    # reserved: the cost is a warning and a skipped attempt, nothing else.
+    _reject_malformed_dial_proxy(dial_proxy_url)
     try:
         socks_port = _free_local_port()
     except OSError as exc:
         logger.warning("Cannot reserve a local SOCKS port for the Xray probe: %s", exc)
         raise _NoVerdictError("no free local port") from exc
 
-    # Everything below runs under one finally: a reserved port number that is
-    # never released is burnt for the lifetime of the process, and preparing the
-    # config can fail for reasons of its own (full disk, locked temp file).
+    # Set when the child could not be confirmed gone: the verdict is then
+    # discarded and the port number stays reserved (see _terminate_probe_process).
+    exit_ambiguous = False
     try:
         xray_config = build_xray_config(
             cfg,
             socks_port,
             dial_proxy_url=dial_proxy_url,
             pinned_address=pinned_address,
+            # The operator's explicit opt-in, applied to the outbound the child
+            # actually runs: without it a link asking to skip certificate
+            # verification yields None here and the config is reported as
+            # "no verdict" rather than probed with the bypass the twins would
+            # publish it under.
+            allow_insecure_tls=allow_insecure_tls,
         )
         if xray_config is None:
-            # Unbuildable (bad dial proxy URL, unsupported combo): operator
-            # or infra problem, not a dead server — no verdict, not a ban.
             raise _NoVerdictError("cannot build xray config")
 
         urls = _normalize_probe_urls(probe_url, probe_urls)
@@ -1158,48 +1879,66 @@ async def _xray_probe_check_body(
         rejected_ips = {
             str(ip).strip() for ip in (reject_outbound_ips or set()) if str(ip).strip()
         }
+        secrets = _probe_output_secrets(cfg, dial_proxy_url)
 
-        # ignore_cleanup_errors: Xray (Go) keeps config.json open with
-        # FILE_SHARE_DELETE, so on Windows the file is unlinked but the
-        # directory still holds a handle for a moment after the process is
-        # killed. The resulting OSError escaped xray_probe_check, aborted the
-        # attempt loop before ``cfg.is_alive`` was set, and recorded a working
-        # config as a probe failure in the health history.
         with tempfile.TemporaryDirectory(
             prefix="vpnparser-xray-",
             ignore_cleanup_errors=True,
         ) as tmpdir:
             config_path = Path(tmpdir) / "config.json"
             config_path.write_text(json.dumps(xray_config), encoding="utf-8")
-            # stderr to a temp file: see _log_probe_stderr. Not a pipe (a
-            # chatty process would deadlock an unread PIPE buffer) and not
-            # DEVNULL (a bare exit code does not diagnose a bad config).
-            err_fh = (Path(tmpdir) / "stderr.log").open("wb")
+            # "w+b", not "wb": the diagnostic readers below read these handles
+            # back, and read() on a write-only BufferedWriter raises
+            # io.UnsupportedOperation — a subclass of OSError, so an `except
+            # OSError` around it swallows the failure and every startup
+            # diagnostic is silently dropped, leaving only an undiagnosable
+            # "xray startup failed". Both streams are captured: Xray reports
+            # config errors on stdout at loglevel warning.
+            err_fh = (Path(tmpdir) / "stderr.log").open("w+b")
+            out_fh = (Path(tmpdir) / "stdout.log").open("w+b")
+            # Opened before the spawn so the child can be in it from the
+            # moment it exists. Inert (and free) off Windows.
+            job = ProcessJob()
             try:
                 proc = await asyncio.create_subprocess_exec(
                     xray_path,
                     "run",
                     "-config",
                     str(config_path),
-                    stdout=subprocess.DEVNULL,
+                    stdout=out_fh,
                     stderr=err_fh,
+                    env=_child_env(),
+                    cwd=tmpdir,
                 )
             except OSError as exc:
-                err_fh.close()
-                # Deleted binary, missing permissions, antivirus lock: without
-                # this every config would silently fail with is_alive=False.
+                job.close()
+                _close_probe_logs(err_fh, out_fh)
                 logger.warning("Cannot start Xray from %s: %s", xray_path, exc)
                 raise _NoVerdictError("cannot start xray") from exc
+            except BaseException:
+                # Cancellation / any non-OSError here used to leak the handles
+                # (and with them the temp dir on Windows) because the closing
+                # `finally` belongs to the block below.
+                job.close()
+                _close_probe_logs(err_fh, out_fh)
+                raise
+            _attach_probe_to_job(job, proc)
+            verdict: float | None = None
             try:
                 if not await _wait_for_port(socks_port, startup_timeout, proc=proc):
-                    _log_probe_stderr(err_fh, tool="Xray")
-                    raise _NoVerdictError("xray startup timeout")
+                    _log_probe_stderr(err_fh, tool="Xray", secrets=secrets)
+                    _log_probe_stdout(out_fh, tool="Xray", secrets=secrets)
+                    raise _NoVerdictError("xray startup failed")
                 successes = 0
                 failures_allowed = len(urls) - required_successes
                 failures = 0
                 identity_ok = False
                 success_latency: float | None = None
                 consecutive_full_timeouts = 0
+                # At least one URL answering (a status code, a refusal) is
+                # what separates a dead server from a stalled tunnel; without
+                # one, the verdict is a no-verdict (see _raise_if_timeout_only).
+                saw_definitive_failure = False
                 for url in urls:
                     probe_started = time.monotonic()
                     status_code, body = await _https_probe_response(
@@ -1208,6 +1947,12 @@ async def _xray_probe_check_body(
                         timeout=timeout,
                         verify_tls=verify_probe_tls,
                     )
+                    if proc.returncode is not None:
+                        # The child died mid-request: log what it said before
+                        # the temp dir and its output go away.
+                        _log_probe_stderr(err_fh, tool="Xray", secrets=secrets)
+                        _log_probe_stdout(out_fh, tool="Xray", secrets=secrets)
+                        raise _NoVerdictError("xray exited during probe")
                     elapsed = time.monotonic() - probe_started
                     if status_code in accepted:
                         consecutive_full_timeouts = 0
@@ -1217,69 +1962,86 @@ async def _xray_probe_check_body(
                         if (
                             outbound_ip
                             and outbound_ip not in rejected_ips
-                            # The body arrives through the server under test,
-                            # so the answer is attacker-controlled: a hostile
-                            # endpoint could report a private address and
-                            # satisfy the distinct-IP check without proxying
-                            # anything. Documentation ranges (TEST-NET) stay
-                            # acceptable — fixtures and logs use them.
                             and not _is_local_outbound_ip(outbound_ip)
                         ):
                             identity_ok = True
                         if successes >= required_successes and (
                             not require_distinct_outbound_ip or identity_ok
                         ):
-                            return success_latency
+                            verdict = success_latency
+                            break
                         continue
 
                     failures += 1
-                    if elapsed >= timeout * 0.9:
-                        # A probe that burned its whole timeout without any
-                        # answer means the tunnel itself is dead; the
-                        # remaining URLs share that tunnel and cannot pass.
+                    if elapsed >= timeout * _PROBE_TIMEOUT_FRACTION:
                         consecutive_full_timeouts += 1
-                        if consecutive_full_timeouts >= 2:
-                            return None
+                        if consecutive_full_timeouts >= _PROBE_TIMEOUTS_TO_BAIL:
+                            _raise_if_timeout_only(
+                                failures=failures,
+                                saw_definitive_failure=saw_definitive_failure,
+                                tool="Xray",
+                                url=url,
+                            )
+                            break
                     else:
                         consecutive_full_timeouts = 0
+                        saw_definitive_failure = True
                     if failures > failures_allowed:
-                        return None
-                return (
-                    success_latency
-                    if successes >= required_successes
-                    and (not require_distinct_outbound_ip or identity_ok)
-                    else None
-                )
+                        _raise_if_timeout_only(
+                            failures=failures,
+                            saw_definitive_failure=saw_definitive_failure,
+                            tool="Xray",
+                            url=url,
+                        )
+                        break
+                else:
+                    # The URLs ran out below the required successes (a success
+                    # that meets the bar breaks out of the loop above). An empty
+                    # list means there was nothing to probe at all.
+                    _raise_if_timeout_only(
+                        failures=failures,
+                        saw_definitive_failure=saw_definitive_failure,
+                        tool="Xray",
+                        url=urls[-1] if urls else "<no probe url>",
+                    )
             finally:
-                with contextlib.suppress(Exception):
-                    err_fh.close()
-                if proc.returncode is None:
-                    proc.terminate()
-                    try:
-                        await asyncio.wait_for(proc.wait(), timeout=2.0)
-                    except TimeoutError:
-                        proc.kill()
-                        with contextlib.suppress(Exception):
-                            await proc.wait()
-                    except asyncio.CancelledError:
-                        # A second cancellation (stage shutdown) arriving
-                        # during the grace wait must not skip the kill:
-                        # Xray ignoring SIGTERM would outlive the pipeline.
-                        proc.kill()
-                        with contextlib.suppress(Exception):
-                            await proc.wait()
-                        raise
-                # Shrink the credential-at-rest window: config.json holds the
-                # VPN credentials in cleartext. The TemporaryDirectory
-                # cleanup runs at context exit, but on Windows an open Xray
-                # handle can delay it (ignore_cleanup_errors) — wipe the file
-                # now and drop the dir immediately.
-                with contextlib.suppress(Exception):
-                    config_path.unlink()
-                with contextlib.suppress(Exception):
-                    shutil.rmtree(tmpdir, ignore_errors=True)
+                try:
+                    exited, cancelled = await _terminate_probe_process(proc)
+                    exit_ambiguous = not exited
+                    _close_probe_logs(err_fh, out_fh)
+                    with contextlib.suppress(Exception):
+                        config_path.unlink()
+                    with contextlib.suppress(Exception):
+                        shutil.rmtree(tmpdir, ignore_errors=True)
+                    if cancelled:
+                        raise asyncio.CancelledError
+                finally:
+                    # Last resort, and deliberately after everything above: the
+                    # explicit kill ran first and its result already decided
+                    # the port quarantine. Handing the job back is what makes
+                    # an interrupted run leave nothing behind on Windows — the
+                    # OS terminates whatever the job still holds as the handle
+                    # goes away, which it does even when this process is
+                    # killed outright and none of the above could run.
+                    job.close()
+        if exit_ambiguous:
+            logger.warning(
+                "Xray probe of %s:%s could not be confirmed dead after kill(); "
+                "keeping the SOCKS port %d reserved and discarding the verdict.",
+                cfg.address,
+                cfg.port,
+                socks_port,
+            )
+            raise _NoVerdictError("xray process did not confirm termination")
+        return verdict
     finally:
-        _release_local_port(socks_port)
+        # Never hand a number back that the child may still be listening on:
+        # quarantine it instead, so a later probe cannot read this child's
+        # answers as its own until a bind proves the listener gone.
+        if exit_ambiguous:
+            _quarantine_local_port(socks_port)
+        else:
+            _release_local_port(socks_port)
 
 
 async def validate_configs_xray(
@@ -1307,6 +2069,8 @@ async def validate_configs_xray(
     time_budget_seconds: float = 0.0,
     deadline: float | None = None,
     per_config_timeout: float | None = None,
+    per_config_deadlines: dict[int, float] | None = None,
+    allow_insecure_tls: bool = False,
 ) -> list[Config]:
     """Return configs that can pass a real HTTPS probe through Xray.
 
@@ -1327,6 +2091,14 @@ async def validate_configs_xray(
             fresh/retry/stale passes of one list. When given it wins over
             ``time_budget_seconds`` — without it, three passes each starting
             their own clock meant up to 3x the configured stage budget.
+        per_config_deadlines: Mutable deadlines keyed by config identity. The
+            orchestrator reuses one mapping across its fresh/retry calls so a
+            config cannot receive a fresh ceiling for every pass.
+        allow_insecure_tls: The operator's ``validator.allow_insecure_tls``
+            value. It decides whether a link asking to skip certificate
+            verification reaches the probe at all. The child gets no bypass
+            flag — Xray-core 26.x removed ``allowInsecure`` — so such a config
+            gets no verdict instead of a false "dead".
     """
     if not configs:
         return []
@@ -1362,6 +2134,10 @@ async def validate_configs_xray(
     done_count = 0
     no_verdict_count = 0
     total_count = len(configs)
+    # Configs that got no verdict purely because every pool entry they could
+    # use was malformed. Reported as one aggregate line: the per-config warning
+    # would otherwise repeat the same operator typo once per candidate.
+    unusable_proxy_no_verdict = 0
     # Time budget (0 = off): a deadline past which no NEW candidate starts —
     # a runaway stage stops gracefully instead of grinding for hours. An
     # explicit absolute ``deadline`` (shared across the list's passes) wins
@@ -1374,7 +2150,9 @@ async def validate_configs_xray(
             time.monotonic() + time_budget_seconds if time_budget_seconds > 0 else None
         )
     budget_skipped = 0
-    proxy_urls = [url for url in (probe_proxy_urls or []) if str(url).strip()]
+    proxy_urls = [
+        str(url).strip() for url in (probe_proxy_urls or []) if str(url).strip()
+    ]
     if probe_via_proxies and not proxy_urls:
         logger.info(
             "probe_via_proxies requested but the proxy pool is empty; "
@@ -1388,6 +2166,7 @@ async def validate_configs_xray(
         )
     reject_ips: set[str] = set()
     proxy_reject_ips: dict[str, set[str]] = {}
+    proxy_identity_known: dict[str, bool] = {}
     probe_targets = _normalize_probe_urls(probe_url, probe_urls)
     if require_distinct_outbound_ip:
         identity_urls = [
@@ -1405,35 +2184,31 @@ async def validate_configs_xray(
             *probe_targets,
             *[url for url in identity_urls if url not in probe_targets],
         ]
-        direct_ip = await discover_public_ip(
-            probe_urls=identity_urls,
-            timeout=timeout,
-            verify_tls=verify_probe_tls,
-        )
-        if direct_ip is None and require_distinct_outbound_ip:
-            if probe_via_proxies and proxy_urls:
-                # In via-proxy mode broken direct egress is the expected
-                # situation and the probes never use it, so the stage must
-                # not fail closed over an unreachable identity endpoint.
-                logger.warning(
-                    "require_distinct_outbound_ip is True but the direct "
-                    "public IP is unknown; probes run through the proxy "
-                    "pool — continuing without the direct-IP reject set.",
-                )
-            else:
-                logger.warning(
-                    "require_distinct_outbound_ip is True but cannot determine "
-                    "direct public IP — failing closed (no configs pass).",
-                )
-                return []
-        if direct_ip:
-            reject_ips.add(direct_ip)
+        try:
+            direct_ip = await discover_public_ip(
+                probe_urls=identity_urls,
+                timeout=timeout,
+                verify_tls=verify_probe_tls,
+            )
+        except Exception as exc:
+            logger.warning(
+                "Cannot determine direct public IP: %s.",
+                type(exc).__name__,
+            )
+            direct_ip = None
+        if not isinstance(direct_ip, str) or not direct_ip.strip():
+            logger.warning(
+                "require_distinct_outbound_ip is True but cannot determine "
+                "direct public IP — failing closed (no configs pass).",
+            )
+            return []
+        reject_ips.add(direct_ip.strip())
         if proxy_urls:
             proxy_results = await asyncio.gather(
                 *[
                     discover_public_ip(
                         probe_urls=identity_urls,
-                        proxy_url=str(proxy_url).strip(),
+                        proxy_url=proxy_url,
                         timeout=timeout,
                         verify_tls=verify_probe_tls,
                     )
@@ -1442,12 +2217,34 @@ async def validate_configs_xray(
                 return_exceptions=True,
             )
             for proxy_url, found in zip(proxy_urls, proxy_results, strict=False):
-                proxy_reject_ips[str(proxy_url).strip()] = set(reject_ips)
+                proxy_identity_known[proxy_url] = False
+                proxy_reject_ips[proxy_url] = set(reject_ips)
+                if isinstance(found, BaseException):
+                    logger.warning(
+                        "Cannot determine public IP for proxy %s: %s.",
+                        redact_proxy_url(proxy_url),
+                        type(found).__name__,
+                    )
+                    continue
                 if isinstance(found, str) and found.strip():
-                    proxy_reject_ips[str(proxy_url).strip()].add(found.strip())
+                    proxy_identity_known[proxy_url] = True
+                    proxy_reject_ips[proxy_url].add(found.strip())
+                else:
+                    logger.warning(
+                        "Cannot determine public IP for proxy %s.",
+                        redact_proxy_url(proxy_url),
+                    )
+
+    eligible_proxy_urls = [
+        proxy_url
+        for proxy_url in proxy_urls
+        if not require_distinct_outbound_ip
+        or proxy_identity_known.get(proxy_url, False)
+    ]
 
     async def _check_one(cfg: Config) -> None:
         nonlocal done_count, budget_skipped, no_verdict_count
+        nonlocal unusable_proxy_no_verdict
         if done_event.is_set():
             return
         async with semaphore:
@@ -1457,11 +2254,28 @@ async def validate_configs_xray(
             # verdict (xray_was_checked stays False), so the health history
             # counts nothing against them and the next run probes them
             # first — a safety net against a runaway stage, not a verdict.
-            if budget_deadline is not None and time.monotonic() > budget_deadline:
+            if budget_deadline is not None and time.monotonic() >= budget_deadline:
                 budget_skipped += 1
                 cfg.xray_was_checked = False
                 cfg.is_alive = None
                 return
+            config_deadline: float | None = None
+            if per_config_deadlines is not None:
+                config_deadline = per_config_deadlines.get(id(cfg))
+            if (
+                per_config_timeout is not None
+                and per_config_timeout > 0
+                and config_deadline is None
+            ):
+                config_deadline = time.monotonic() + per_config_timeout
+                if per_config_deadlines is not None:
+                    per_config_deadlines[id(cfg)] = config_deadline
+
+            def remaining_budget() -> float | None:
+                if config_deadline is None:
+                    return None
+                return config_deadline - time.monotonic()
+
             cfg.xray_was_checked = True
             attempts = max(1, attempts_per_config)
             required_attempts = min(attempts, max(1, min_attempt_successes))
@@ -1469,13 +2283,43 @@ async def validate_configs_xray(
             attempt_successes = 0
             attempt_failures = 0
             successful_latencies: list[float] = []
+            cfg.xray_attempt_successes = 0
+            cfg.xray_attempts_per_config = attempts
+            cfg.xray_proxy_successes = 0
+            cfg.xray_proxy_checks = len(eligible_proxy_urls)
             # In via-proxy mode each retry moves to the next rotated proxy:
             # retrying through the same dead proxy would prove nothing.
             attempt_proxies = (
-                _rotated_proxy_urls_for_config(cfg, proxy_urls)
-                if probe_via_proxies and proxy_urls
+                _rotated_proxy_urls_for_config(cfg, eligible_proxy_urls)
+                if probe_via_proxies and eligible_proxy_urls
                 else []
             )
+            if probe_via_proxies and proxy_urls and not attempt_proxies:
+                logger.warning(
+                    "No proxy with a known public identity is available for "
+                    "the Xray probe; recording no verdict.",
+                )
+                cfg.xray_was_checked = False
+                cfg.is_alive = None
+                no_verdict_count += 1
+                return
+            # Pool entries no builder can use. They are collected here instead of
+            # aborting the loop: one typo in the operator's pool must not strip
+            # every remaining attempt (and every other proxy) of a verdict.
+            unusable_proxies: set[str] = set()
+            malformed_skips = 0
+
+            def _next_dial_proxy(attempt_index: int) -> str | None:
+                if not attempt_proxies:
+                    return None
+                for offset in range(len(attempt_proxies)):
+                    candidate = attempt_proxies[
+                        (attempt_index + offset) % len(attempt_proxies)
+                    ]
+                    if candidate not in unusable_proxies:
+                        return candidate
+                return None
+
             for attempt_index in range(attempts):
                 if done_event.is_set():
                     # Enough configs are alive already. Stopping between two
@@ -1485,11 +2329,29 @@ async def validate_configs_xray(
                     cfg.xray_was_checked = False
                     cfg.is_alive = None
                     return
-                dial_proxy_url = (
-                    attempt_proxies[attempt_index % len(attempt_proxies)]
-                    if attempt_proxies
-                    else None
-                )
+                remaining = remaining_budget()
+                if remaining is not None and remaining <= 0:
+                    cfg.xray_was_checked = False
+                    cfg.is_alive = None
+                    no_verdict_count += 1
+                    return
+                dial_proxy_url = _next_dial_proxy(attempt_index)
+                if attempt_proxies and dial_proxy_url is None:
+                    # Every entry this config could use is malformed. That is a
+                    # pool problem, not a verdict about the config: report it as
+                    # no verdict (aggregated once per stage below).
+                    logger.debug(
+                        "Xray probe of %s:%s has no usable proxy left in the pool "
+                        "(%d malformed entr(y/ies) skipped).",
+                        cfg.address,
+                        cfg.port,
+                        len(unusable_proxies),
+                    )
+                    cfg.xray_was_checked = False
+                    cfg.is_alive = None
+                    no_verdict_count += 1
+                    unusable_proxy_no_verdict += 1
+                    return
                 try:
                     probe_latency = await xray_probe_check(
                         cfg,
@@ -1503,8 +2365,8 @@ async def validate_configs_xray(
                         # exit IP: a "VPN" whose outbound equals the SOCKS
                         # proxy's exit is just the proxy itself.
                         reject_outbound_ips=(
-                            proxy_reject_ips.get(dial_proxy_url, reject_ips)
-                            if dial_proxy_url
+                            proxy_reject_ips[dial_proxy_url]
+                            if dial_proxy_url and require_distinct_outbound_ip
                             else reject_ips
                         ),
                         verify_probe_tls=verify_probe_tls,
@@ -1515,8 +2377,15 @@ async def validate_configs_xray(
                         # A per-config ceiling keeps one slow URL chain from
                         # holding a stage semaphore slot for minutes; the
                         # docstring of xray_probe_check carries the arithmetic.
-                        per_config_timeout=per_config_timeout,
+                        per_config_timeout=remaining,
+                        allow_insecure_tls=allow_insecure_tls,
                     )
+                except _MalformedDialProxyError as exc:
+                    # The dial proxy itself is unusable: skip it and try the
+                    # next one instead of abandoning the remaining attempts.
+                    unusable_proxies.add(exc.proxy_url)
+                    malformed_skips += 1
+                    continue
                 except _NoVerdictError:
                     # Infra/timeout/DNS-pin: no verdict, not a dead server.
                     cfg.xray_was_checked = False
@@ -1528,12 +2397,18 @@ async def validate_configs_xray(
                     # A via-proxy latency includes the proxy's own dial hop;
                     # subtracting its health baseline keeps the quality stage
                     # from slow-dropping configs that are only as slow as the
-                    # free proxy they were probed through.
-                    baseline = (
-                        float(proxy_latency_ms.get(str(dial_proxy_url), 0.0))
-                        if dial_proxy_url and proxy_latency_ms
-                        else 0.0
-                    )
+                    # free proxy they were probed through. A corrupt baseline
+                    # must not crash the stage: fail closed to zero.
+                    try:
+                        baseline = (
+                            float(proxy_latency_ms.get(str(dial_proxy_url), 0.0))
+                            if dial_proxy_url and proxy_latency_ms
+                            else 0.0
+                        )
+                    except (TypeError, ValueError, OverflowError):
+                        baseline = 0.0
+                    if not math.isfinite(baseline) or baseline < 0:
+                        baseline = 0.0
                     successful_latencies.append(max(raw_ms - baseline, 1.0))
                     attempt_successes += 1
                     if attempt_successes >= required_attempts:
@@ -1543,6 +2418,22 @@ async def validate_configs_xray(
                 attempt_failures += 1
                 if attempt_failures > failures_allowed:
                     break
+
+            if malformed_skips >= attempts:
+                # Every attempt of this config was skipped for the same reason —
+                # the pool entries it could use are malformed. The config was
+                # never probed, so it gets no verdict instead of a failure.
+                logger.debug(
+                    "Xray probe of %s:%s had no usable proxy among %d attempt(s).",
+                    cfg.address,
+                    cfg.port,
+                    attempts,
+                )
+                cfg.xray_was_checked = False
+                cfg.is_alive = None
+                no_verdict_count += 1
+                unusable_proxy_no_verdict += 1
+                return
 
             ok = attempt_successes >= required_attempts
             proxy_successes = 0
@@ -1557,8 +2448,24 @@ async def validate_configs_xray(
                 and proxy_urls
                 and required_proxy_successes > 0
             ):
-                for proxy_url in _rotated_proxy_urls_for_config(cfg, proxy_urls):
-                    proxy_url = str(proxy_url).strip()
+                if (
+                    require_distinct_outbound_ip
+                    and len(eligible_proxy_urls) < required_proxy_successes
+                ):
+                    cfg.xray_was_checked = False
+                    cfg.is_alive = None
+                    no_verdict_count += 1
+                    return
+                for proxy_url in _rotated_proxy_urls_for_config(
+                    cfg,
+                    eligible_proxy_urls,
+                ):
+                    remaining = remaining_budget()
+                    if remaining is not None and remaining <= 0:
+                        cfg.xray_was_checked = False
+                        cfg.is_alive = None
+                        no_verdict_count += 1
+                        return
                     try:
                         proxy_ok = (
                             await xray_probe_check(
@@ -1569,9 +2476,10 @@ async def validate_configs_xray(
                                 min_probe_successes=min_probe_successes,
                                 dial_proxy_url=proxy_url,
                                 require_distinct_outbound_ip=require_distinct_outbound_ip,
-                                reject_outbound_ips=proxy_reject_ips.get(
-                                    proxy_url,
-                                    reject_ips,
+                                reject_outbound_ips=(
+                                    proxy_reject_ips[proxy_url]
+                                    if require_distinct_outbound_ip
+                                    else reject_ips
                                 ),
                                 verify_probe_tls=verify_probe_tls,
                                 timeout=timeout,
@@ -1581,10 +2489,17 @@ async def validate_configs_xray(
                                 # via DNS while the main probe skipped it.
                                 pin_address=check_hostnames,
                                 resolve_timeout=resolve_timeout,
-                                per_config_timeout=per_config_timeout,
+                                per_config_timeout=remaining,
+                                allow_insecure_tls=allow_insecure_tls,
                             )
                             is not None
                         )
+                    except _MalformedDialProxyError as exc:
+                        # A pool entry no builder can use: skip it, the
+                        # remaining proxies can still satisfy
+                        # min_proxy_successes.
+                        unusable_proxies.add(exc.proxy_url)
+                        continue
                     except _NoVerdictError:
                         cfg.xray_was_checked = False
                         cfg.is_alive = None
@@ -1594,12 +2509,33 @@ async def validate_configs_xray(
                         proxy_successes += 1
                         if proxy_successes >= required_proxy_successes:
                             break
+                else:
+                    # The pool held nothing but malformed entries: the config
+                    # itself was never judged, so no verdict (not a failure).
+                    if unusable_proxies and all(
+                        candidate in unusable_proxies
+                        for candidate in _rotated_proxy_urls_for_config(
+                            cfg,
+                            eligible_proxy_urls,
+                        )
+                    ):
+                        logger.debug(
+                            "Xray probe of %s:%s: every pool proxy was malformed "
+                            "— recording no verdict.",
+                            cfg.address,
+                            cfg.port,
+                        )
+                        cfg.xray_was_checked = False
+                        cfg.is_alive = None
+                        no_verdict_count += 1
+                        unusable_proxy_no_verdict += 1
+                        return
                 ok = proxy_successes >= required_proxy_successes
 
             cfg.xray_attempt_successes = attempt_successes
             cfg.xray_attempts_per_config = attempts
             cfg.xray_proxy_successes = proxy_successes
-            cfg.xray_proxy_checks = len(proxy_urls)
+            cfg.xray_proxy_checks = len(eligible_proxy_urls)
             if successful_latencies:
                 successful_latencies.sort()
                 mid = len(successful_latencies) // 2
@@ -1713,6 +2649,16 @@ async def validate_configs_xray(
             progress_label or "Xray stage",
             time_budget_seconds,
             budget_skipped,
+        )
+    if unusable_proxy_no_verdict:
+        # One aggregate line for the whole stage: the per-proxy warning above
+        # says which entry is broken, this says how much of the run it cost.
+        logger.warning(
+            "%s: %d candidate(s) got no verdict because every probe proxy they "
+            "could use was malformed — fix the proxy pool (see the 'Skipping "
+            "unusable probe proxy' warning).",
+            progress_label or "Xray stage",
+            unusable_proxy_no_verdict,
         )
     for cfg, result in zip(configs, results, strict=False):
         if isinstance(result, asyncio.CancelledError):

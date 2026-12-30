@@ -6,20 +6,34 @@ configs, varied countries and all four protocols. Only the liveness stage
 is stubbed at the single runner seam: a genuine probe would dial public
 addresses (SSRF-guarded for anything local by design), and the write stage's
 is_alive filtering is exactly what this test verifies end-to-end.
+
+The run happens ONCE per module, not once per assertion: it was function-scoped
+and repeated the whole pipeline 13 times over, which was pure cost. Module scope
+changes *when* it runs, not *where* it writes — the fixture builds its own
+project root under ``tmp_path_factory`` and points
+``VPNPARSER_PROJECT_ROOT`` at it for the duration of the run, so nothing lands
+in the developer's tree and no test order matters. A module-scoped fixture is
+set up before the function-scoped autouse guards, so the fixture re-applies the
+DNS guard itself for the duration of the run (see
+``conftest.install_network_guard``).
 """
 
 from __future__ import annotations
 
 import base64
 import json
+import shutil
 from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
 import yaml
+from conftest import install_network_guard
 
 from src.scheduler.runner import PipelineRunner
+from src.utils.paths import project_root
 
+_REAL_ROOT = Path(__file__).resolve().parent.parent
 _UUID = "11111111-1111-4111-8111-111111111111"
 
 
@@ -79,9 +93,20 @@ def _decode_sub(path: Path) -> list[str]:
     return [ln for ln in base64.b64decode(padded).decode().splitlines() if "://" in ln]
 
 
-@pytest.fixture
-def e2e(tmp_path: Path) -> dict:
-    """Two source files, overlapping configs, varied countries; real pipeline."""
+@pytest.fixture(scope="module")
+def e2e(tmp_path_factory: pytest.TempPathFactory) -> dict:
+    """Two source files, overlapping configs, varied countries; real pipeline.
+
+    Run once for the whole module: the pipeline is deterministic and every
+    assertion below only reads the produced files.
+    """
+    root = tmp_path_factory.mktemp("e2e_project_root")
+    (root / "pyproject.toml").write_text("", encoding="utf-8")
+    config_dir = root / "config"
+    config_dir.mkdir()
+    for name in ("settings.yaml", "sources.json"):
+        shutil.copyfile(_REAL_ROOT / "config" / name, config_dir / name)
+
     bl_links = [
         _vless("93.184.216.34", 443, "DE-01"),
         _vless("93.184.216.34", 443, "DE-01-DUP"),  # same addr:port -> dedup
@@ -112,12 +137,12 @@ def e2e(tmp_path: Path) -> dict:
         _trojan("195.201.4.4", 443, "FR-02"),
         _ss("8.8.8.8", 8388, "US-04"),
     ]
-    (tmp_path / "src_black.txt").write_text(
+    (root / "src_black.txt").write_text(
         base64.b64encode("\n".join(bl_links).encode()).decode(),
         encoding="utf-8",
     )
     # plain-text twin: exercises the non-base64 subscription path
-    (tmp_path / "src_white.txt").write_text(
+    (root / "src_white.txt").write_text(
         "\n".join(wl_links),
         encoding="utf-8",
     )
@@ -137,31 +162,31 @@ aggregator:
   max_per_country: 20
   sort_by: country
 publisher:
-  output_file: {tmp_path / "subscription.txt"}
-  mix_output_file: {tmp_path / "subscription-mix.txt"}
+  output_file: {root / "subscription.txt"}
+  mix_output_file: {root / "subscription-mix.txt"}
   split_output_files:
-    blacklist: {tmp_path / "subscription-blacklist.txt"}
-    whitelist: {tmp_path / "subscription-whitelist.txt"}
-  status_output_file: {tmp_path / "run-summary.json"}
+    blacklist: {root / "subscription-blacklist.txt"}
+    whitelist: {root / "subscription-whitelist.txt"}
+  status_output_file: {root / "run-summary.json"}
   location_outputs_enabled: true
-  location_output_dir: {tmp_path / "locations"}
+  location_output_dir: {root / "locations"}
   location_output_limit: 50
-  clash_output_file: {tmp_path / "subscription-clash.yaml"}
+  clash_output_file: {root / "subscription-clash.yaml"}
   min_publish_configs: 0
 quality:
   health_history_enabled: false
 llm:
   enabled: false
 """
-    (tmp_path / "settings.yaml").write_text(settings, encoding="utf-8")
-    (tmp_path / "sources.json").write_text(
+    (root / "settings.yaml").write_text(settings, encoding="utf-8")
+    (root / "sources.json").write_text(
         json.dumps({"sources": []}),
         encoding="utf-8",
     )
 
     runner = PipelineRunner(
-        settings_path=str(tmp_path / "settings.yaml"),
-        sources_path=str(tmp_path / "sources.json"),
+        settings_path=str(root / "settings.yaml"),
+        sources_path=str(root / "sources.json"),
         github_token=None,
     )
 
@@ -176,7 +201,7 @@ llm:
                 files=[
                     (
                         "src_black.txt",
-                        (tmp_path / "src_black.txt").read_text("utf-8"),
+                        (root / "src_black.txt").read_text("utf-8"),
                     ),
                 ],
                 default_country=None,
@@ -188,7 +213,7 @@ llm:
                 files=[
                     (
                         "src_white.txt",
-                        (tmp_path / "src_white.txt").read_text("utf-8"),
+                        (root / "src_white.txt").read_text("utf-8"),
                     ),
                 ],
                 default_country=None,
@@ -201,9 +226,16 @@ llm:
         # record the per-list stats the run summary reads.
         lists_stats: dict = {}
         for lst, configs in configs_by_list.items():
-            for idx, cfg in enumerate(configs):
+            for cfg in configs:
                 cfg.is_alive = True
-                cfg.latency_ms = 20.0 + idx
+                # One latency for everything. deduplicate() ranks duplicates by
+                # latency, so a per-list `20.0 + index` made WHICH copy of a
+                # cross-list pair survive depend on where the entry sat in its
+                # own list — a fixture detail, not a contract. Tying the ranking
+                # makes the winner the first-seen copy on every run, so the
+                # assertion below can be about the rule and not about the
+                # winner (see test_cross_list_dedup_keeps_combined_consistent).
+                cfg.latency_ms = 20.0
             lists_stats[lst] = {
                 "tcp_checked": len(configs),
                 "tcp_alive": len(configs),
@@ -217,12 +249,21 @@ llm:
 
     runner._validate_liveness_by_list = fake_validate  # type: ignore[method-assign]
 
-    count = _run(runner, str(tmp_path / "subscription.txt"))
+    # A module-scoped fixture is built before the function-scoped autouse
+    # fixtures, so this run gets its own DNS guard and its own project root
+    # instead of inheriting them. `project_root()` reads VPNPARSER_PROJECT_ROOT
+    # before the anchor conftest patches, so the variable is the only way to
+    # aim a higher-scoped run at its own directory.
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setenv("VPNPARSER_PROJECT_ROOT", str(root))
+        install_network_guard(patch)
+        assert project_root() == root
+        count = _run(runner, str(root / "subscription.txt"))
 
-    bl = _decode_sub(tmp_path / "subscription-blacklist.txt")
-    wl = _decode_sub(tmp_path / "subscription-whitelist.txt")
-    combined = _decode_sub(tmp_path / "subscription.txt")
-    mix = _decode_sub(tmp_path / "subscription-mix.txt")
+    bl = _decode_sub(root / "subscription-blacklist.txt")
+    wl = _decode_sub(root / "subscription-whitelist.txt")
+    combined = _decode_sub(root / "subscription.txt")
+    mix = _decode_sub(root / "subscription-mix.txt")
     return {
         "count": count,
         "bl": _real_lines(bl),
@@ -230,13 +271,13 @@ llm:
         "combined": _real_lines(combined),
         "mix": _real_lines(mix),
         "clash": yaml.safe_load(
-            (tmp_path / "subscription-clash.yaml").read_text(encoding="utf-8"),
+            (root / "subscription-clash.yaml").read_text(encoding="utf-8"),
         ),
-        "locations": sorted((tmp_path / "locations").glob("subscription-*.txt")),
+        "locations": sorted((root / "locations").glob("subscription-*.txt")),
         "summary": json.loads(
-            (tmp_path / "run-summary.json").read_text(encoding="utf-8"),
+            (root / "run-summary.json").read_text(encoding="utf-8"),
         ),
-        "tmp_path": tmp_path,
+        "root": root,
     }
 
 
@@ -306,11 +347,24 @@ class TestE2EBlackWhite:
         # RU-02-DUP rides in BOTH lists with identical addr:port+credential:
         # the combined pass (_dedup_only over all lists) must collapse them
         # even though each list's own dedup sees only one copy.
-        # The cross-list pair (identical dedup_key, different remarks) is
-        # collapsed to ONE entry in combined — RU-02, the first-seen (whitelist)
-        # copy; the blacklist twin RU-02-DUP is dropped by the combined pass.
-        assert sum(1 for ln in e2e["combined"] if "RU-02-DUP" in ln) == 0
-        assert sum(1 for ln in e2e["combined"] if ln.split("#")[-1] == "RU-02") == 1
+        #
+        # What is asserted is the RULE — exactly one of the pair survives — and
+        # not the winner. deduplicate() keeps the better-ranked copy (alive
+        # first, then lower latency), so demanding a specific remark pinned
+        # this test to the fixture's latency assignment: with a per-list
+        # `20.0 + index` the whitelist copy won because it sat earlier in its
+        # own list, and the comment claimed it won because it was seen first.
+        # Both were accidents of the fixture; either way the pair has to
+        # collapse to one entry, and the first-seen copy is the one the
+        # ranking now selects.
+        survivors = [
+            ln for ln in e2e["combined"] if ln.split("#")[-1] in {"RU-02", "RU-02-DUP"}
+        ]
+        assert len(survivors) == 1, f"expected one RU-02 link, got {survivors}"
+        # The tied ranking means the incumbent (first seen, i.e. the blacklist
+        # copy) is the survivor, and that is stable across runs rather than
+        # incidental.
+        assert survivors[0].split("#")[-1] == "RU-02-DUP"
         # Both single-list outputs keep their own copy (their dedup sees one
         # copy each); only the combined pass collapses the cross-list pair.
         assert any("RU-02-DUP" in ln for ln in e2e["bl"])

@@ -191,11 +191,20 @@ def test_hysteria2_mport_bracketed_colon_no_port() -> None:
     assert cfg.port == 443
 
 
-def test_hysteria2_authority_port_wins_over_mport() -> None:
-    """hysteria2 authority plain port wins over mport range."""
+def test_hysteria2_authority_port_and_mport_are_merged() -> None:
+    """The authority port and ``?mport=`` are one port set, so both are kept.
+
+    The authority port used to win outright, which threw the hopping range away
+    and left the link hashing like a plain port-only config.
+    """
     cfg = Hysteria2Parser().parse("hysteria2://pass@example.com:8443?mport=443-500#r")
     assert cfg is not None
     assert cfg.port == 8443
+    assert cfg.hopping_port_range == "443-500,8443"
+    plain = Hysteria2Parser().parse("hysteria2://pass@example.com:8443#r")
+    assert plain is not None
+    assert plain.hopping_port_range is None
+    assert cfg.dedup_key != plain.dedup_key
 
 
 def test_hysteria2_obfs_allowlist() -> None:
@@ -380,8 +389,15 @@ def test_detect_country_ambiguous_prefix_skipped() -> None:
 
 
 def test_detect_country_ambiguous_bare_returns() -> None:
-    """country_filter.py:529 — bare ambiguous stamp returns code."""
-    assert detect_country("myserver", "us1-node.example.com") == "US"
+    """country_filter: a word-like code in a hostname needs a complete label."""
+    # "us1-node" is instance numbering, not a country stamp (the same shape as
+    # "id2.host.net" -> ID / "it3.pop.net" -> IT used to be read).
+    assert detect_country("myserver", "us1-node.example.com") is None
+    # A complete label is the one unambiguous spelling, and the separated
+    # ordinal token ("us-01") is the documented second one.
+    assert detect_country("myserver", "us.example.com") == "US"
+    assert detect_country("myserver", "example.us") == "US"
+    assert detect_country("myserver", "us-01.example.com") == "US"
 
 
 # --- src/validators/address_guard.py ---
@@ -526,12 +542,25 @@ def test_is_watermark_urlsafe_and_noise() -> None:
 
 
 def test_host_ambiguous_my_server_not_malaysia() -> None:
-    """country_filter _HOST_AMBIGUOUS_RE: '-' without digit is prose."""
+    """country_filter hostname tiers: a word-like code must BE the label.
+
+    Anything looser reads instance numbering as a country: "id2.host.net" and
+    "it3.pop.net" were stamped ID / IT, "at5" AT and "es1" ES, and a wrong
+    country silently ships the server into the wrong per-list output file.
+    """
     assert detect_country("", "my-server.example.com") is None
     assert detect_country("", "in-house.example.com") is None
-    # Digit-bearing stamps still detect.
-    assert detect_country("x", "us1-node.example.com") == "US"
-    assert detect_country("", "us-01.example.com") == "US"
+    assert detect_country("", "it-support.example.com") is None
+    assert detect_country("", "in-addr.arpa") is None
+    # Instance numbering right after the code is no longer a stamp either,
+    # with or without a separator: "us1-node" and "us-01" differ only by that
+    # separator, and only the separated form is read (see the US ordinal tier).
+    assert detect_country("x", "us1-node.example.com") is None
+    assert detect_country("x", "us-01.example.com") == "US"
+    assert detect_country("x", "id-01.example.com") is None
+    # A complete label is unambiguous (it is the ccTLD form) and still detects.
+    assert detect_country("x", "us.example.com") == "US"
+    assert detect_country("", "example.it") == "IT"
     # Hyphen city stamps still resolve via the city regex.
     assert detect_country("", "id-jakarta.example.com") == "ID"
 
@@ -570,21 +599,20 @@ def test_country_filter_stage_none_fail_closed() -> None:
         CountryFilter(ctx).filter_countries([], list_type="mixed")
 
 
-def test_parser_network_security_allowlist_resets() -> None:
-    """vless/trojan/vmess unknown network/security reset to defaults."""
+def test_parser_network_security_allowlist_rejects_unknown() -> None:
     from src.parsers.trojan import TrojanParser
 
     good_uuid = "11111111-1111-4111-8111-111111111111"
-    vless = VlessParser().parse(f"vless://{good_uuid}@example.com:443?type=kcp")
-    assert vless is not None and vless.network == "tcp"
-    vless_sec = VlessParser().parse(
-        f"vless://{good_uuid}@example.com:443?security=bogus"
+    assert VlessParser().parse(f"vless://{good_uuid}@example.com:443?type=kcp") is None
+    assert (
+        VlessParser().parse(f"vless://{good_uuid}@example.com:443?security=bogus")
+        is None
     )
-    assert vless_sec is not None and vless_sec.security == "none"
-    trojan = TrojanParser().parse("trojan://secret@example.com:443?type=kcp")
-    assert trojan is not None and trojan.network == "tcp"
-    vmess = VmessParser().parse(_vmess_link_with({"net": "kcp"}))
-    assert vmess is not None and vmess.network == "tcp"
+    assert TrojanParser().parse("trojan://secret@example.com:443?type=kcp") is None
+    assert (
+        TrojanParser().parse("trojan://secret@example.com:443?security=bogus") is None
+    )
+    assert VmessParser().parse(_vmess_link_with({"net": "kcp"})) is None
 
 
 def test_merger_sort_limit_skip_none() -> None:

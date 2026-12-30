@@ -78,7 +78,9 @@ def _flood_wait_seconds(body: str) -> float:
         return _DEFAULT_FLOOD_WAIT
     try:
         seconds = float(raw)
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
+        # OverflowError: a JSON integer literal too large for a float
+        # (``float(10 ** 400)``) raises here rather than at isfinite().
         return _DEFAULT_FLOOD_WAIT
     import math
 

@@ -11,7 +11,13 @@ low-level checks additionally refuse a non-public IP literal through
 Verdict policy for a target host:
 
 - IP literal in public space -> allowed; any other literal -> dropped, decided
-  synchronously so an internal address never even reaches the resolver;
+  synchronously so an internal address never even reaches the resolver. The
+  RFC 5737 documentation ranges are already ``is_private`` for Python, so they
+  are covered by this rule;
+- a name that can only denote the local machine (``localhost`` and its
+  relatives, see :func:`src.utils.net.is_loopback_hostname`) -> dropped,
+  without a lookup: such a name can only answer loopback, and the name rules
+  are the only ones that still apply under ``check_hostnames: false``;
 - hostname with at least one public address -> allowed;
 - hostname that resolves, but only into private/loopback/link-local/reserved
   space -> dropped; this is the actual SSRF attempt;
@@ -33,6 +39,7 @@ from typing import TYPE_CHECKING, Literal, TypeVar
 
 from src.utils.net import (
     RESOLVER_CONCURRENCY,
+    is_loopback_hostname,
     is_private_address,
     resolve_host_addresses,
 )
@@ -154,7 +161,13 @@ def _as_canonical_ip(host: str | None) -> str | None:
             return None
     try:
         return socket.inet_ntoa(socket.inet_aton(bare))
-    except OSError:
+    except (OSError, UnicodeError, ValueError):
+        # ``inet_aton`` is a C call that raises UnicodeEncodeError on a lone
+        # surrogate (an undecodable source byte that reached Config.address)
+        # and ValueError on an embedded NUL. Both escaped ``is_blocked_literal``
+        # into the caller: the synchronous garbage filter runs before any
+        # per-config guard, so one such address aborted the whole run instead
+        # of dropping one config.
         return None
 
 
@@ -165,8 +178,9 @@ def _is_ip_literal(host: str) -> bool:
 def is_blocked_literal(host: str | None) -> bool:
     """Return ``True`` when *host* is an IP literal outside public space.
 
-    Hostnames always return ``False`` — they need DNS to judge and are handled
-    by :func:`filter_public_configs`. Literals never trigger a lookup, so this
+    Hostnames always return ``False`` — they need a verdict from DNS (or from
+    :func:`classify_host`'s name rules) and are handled by
+    :func:`filter_public_configs`. Literals never trigger a lookup, so this
     predicate is safe to call on the hot path of every connect.
     """
     canonical = _as_canonical_ip(host)
@@ -188,6 +202,21 @@ async def classify_host(host: str | None, *, timeout: float = 5.0) -> HostVerdic
     canonical = _as_canonical_ip(bare)
     if canonical is not None:
         return "blocked" if is_private_address(canonical) else "public"
+    if is_loopback_hostname(bare):
+        # Decided by NAME, before any lookup: "localhost" can only ever answer
+        # with a loopback address, so the query is a wasted resolver slot —
+        # and, under resolver load, whose failures are read as "unresolved", a
+        # source of drop flapping. It is also the only check left under
+        # ``check_hostnames: false``, where an IP-literal-only guard used to
+        # hand "localhost" to a real connect (the OS then resolved it to
+        # 127.0.0.1). The RFC 2606/6761 names ride along here (".test",
+        # ".invalid", "example.com" is NOT in that set — see
+        # is_reserved_hostname): they can only resolve to loopback or to
+        # nothing, so a config on one is a template or an SSRF attempt, never
+        # a server. Blocking them by name costs a legitimate config nothing,
+        # and a public name is unaffected: "myexample.com" and
+        # "test.myserver.com" stay connectable.
+        return "blocked"
     # One lookup decides both halves of the verdict: whether the name resolves
     # at all separates the SSRF attempt from the offline resolver, and asking
     # twice doubled the DNS load of every dead or internal host.
@@ -342,6 +371,11 @@ async def filter_public_configs(
     """
     if not configs:
         return []
+    # Stray None entries are dropped fail-closed, never allowed to abort the
+    # batch via AttributeError on cfg.address below.
+    configs = [cfg for cfg in configs if cfg is not None]
+    if not configs:
+        return []
 
     hosts = list(dict.fromkeys(_bare_host(cfg.address) for cfg in configs))
     if check_hostnames:
@@ -366,8 +400,15 @@ async def filter_public_configs(
             for host, result in zip(hosts, classified, strict=False)
         ]
     else:
+        # No DNS at all: only literals are judged, plus the name rules that need
+        # no lookup. Without the latter "localhost" passed the guard and the OS
+        # resolved it to 127.0.0.1 for the connect.
         results = [
-            "blocked" if not host or is_blocked_literal(host) else "public"
+            (
+                "blocked"
+                if not host or is_blocked_literal(host) or is_loopback_hostname(host)
+                else "public"
+            )
             for host in hosts
         ]
     verdicts = dict(zip(hosts, results, strict=False))

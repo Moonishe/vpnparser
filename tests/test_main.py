@@ -11,12 +11,15 @@ from __future__ import annotations
 import codecs
 import io
 import logging
+import re
+import time
 
 from src.main import (
     _EncodingSafeStreamHandler,
     _setup_logging,
     _status_summary_file,
 )
+from src.scheduler.runner import _UTC_SUMMARY_TIME_FORMAT
 
 
 def test_setup_logging_verbose(monkeypatch) -> None:
@@ -53,6 +56,73 @@ def test_setup_logging_not_verbose(monkeypatch) -> None:
     assert len(levels) == 2, f"expected 2 setLevel calls, got {len(levels)}"
     assert levels[0] == logging.WARNING
     assert levels[1] == logging.WARNING
+
+
+# --- log timestamps share the run's clock ----------------------------------
+
+
+def test_log_timestamps_are_utc_and_share_the_summary_format(monkeypatch) -> None:
+    """A log line must be comparable with the summary of the same run.
+
+    The run summary's ``generated_at`` and the publish commit message already
+    carry an explicit UTC stamp — the summary used ``gmtime`` and the commit
+    message local time, so a runner in UTC-5 committed a timestamp five hours
+    ahead of its own summary. The log lines were left on the host's local clock,
+    which put the same split back: an operator reading a log next to the summary
+    it describes saw two different times for one run, and had no way to tell a
+    five-hour-old run from a five-hour-future one. The format is the summary's
+    own, so there is exactly one spelling of it.
+    """
+    monkeypatch.setattr(logging, "basicConfig", lambda **kw: None)
+    _setup_logging(False)
+    root = logging.getLogger()
+    try:
+        assert root.handlers, "_setup_logging installed no handler"
+        formatter = root.handlers[0].formatter
+        assert formatter is not None
+        # The clock is a class attribute, not a constructor argument: this is
+        # the only way logging.Formatter takes one.
+        assert formatter.converter is time.gmtime, (
+            "log timestamps would be in the host's local timezone"
+        )
+        assert formatter.datefmt == _UTC_SUMMARY_TIME_FORMAT
+        assert _UTC_SUMMARY_TIME_FORMAT.endswith("Z"), (
+            "an unlabelled timestamp is ambiguous; the Z is the whole point"
+        )
+    finally:
+        root.handlers = []
+
+
+def test_formatted_log_line_carries_a_utc_stamp(monkeypatch) -> None:
+    """The stamp is really UTC, and it is really the shape it claims to be."""
+    monkeypatch.setattr(logging, "basicConfig", lambda **kw: None)
+    _setup_logging(False)
+    root = logging.getLogger()
+    try:
+        record = logging.LogRecord(
+            "src.main",
+            logging.INFO,
+            "p",
+            1,
+            "hello",
+            None,
+            None,
+        )
+        record.created = 1750000000.0  # a fixed instant: no clock involved
+        line = root.handlers[0].format(record)
+    finally:
+        root.handlers = []
+    stamp = line.split(" ", 1)[0]
+    assert re.fullmatch(r"\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z", stamp), line
+    assert stamp == time.strftime(_UTC_SUMMARY_TIME_FORMAT, time.gmtime(1750000000.0))
+    assert (
+        stamp
+        != time.strftime(
+            _UTC_SUMMARY_TIME_FORMAT,
+            time.localtime(1750000000.0),
+        )
+        or time.timezone == 0
+    ), "the stamp is not actually converted to UTC"
 
 
 # --- _EncodingSafeStreamHandler --------------------------------------------

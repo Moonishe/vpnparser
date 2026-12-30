@@ -2,11 +2,15 @@
 
 from __future__ import annotations
 
+import math
+
 from src.aggregator.merger import (
     _latency_sort_key,
+    _numeric_value,
     deduplicate,
     limit_per_country,
     merge_and_filter,
+    quality_sort_key,
     sort_configs,
 )
 from src.parsers.base import Config
@@ -292,10 +296,39 @@ def test_limit_per_country_none_country() -> None:
     assert len(result) == 2
 
 
-def test_limit_per_country_negative_is_unlimited() -> None:
+def test_limit_per_country_negative_cap_fails_closed() -> None:
+    """A negative quota is a configuration mistake, not "more than everything".
+
+    ``0`` is the documented "unlimited" spelling and must keep working. A
+    negative value used to share that branch, so ``max_per_country: -1`` — a
+    typo — silently removed the per-country quota and published the whole
+    candidate set. A bad cap has to fail in the safe direction.
+    """
     configs = [make_config(address="a.com", country="DE")]
-    result = limit_per_country(configs, max_per_country=-1)
-    assert result == configs
+
+    assert limit_per_country(configs, max_per_country=0) == configs, (
+        "0 must stay the documented 'unlimited' spelling"
+    )
+    assert limit_per_country(configs, max_per_country=-1) == []
+    assert limit_per_country(configs, max_per_country=-50) == []
+    # A negative cap outranks the input: it must not become "keep everything"
+    # for a list that would otherwise have been trimmed.
+    two = [
+        make_config(address="a.com", country="DE"),
+        make_config(address="b.com", country="DE"),
+    ]
+    assert limit_per_country(two, max_per_country=-1) == []
+
+
+def test_merge_and_filter_negative_caps_fail_closed() -> None:
+    """Same rule for the total cap: 0 is unlimited, negative publishes nothing."""
+    configs = [
+        make_config(address="a.com", uuid="id-a", country="DE", latency_ms=10.0),
+        make_config(address="b.com", uuid="id-b", country="US", latency_ms=20.0),
+    ]
+    assert len(merge_and_filter(configs, max_total=0)) == 2
+    assert merge_and_filter(configs, max_total=-1) == []
+    assert merge_and_filter(configs, max_total=50, max_per_country=-1) == []
 
 
 # ---------------------------------------------------------------------------
@@ -430,3 +463,105 @@ def test_deduplicate_reality_same_uuid_different_pbk() -> None:
     assert len(result) == 2
     assert {cfg.pbk for cfg in result} == {"pbk-one", "pbk-two"}
     assert min(cfg.latency_ms for cfg in result if cfg.pbk == "pbk-one") == 20.0
+
+
+# ---------------------------------------------------------------------------
+# Non-finite / non-float latency values
+# ---------------------------------------------------------------------------
+
+
+def test_latency_sort_key_survives_a_giant_int() -> None:
+    """A huge int is finite but has no float form.
+
+    ``math.isnan(10 ** 400)`` — and ``math.isfinite`` with it — raise
+    ``OverflowError``, which escaped the key function and took the whole
+    ``sorted()`` call down with it: no verdict at all for the entire batch.
+    """
+    cfg = make_config(address="giant.example", latency_ms=10**400)  # type: ignore[arg-type]
+    assert _latency_sort_key(cfg) == (0, math.inf)
+    # It still sorts by magnitude: nothing measurable outranks it.
+    assert sort_configs([cfg, make_config(address="fast.example", latency_ms=1.0)]) == [
+        make_config(address="fast.example", latency_ms=1.0),
+        cfg,
+    ]
+
+
+def test_sorting_a_batch_with_a_giant_int_latency_keeps_every_config() -> None:
+    configs = [
+        make_config(address="a.example", latency_ms=10**400),  # type: ignore[arg-type]
+        make_config(address="b.example", latency_ms=120.0),
+        make_config(address="c.example", latency_ms=None),
+        make_config(address="d.example", latency_ms=float("nan")),
+    ]
+    ordered = sort_configs(configs)
+    assert [cfg.address for cfg in ordered] == [
+        "b.example",
+        "a.example",
+        "c.example",
+        "d.example",
+    ]
+    assert sort_configs(configs, sort_by="country")
+
+
+def test_deduplicate_ranks_a_giant_int_latency() -> None:
+    """The dedup comparison must not raise either."""
+    slow = make_config(address="shared.example", latency_ms=10**400)  # type: ignore[arg-type]
+    fast = make_config(address="shared.example", latency_ms=25.0)
+    result = deduplicate([slow, fast])
+    assert len(result) == 1
+    assert result[0].latency_ms == 25.0
+
+
+def test_quality_sort_key_survives_a_giant_score() -> None:
+    cfg = make_config(address="q.example")
+    cfg.quality_score = 10**400  # type: ignore[assignment]
+    ordered = sorted(
+        [cfg, make_config(address="plain.example")],
+        key=quality_sort_key,
+    )
+    assert [c.address for c in ordered] == ["q.example", "plain.example"]
+
+
+def test_numeric_value_rejects_junk_and_keeps_infinities() -> None:
+    assert _numeric_value(None) is None
+    assert _numeric_value("50") is None
+    assert _numeric_value(True) is None
+    assert _numeric_value(float("nan")) is None
+    assert _numeric_value(float("inf")) == math.inf
+    assert _numeric_value(-(10**400)) == -math.inf
+    assert _numeric_value(0) == 0.0
+
+
+def test_limit_per_country_survives_non_string_country() -> None:
+    """A junk country type must not crash the quota (fail-closed bucket)."""
+    junk = make_config(address="junk.example", country=123)  # type: ignore[arg-type]
+    assert limit_per_country([junk], max_per_country=1) == [junk]
+    assert limit_per_country([junk], max_per_country=0) == [junk]
+
+
+def test_sort_configs_empty_country_sorts_last() -> None:
+    """An empty country is unknown and sorts with None, not first."""
+    empty = make_config(address="e.example", uuid="id-e", country="", latency_ms=10.0)
+    de = make_config(address="d.example", uuid="id-d", country="DE", latency_ms=50.0)
+    assert sort_configs([empty, de], sort_by="country") == [de, empty]
+
+
+def test_limit_per_country_shares_quota_across_case() -> None:
+    """The per-country bucket is case-insensitive: de/DE share one quota."""
+    lower = make_config(address="a.example", uuid="id-a", country="de")
+    upper = make_config(address="b.example", uuid="id-b", country="DE")
+    assert limit_per_country([lower, upper], max_per_country=1) == [lower]
+
+
+def test_limit_and_merge_reject_non_integer_caps_fail_closed() -> None:
+    """A non-integer quota is a config mistake: empty, never an exception."""
+    configs = [make_config(address="a.com", country="DE")]
+    for bad in ("1", None, True, 2.5, float("nan")):
+        assert limit_per_country(configs, max_per_country=bad) == []  # type: ignore[arg-type]
+        assert merge_and_filter(configs, max_total=bad) == []  # type: ignore[arg-type]
+        assert merge_and_filter(configs, max_per_country=bad) == []  # type: ignore[arg-type]
+    # An integral float keeps its integer meaning.
+    two = [
+        make_config(address=f"h{i}.com", uuid=f"id{i}", country="DE") for i in range(3)
+    ]
+    assert len(merge_and_filter(two, max_total=2.0)) == 2  # type: ignore[arg-type]

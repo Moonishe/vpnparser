@@ -3,11 +3,13 @@
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import logging
 import ssl
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
+from conftest import ManualClock
 
 from src.parsers.base import Config
 from src.validators import address_guard
@@ -18,6 +20,7 @@ from src.validators.tls_check import (
     _is_ip_address,
     _is_tls_security,
     _open_connection_direct,
+    _open_connection_via_socks,
     _split_server_names,
     _tls_server_names,
     tls_check,
@@ -618,6 +621,8 @@ class TestVerifyTls:
             verify_tls: bool = False,
             resolve_timeout: float = 5.0,
             pin_address: bool = True,
+            certificate_pin: str | None = None,
+            **_kw: object,
         ) -> bool | None:
             received["verify_tls"] = verify_tls
             return True
@@ -627,6 +632,85 @@ class TestVerifyTls:
 
         assert result == [cfg]
         assert received.get("verify_tls") is True
+
+    @pytest.mark.asyncio
+    async def test_source_insecure_overrides_stage_default(self) -> None:
+        secure = Config(
+            "anytls",
+            "example.com",
+            443,
+            "password",
+            security="tls",
+            tls_insecure=False,
+        )
+        insecure = Config(
+            "anytls",
+            "example.com",
+            443,
+            "password",
+            security="tls",
+            tls_insecure=True,
+        )
+        probe = AsyncMock(return_value=True)
+        with patch("src.validators.tls_check.tls_check", new=probe):
+            await validate_configs_tls([secure], verify_tls=False)
+            assert probe.await_args.kwargs["verify_tls"] is True
+            # A link's insecure flag used to CANCEL the operator's
+            # verify_tls=True, so the same config passed L2 unverified while
+            # the Xray probe refused it as unsupported and publish_gate
+            # withheld it. The operator's requirement is a floor now.
+            await validate_configs_tls([insecure], verify_tls=True)
+            assert probe.await_args.kwargs["verify_tls"] is True
+            # With the operator silent, the link's own bypass still applies.
+            await validate_configs_tls([insecure], verify_tls=False)
+            assert probe.await_args.kwargs["verify_tls"] is False
+
+    @pytest.mark.asyncio
+    async def test_certificate_pin_is_checked(self) -> None:
+        certificate = b"pinned-certificate"
+        pin = hashlib.sha256(certificate).hexdigest()
+        ssl_object = MagicMock()
+        ssl_object.getpeercert.return_value = certificate
+        writer = MagicMock()
+        writer.get_extra_info.return_value = ssl_object
+        writer.wait_closed = AsyncMock()
+        with patch(
+            "src.validators.tls_check._open_connection_direct",
+            new=AsyncMock(return_value=(MagicMock(), writer)),
+        ):
+            assert await tls_check("example.com", 443, certificate_pin=pin) is True
+            assert (
+                await tls_check("example.com", 443, certificate_pin="0" * 64) is False
+            )
+        ssl_object.getpeercert.assert_called_with(binary_form=True)
+
+    @pytest.mark.asyncio
+    async def test_invalid_pin_fails_before_connect(self) -> None:
+        opener = AsyncMock()
+        with patch(
+            "src.validators.tls_check._open_connection_direct",
+            new=opener,
+        ):
+            assert await tls_check("example.com", 443, certificate_pin="abcd") is False
+        opener.assert_not_awaited()
+
+    @pytest.mark.asyncio
+    async def test_colon_pin_is_normalized(self) -> None:
+        certificate = b"pinned-certificate"
+        digest = hashlib.sha256(certificate).hexdigest()
+        colon_pin = ":".join(digest[index : index + 2] for index in range(0, 64, 2))
+        ssl_object = MagicMock()
+        ssl_object.getpeercert.return_value = certificate
+        writer = MagicMock()
+        writer.get_extra_info.return_value = ssl_object
+        writer.wait_closed = AsyncMock()
+        with patch(
+            "src.validators.tls_check._open_connection_direct",
+            new=AsyncMock(return_value=(MagicMock(), writer)),
+        ):
+            assert (
+                await tls_check("example.com", 443, certificate_pin=colon_pin) is True
+            )
 
 
 # ===========================================================================
@@ -650,6 +734,22 @@ class TestValidateConfigsTls:
         result = await validate_configs_tls([cfg])
         assert result == [cfg]
         assert cfg.is_alive is None  # not checked
+
+    @pytest.mark.asyncio
+    async def test_shadowtls_passes_to_singbox_stage(self) -> None:
+        cfg = Config(
+            "shadowtls",
+            "a.example",
+            443,
+            "password",
+            security="tls",
+            shadowtls_version=3,
+        )
+        probe = AsyncMock(return_value=False)
+        with patch("src.validators.tls_check.tls_check", new=probe):
+            result = await validate_configs_tls([cfg])
+        assert result == [cfg]
+        probe.assert_not_awaited()
 
     @pytest.mark.asyncio
     async def test_tls_config_checked_and_alive(self) -> None:
@@ -676,6 +776,26 @@ class TestValidateConfigsTls:
             result = await validate_configs_tls([cfg])
         assert result == []
         assert cfg.is_alive is False
+
+    @pytest.mark.asyncio
+    async def test_invalid_tls_fields_fail_closed(self) -> None:
+        bad_bool = Config("vless", "a.example", 443, "uuid", security="tls")
+        bad_bool.tls_insecure = "false"
+        bad_pin = Config(
+            "vless",
+            "a.example",
+            443,
+            "uuid",
+            security="tls",
+            certificate_pin="abcd",
+        )
+        probe = AsyncMock(return_value=True)
+        with patch("src.validators.tls_check.tls_check", new=probe):
+            result = await validate_configs_tls([bad_bool, bad_pin])
+        assert result == []
+        assert bad_bool.is_alive is False
+        assert bad_pin.is_alive is False
+        probe.assert_not_awaited()
 
     @pytest.mark.asyncio
     async def test_reality_config_checked(self) -> None:
@@ -776,6 +896,117 @@ class TestValidateConfigsTls:
             )
         assert len(result) == 1
         assert len(used_proxies) == 3  # tried all 3
+
+    @pytest.mark.asyncio
+    async def test_proxy_attempts_per_config_zero_has_no_hidden_cap(self) -> None:
+        cfg = Config("vless", "a.example", 443, "uuid", security="tls")
+        proxy_urls = [f"socks5://p{index}:1080" for index in range(15)]
+        used_proxies: list[str | None] = []
+
+        async def fake_tls_check(
+            host,
+            port,
+            sni=None,
+            alpn=None,
+            timeout=5.0,
+            proxy_url=None,
+            verify_tls=False,
+            resolve_timeout=5.0,
+            **_kw,
+        ):
+            used_proxies.append(proxy_url)
+            return proxy_url == proxy_urls[-1]
+
+        with patch(
+            "src.validators.tls_check.tls_check",
+            new=fake_tls_check,
+        ):
+            result = await validate_configs_tls(
+                [cfg],
+                proxy_urls=proxy_urls,
+                proxy_attempts_per_config=0,
+            )
+        assert result == [cfg]
+        assert used_proxies == proxy_urls
+
+    @pytest.mark.asyncio
+    async def test_proxy_pool_zero_has_wall_deadline(self, monkeypatch) -> None:
+        monkeypatch.setattr("src.validators.tls_check._POOL_WALL_MIN_SECONDS", 0.01)
+        monkeypatch.setattr("src.validators.tls_check._POOL_WALL_GRACE_SECONDS", 0.0)
+        cfg = Config(
+            "vless",
+            "a.example",
+            443,
+            "uuid",
+            security="tls",
+        )
+        proxy_urls = [f"socks5://p{index}:1080" for index in range(1000)]
+        clock = ManualClock(1000.0)
+        monkeypatch.setattr(tls_check_module, "time", clock)
+        calls = 0
+
+        async def _slow(*_args, **_kwargs):
+            nonlocal calls
+            calls += 1
+            # The clock the deadline is measured against is moved by hand, so
+            # "how many attempts fit in the budget" is an exact number instead
+            # of a race against the host's clock resolution — ``await
+            # asyncio.sleep(0.001)`` advanced nothing on a 15.6 ms-resolution
+            # Windows clock, so the count depended on the platform.
+            # 3 ms steps against a 10 ms budget: four attempts start inside it
+            # and the fifth finds it spent. The step is a third of the budget,
+            # not a fifth of it, so the verdict cannot hinge on float dust.
+            clock.advance(0.003)
+            return False
+
+        with patch("src.validators.tls_check.tls_check", new=_slow):
+            result = await validate_configs_tls(
+                [cfg],
+                proxy_urls=proxy_urls,
+                proxy_attempts_per_config=0,
+                timeout=0.001,
+            )
+        assert result == []
+        assert calls == 4
+        assert cfg.is_alive is None
+
+    @pytest.mark.asyncio
+    async def test_sni_cap_does_not_cap_the_proxy_pool(self) -> None:
+        cfg = Config(
+            "vless",
+            "a.example",
+            443,
+            "uuid",
+            security="tls",
+            sni="a.example,b.example,c.example,d.example",
+        )
+        proxy_urls = [f"socks5://p{index}:1080" for index in range(5)]
+        calls: list[tuple[str | None, str | None]] = []
+
+        async def fake_tls_check(
+            _host,
+            _port,
+            sni=None,
+            _alpn=None,
+            _timeout=5.0,
+            proxy_url=None,
+            **_kw,
+        ):
+            calls.append((proxy_url, sni))
+            return False
+
+        with patch("src.validators.tls_check.tls_check", new=fake_tls_check):
+            result = await validate_configs_tls(
+                [cfg],
+                proxy_urls=proxy_urls,
+                proxy_attempts_per_config=0,
+            )
+        assert result == []
+        assert calls == [
+            (proxy, sni)
+            for proxy in proxy_urls
+            for sni in ("a.example", "b.example", "c.example", "d.example")
+        ]
 
     @pytest.mark.asyncio
     async def test_first_proxy_succeeds(self) -> None:
@@ -1026,3 +1257,442 @@ class TestCleanServerNameIpBrackets:
             "vless", "93.184.216.34", 443, "uuid", security="tls", sni="[::1]:443"
         )
         assert _tls_server_names(cfg) == [None]
+
+
+@pytest.mark.asyncio
+async def test_tls_socks_wrap_failure_closes_raw_socket() -> None:
+    raw_socket = MagicMock()
+    proxy = MagicMock()
+    proxy.connect = AsyncMock(return_value=raw_socket)
+    with (
+        patch(
+            "python_socks.async_.asyncio.Proxy.from_url",
+            return_value=proxy,
+        ),
+        patch(
+            "src.validators.tls_check.asyncio.open_connection",
+            new=AsyncMock(side_effect=ssl.SSLError("wrap failed")),
+        ),
+    ):
+        with pytest.raises(ssl.SSLError, match="wrap failed"):
+            await _open_connection_via_socks(
+                "example.com",
+                443,
+                ssl.create_default_context(),
+                "example.com",
+                "socks5://proxy.example:1080",
+            )
+    raw_socket.close.assert_called_once()
+
+
+@pytest.mark.asyncio
+async def test_tls_check_tries_every_pinned_address() -> None:
+    attempts: list[str] = []
+
+    async def _direct(
+        address: str, _port: int, _context: ssl.SSLContext, _hostname: str
+    ) -> tuple[MagicMock, MagicMock]:
+        attempts.append(address)
+        if address == "192.0.2.1":
+            raise ssl.SSLError("first address unavailable")
+        return MagicMock(), MagicMock()
+
+    with (
+        patch(
+            "src.validators.tls_check.resolve_pinned_addresses",
+            new=AsyncMock(return_value=["192.0.2.1", "93.184.216.34"]),
+        ),
+        patch(
+            "src.validators.tls_check._open_connection_direct",
+            new=_direct,
+        ),
+    ):
+        assert await tls_check("dual.example", 443, sni="dual.example") is True
+    assert attempts == ["192.0.2.1", "93.184.216.34"]
+
+
+@pytest.mark.asyncio
+async def test_tls_check_rejects_non_boolean_verification_flag() -> None:
+    opener = AsyncMock()
+    with patch("src.validators.tls_check._open_connection_direct", new=opener):
+        assert await tls_check("example.com", 443, verify_tls="false") is False
+    opener.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_tls_pool_deadline_expiry_produces_no_verdict(monkeypatch) -> None:
+    monkeypatch.setattr("src.validators.tls_check._POOL_WALL_MIN_SECONDS", 0.0)
+    monkeypatch.setattr("src.validators.tls_check._POOL_WALL_GRACE_SECONDS", 0.0)
+    cfg = Config("vless", "a.example", 443, "uuid", security="tls")
+    calls = 0
+
+    async def _never_called(*_args: object, **_kwargs: object) -> bool:
+        nonlocal calls
+        calls += 1
+        return True
+
+    with patch("src.validators.tls_check.tls_check", new=_never_called):
+        result = await validate_configs_tls(
+            [cfg],
+            timeout=0.0,
+            proxy_urls=["socks5://p1:1080", "socks5://p2:1080"],
+            proxy_attempts_per_config=0,
+        )
+    assert result == []
+    assert calls == 0
+    assert cfg.is_alive is None
+
+
+@pytest.mark.asyncio
+async def test_validate_configs_tls_preserves_no_verdict(monkeypatch) -> None:
+    cfg = Config("vless", "a.example", 443, "uuid", security="tls")
+    probe = AsyncMock(return_value=None)
+    monkeypatch.setattr("src.validators.tls_check.tls_check", probe)
+    assert await validate_configs_tls([cfg], proxy_url="socks5://p1:1080") == []
+    assert cfg.is_alive is None
+    assert probe.await_count == 1
+
+
+@pytest.mark.asyncio
+async def test_validate_configs_tls_resets_cancelled_config() -> None:
+    cfg = Config("vless", "a.example", 443, "uuid", security="tls")
+    probe = AsyncMock(side_effect=asyncio.CancelledError())
+    with patch("src.validators.tls_check.tls_check", new=probe):
+        assert await validate_configs_tls([cfg]) == []
+    assert cfg.is_alive is None
+
+
+def test_tls_refusal_summary_reports_and_resets_counts(caplog) -> None:
+    tls_check_module.reset_refusal_counters()
+    tls_check_module._log_refusal("non-public", "10.0.0.1", 443)
+    tls_check_module._log_refusal("unpinnable", "dead.example", 443)
+    with caplog.at_level("INFO"):
+        tls_check_module.log_refusal_summary()
+    assert "TLS stage refused 2 address(s)" in caplog.text
+    assert "non-public: 1" in caplog.text
+    assert "unpinnable: 1" in caplog.text
+    tls_check_module.log_refusal_summary()
+    assert caplog.text.count("TLS stage refused") == 1
+
+
+# ===========================================================================
+# Per-config wall-clock ceiling (probe hardening)
+# ===========================================================================
+
+
+def test_per_config_ceiling_prefers_the_operator_value() -> None:
+    """An explicit ceiling wins; without one it is derived from the timeout."""
+    assert tls_check_module._per_config_ceiling_seconds(10.0, 90.0) == 90.0
+    assert tls_check_module._per_config_ceiling_seconds(10.0, None) == 90.0
+    assert tls_check_module._per_config_ceiling_seconds(10.0, 0.0) == 90.0
+    # A tiny timeout still buys the floor, never less than one handshake.
+    assert tls_check_module._per_config_ceiling_seconds(0.0, None) == (
+        tls_check_module._CEILING_COMBOS * tls_check_module._POOL_WALL_GRACE_SECONDS
+    )
+    assert (
+        tls_check_module._per_config_ceiling_seconds(0.001, None)
+        >= tls_check_module._POOL_WALL_MIN_SECONDS
+    )
+
+
+@pytest.mark.asyncio
+async def test_tls_per_config_ceiling_bounds_the_proxy_sni_matrix(monkeypatch) -> None:
+    """An ordinary proxy pool no longer multiplies out to minutes per config.
+
+    3 proxies x 4 attacker-chosen SNI names x up to 4 pinned addresses x the
+    handshake timeout is what used to hold a TLS semaphore slot for ~12
+    minutes; the derived ceiling stops the matrix long before that.
+    """
+    clock = ManualClock(1000.0)
+    monkeypatch.setattr(tls_check_module, "time", clock)
+    cfg = Config(
+        "vless",
+        "a.example",
+        443,
+        "uuid",
+        security="tls",
+        sni="a.example,b.example,c.example,d.example",
+    )
+    proxy_urls = [f"socks5://p{index}:1080" for index in range(3)]
+    calls: list[tuple[str | None, str | None]] = []
+
+    async def _burning_probe(_host, _port, *, sni=None, proxy_url=None, **_kw) -> bool:
+        calls.append((proxy_url, sni))
+        # Each attempt costs a full handshake budget.
+        clock.advance(20.0)
+        return False
+
+    with patch("src.validators.tls_check.tls_check", new=_burning_probe):
+        result = await validate_configs_tls(
+            [cfg],
+            proxy_urls=proxy_urls,
+            proxy_attempts_per_config=3,
+            timeout=1.0,
+        )
+    assert result == []
+    # Derived ceiling: 6 combos x (1s timeout + 5s grace) = 36s.
+    assert len(calls) == 2
+    assert calls[0] == ("socks5://p0:1080", "a.example")
+    assert cfg.is_alive is None
+
+
+@pytest.mark.asyncio
+async def test_tls_per_config_ceiling_exhaustion_is_no_verdict(monkeypatch) -> None:
+    """A spent ceiling is no verdict, never a dead mark."""
+    clock = ManualClock(1000.0)
+    monkeypatch.setattr(tls_check_module, "time", clock)
+    cfg = Config("vless", "a.example", 443, "uuid", security="tls", sni="a.example")
+    probe = AsyncMock(return_value=False)
+
+    async def _burning_probe(*_args, **_kw) -> bool:
+        clock.advance(4.0)
+        return await probe()
+
+    with patch("src.validators.tls_check.tls_check", new=_burning_probe):
+        result = await validate_configs_tls(
+            [cfg],
+            proxy_urls=["socks5://p1:1080", "socks5://p2:1080", "socks5://p3:1080"],
+            proxy_attempts_per_config=3,
+            per_config_timeout=5.0,
+        )
+    assert result == []
+    # The third combo never starts: the ceiling is the whole check's budget.
+    assert probe.await_count == 2
+    assert cfg.is_alive is None
+
+
+@pytest.mark.asyncio
+async def test_tls_check_skips_a_spent_deadline_without_connecting(monkeypatch) -> None:
+    """No resolve and no handshake once the ceiling is gone."""
+    resolve = AsyncMock(return_value=["93.184.216.34"])
+    opener = AsyncMock()
+    monkeypatch.setattr("src.validators.tls_check.resolve_pinned_addresses", resolve)
+    monkeypatch.setattr("src.validators.tls_check._open_connection_direct", opener)
+    deadline = tls_check_module.time.monotonic() - 1.0
+    assert await tls_check("example.com", 443, deadline=deadline) is None
+    resolve.assert_not_awaited()
+    opener.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_tls_check_stops_the_address_loop_when_the_budget_is_gone(
+    monkeypatch,
+) -> None:
+    """A budget spent mid-list leaves the remaining addresses unprobed.
+
+    Falling through to ``False`` here would mark a server dead purely because
+    the pipeline ran out of time on its own list.
+    """
+    clock = ManualClock(1000.0)
+    monkeypatch.setattr(tls_check_module, "time", clock)
+    attempts: list[str] = []
+
+    async def _resolve(_host, *, timeout=5.0) -> list[str]:
+        return ["192.0.2.1", "192.0.2.2"]
+
+    async def _direct(address, _port, _context, _hostname):
+        attempts.append(address)
+        # Burn far more than the whole ceiling on the first address.
+        clock.advance(10.0)
+        raise ssl.SSLError("handshake failed")
+
+    monkeypatch.setattr("src.validators.tls_check.resolve_pinned_addresses", _resolve)
+    monkeypatch.setattr("src.validators.tls_check._open_connection_direct", _direct)
+    assert (
+        await tls_check("dual.example", 443, deadline=clock.monotonic() + 1.0) is None
+    )
+    assert attempts == ["192.0.2.1"]
+
+
+@pytest.mark.asyncio
+async def test_tls_check_reports_no_verdict_when_the_resolve_overspends(
+    monkeypatch,
+    caplog,
+) -> None:
+    """A DNS pin that never finishes inside the ceiling is no verdict."""
+    opener = AsyncMock()
+
+    async def _hanging_resolve(_host, *, timeout=5.0) -> list[str]:
+        await asyncio.sleep(1)
+        return ["93.184.216.34"]
+
+    monkeypatch.setattr(
+        "src.validators.tls_check.resolve_pinned_addresses", _hanging_resolve
+    )
+    monkeypatch.setattr("src.validators.tls_check._open_connection_direct", opener)
+    with caplog.at_level(logging.DEBUG):
+        assert (
+            await tls_check(
+                "example.com", 443, deadline=tls_check_module.time.monotonic() + 0.01
+            )
+            is None
+        )
+    opener.assert_not_awaited()
+    assert "ran out of the per-config budget" in caplog.text
+
+
+@pytest.mark.asyncio
+async def test_tls_check_last_address_cut_by_the_budget_is_no_verdict(
+    monkeypatch,
+) -> None:
+    """A ceiling spent on the final pinned address is no verdict, not dead."""
+    clock = ManualClock(1000.0)
+    monkeypatch.setattr(tls_check_module, "time", clock)
+
+    async def _resolve(_host, *, timeout=5.0) -> list[str]:
+        return ["192.0.2.1"]
+
+    async def _direct(address, _port, _context, _hostname):
+        attempts.append(address)
+        clock.advance(30.0)
+        raise ssl.SSLError("handshake failed")
+
+    attempts: list[str] = []
+    monkeypatch.setattr("src.validators.tls_check.resolve_pinned_addresses", _resolve)
+    monkeypatch.setattr("src.validators.tls_check._open_connection_direct", _direct)
+    assert (
+        await tls_check("single.example", 443, deadline=clock.monotonic() + 5.0) is None
+    )
+    assert attempts == ["192.0.2.1"]
+
+
+@pytest.mark.asyncio
+async def test_tls_check_clamps_attempts_to_the_remaining_budget(monkeypatch) -> None:
+    """The per-attempt timeout never exceeds what is left of the ceiling."""
+    clock = ManualClock(1000.0)
+    monkeypatch.setattr(tls_check_module, "time", clock)
+    seen: list[float] = []
+
+    async def _resolve(_host, *, timeout=5.0) -> list[str]:
+        seen.append(timeout)
+        return ["93.184.216.34"]
+
+    async def _never_answers(*_args, **_kwargs):
+        return MagicMock(), MagicMock()
+
+    monkeypatch.setattr("src.validators.tls_check.resolve_pinned_addresses", _resolve)
+    monkeypatch.setattr(
+        "src.validators.tls_check._open_connection_direct", _never_answers
+    )
+    assert await tls_check("example.com", 443, resolve_timeout=30.0) is True
+    assert seen == [30.0]
+
+    seen.clear()
+    clock.advance(1.0)
+    assert (
+        await tls_check(
+            "example.com", 443, resolve_timeout=30.0, deadline=clock.monotonic() + 2.0
+        )
+        is True
+    )
+    assert seen == [2.0]
+
+
+# ===========================================================================
+# Review 2026-10-23: the five fixes in this module
+# ===========================================================================
+
+
+def test_a_malformed_url_sni_is_dropped_without_killing_the_config() -> None:
+    """``urlparse`` raises ValueError on a malformed authority.
+
+    ``sni`` comes straight from an untrusted link and takes a comma-separated
+    list, so one junk element (``https://[::1``) raised out of
+    ``_tls_server_names`` into the per-config handler and marked the whole
+    config DEAD — every valid name in the same list was never tried.
+    """
+    for bad in ("https://[::1", "x://[a:b]", "http://["):
+        assert _clean_server_name(bad) is None, bad
+    cfg = Config(
+        "vless",
+        "h.example",
+        443,
+        "u",
+        security="tls",
+        sni="good.example,https://[::1",
+    )
+    assert _tls_server_names(cfg) == ["good.example"]
+
+
+def test_the_stage_and_the_validator_agree_about_shadowtls() -> None:
+    """Two predicates decided "is this a TLS candidate" and disagreed.
+
+    ``liveness_stages._is_tls_checkable`` said yes, ``tls_check._is_tls_config``
+    said no: the validator returned the config untouched with its previous TCP
+    verdict ``is_alive=True`` and the run reported it as having passed TLS
+    without a handshake being attempted.
+    """
+    from src.scheduler.stages.liveness_stages import _is_tls_checkable
+
+    shadowtls = Config(
+        "shadowtls", "h.example", 443, "pw", security="tls", shadowtls_version=3
+    )
+    assert tls_check_module._is_tls_config(shadowtls) is False
+    assert _is_tls_checkable(shadowtls) is False
+    # Every other TLS protocol still agrees in the other direction.
+    for protocol in ("vless", "trojan", "vmess", "anytls"):
+        cfg = Config(protocol, "h.example", 443, "cred", security="tls")
+        assert tls_check_module._is_tls_config(cfg) is True, protocol
+        assert _is_tls_checkable(cfg) is True, protocol
+
+
+def test_alpn_keeps_the_link_order_and_unknown_tokens() -> None:
+    """ALPN is a preference list; sorting it changed what was negotiated.
+
+    ``_alpn_cache_key`` used to keep only h2/http1.1/h3 and sort them, so a
+    link asking for ``spdy/3`` was probed with NO ALPN extension while the
+    Xray stage sent ``["spdy/3"]``, and ``http/1.1,h2`` was offered in the
+    opposite order to what the subscriber's client would send.
+    """
+    key = tls_check_module._alpn_cache_key
+    assert key("spdy/3") == ("spdy/3",)
+    assert key("http/1.1,h2") == ("http/1.1", "h2")
+    assert key("h2,http/1.1") == ("h2", "http/1.1")
+    # De-duplication keeps the key canonical where it is safe to do so.
+    assert key("h2,h2,HTTP/1.1") == ("h2", "http/1.1")
+    # ...and the key stays bounded however long the attacker's list is.
+    assert (
+        len(key(",".join(["h2"] * 1 + ["http/1.1", "h3", "spdy/3", "h2c"])) or ()) <= 4
+    )
+    assert key("made-up-protocol") is None
+
+
+def test_a_broken_peer_certificate_read_is_no_verdict_not_dead() -> None:
+    """The pin block was outside the cleanup guard.
+
+    An exception from ``getpeercert`` escaped ``tls_check`` after a successful
+    handshake; the per-config handler turned that into ``is_alive=False``, so a
+    server that had just proved it was alive was recorded dead — and the
+    writer was never closed. It must report "no verdict" and still clean up.
+    """
+    certificate = b"whatever"
+    pin = hashlib.sha256(certificate).hexdigest()
+    ssl_object = MagicMock()
+    ssl_object.getpeercert.side_effect = RuntimeError("boom")
+    writer = MagicMock()
+    writer.get_extra_info.return_value = ssl_object
+    writer.wait_closed = AsyncMock()
+    with patch(
+        "src.validators.tls_check._open_connection_direct",
+        new=AsyncMock(return_value=(MagicMock(), writer)),
+    ):
+        verdict = asyncio.run(tls_check("example.com", 443, certificate_pin=pin))
+    assert verdict is None
+    writer.close.assert_called_once()
+
+
+def test_an_unencodable_sni_falls_back_to_no_sni() -> None:
+    """A name the TLS layer cannot encode used to be reported as a dead server.
+
+    ``open_connection`` raises UnicodeError for an empty DNS label, a 64-byte
+    label or a leading dot; the per-config handler recorded that as
+    ``is_alive=False`` while the server itself was perfectly alive. Such a
+    candidate is dropped, and with none left the handshake runs without SNI.
+    """
+    for bad in (".example.com", "bad..name", "a" * 64 + ".com"):
+        assert _clean_server_name(bad) is None, bad
+    # An IDN name is not "unencodable": it has a valid IDNA form, so it stays a
+    # usable candidate rather than being silently dropped.
+    assert _clean_server_name(" пример.рф ") == "пример.рф"
+    cfg = Config("vless", "93.184.216.34", 443, "u", security="tls", sni=bad)
+    assert _tls_server_names(cfg) == [None]

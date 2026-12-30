@@ -9,20 +9,24 @@ Query parameters:
     alpn              — TLS ALPN (usually h3)
     congestion_control — bbr / cubic / new_reno
     udp_relay_mode    — native / quic
-    allow_insecure    — skip cert verification (0/1)
+    allow_insecure    — skip certificate verification
+    pinSHA256         — pinned certificate SHA-256
 """
 
 from __future__ import annotations
 
 from typing import ClassVar
-from urllib.parse import unquote
+from urllib.parse import quote
 
 from src.parsers.base import (
     BaseParser,
     Config,
+    _rewrite_userinfo,
+    _safe_unquote,
     extract_remark,
     parse_qs_single,
     split_host_port,
+    tls_verification_from_query,
 )
 
 
@@ -60,9 +64,22 @@ class TuicParser(BaseParser):
             # Split userinfo FIRST — before stripping path.
             # If we strip path first, a credential containing "/" would be
             # truncated at the first "/" and lose the "@" separator.
+            userinfo_changed = False
+            userinfo = ""
             if "@" in hostport:
                 userinfo, hostport = hostport.rsplit("@", 1)
-                credential = unquote(userinfo).strip()
+                decoded = _safe_unquote(userinfo)
+                credential = decoded.strip()
+                # raw_link is published verbatim, so a normalized credential
+                # must be written back into it: otherwise the subscriber's
+                # client receives the original "%20" tail the probe never
+                # tested (see parse_password_host_port).
+                userinfo_changed = credential != decoded
+                if userinfo_changed:
+                    # ":" stays literal: v5 clients split UUID:PASSWORD on
+                    # the first colon, and "%3A" would hide that separator
+                    # from the ones that split before decoding.
+                    userinfo = quote(credential, safe=":")
             else:
                 return None  # TUIC requires credentials
 
@@ -112,6 +129,14 @@ class TuicParser(BaseParser):
             _urm = _clean_opt("udp_relay_mode")
             if _urm is not None and _urm not in ("native", "quic"):
                 return None
+            try:
+                # ``tls_verification_from_query`` keeps "the link said nothing"
+                # (``None``) apart from "the link asks for verification"
+                # (``False``); storing ``False`` for a plain link made it
+                # override the operator's ``tls_verify_certificates`` setting.
+                tls_insecure, certificate_pin = tls_verification_from_query(query)
+            except ValueError:
+                return None
             cfg = Config(
                 protocol=self.protocol,
                 address=host,
@@ -121,10 +146,14 @@ class TuicParser(BaseParser):
                 security="tls",
                 sni=sni,
                 alpn=alpn,
+                tls_insecure=tls_insecure,
+                certificate_pin=certificate_pin,
                 congestion_control=_cc,
                 udp_relay_mode=_urm,
                 remark=remark,
-                raw_link=link.strip(),
+                raw_link=_rewrite_userinfo(normalized, userinfo)
+                if userinfo_changed
+                else link.strip(),
             )
             return cfg
         except Exception:

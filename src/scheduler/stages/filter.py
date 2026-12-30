@@ -1,4 +1,4 @@
-"""Filter stages: garbage removal, dedup, sampling, and country filter."""
+"""Filter stages: garbage removal, country filter, dedup and sampling."""
 
 from __future__ import annotations
 
@@ -8,7 +8,7 @@ import random
 from src.parsers.base import Config, is_garbage_config
 from src.scheduler.context import PipelineContext, PipelineState
 from src.scheduler.stages.base import PipelineStage
-from src.sources.list_types import normalize_list_type
+from src.sources.list_types import lookup_by_list
 from src.validators.country_filter import (
     detect_country,
     filter_by_country,
@@ -70,11 +70,12 @@ class CountryFilter(PipelineStage):
         """Filter configs by allowed countries."""
         vcfg = self.settings.section("validator")
         allowed = vcfg.get("allowed_countries", [])
-        by_list = vcfg.get("allowed_countries_by_list", {})
-        if isinstance(by_list, dict):
-            specific = by_list.get(normalize_list_type(list_type))
-            if specific is not None:
-                allowed = specific
+        specific = lookup_by_list(
+            vcfg.get("allowed_countries_by_list", {}),
+            list_type,
+        )
+        if specific is not None:
+            allowed = specific
         if allowed is None:
             raise ValueError("allowed_countries is None")  # noqa: TRY003
         if isinstance(allowed, str):
@@ -113,21 +114,40 @@ class DedupFilter(PipelineStage):
 
     @staticmethod
     def dedup_only(configs: list[Config]) -> list[Config]:
-        """Deduplicate configs by (address, port)."""
+        """Deduplicate configs by (address, port).
+
+        Fails CLOSED. Both the "cannot import" and the "raised internally"
+        branches used to return the input list untouched, so a broken
+        ``src.aggregator.merger`` import or a crash inside ``deduplicate``
+        published the same endpoint several times — duplicated rows in every
+        subscription, on top of the per-country quota being spent twice on one
+        server. An empty result is the established failure shape here: the
+        caller writes an empty placeholder, the runner records the output as
+        empty and the per-file publish floor keeps the last working published
+        file. Empty input is still empty output, not a failure.
+        """
+        if not configs:
+            return []
         try:
             from src.aggregator.merger import deduplicate
         except (ImportError, AttributeError):
-            logger.exception("Cannot import deduplicate — skipping dedup.")
-            return configs
+            logger.exception(
+                "Cannot import deduplicate — dropping every config instead of "
+                "publishing an un-deduplicated list."
+            )
+            return []
         try:
             return deduplicate(configs)
         except Exception:
-            logger.exception("deduplicate failed — passing through.")
-            return configs
+            logger.exception(
+                "deduplicate failed — dropping every config instead of "
+                "publishing an un-deduplicated list."
+            )
+            return []
 
 
 class PreprocessFilter(PipelineStage):
-    """Combined preprocess: garbage -> dedup -> sample -> country filter."""
+    """Combined preprocess: garbage -> country -> dedup -> sample."""
 
     def __init__(self, context: PipelineContext) -> None:
         self.context = context
@@ -148,18 +168,32 @@ class PreprocessFilter(PipelineStage):
         return state
 
     def preprocess(self, configs: list[Config], *, label: str) -> list[Config]:
-        """Preprocess configs: garbage -> dedup -> sample -> country filter.
+        """Preprocess configs: garbage -> country -> dedup -> sample.
 
-        Dedup runs before the sample: with the previous order the sampling
-        cap was spent on duplicates and the surviving pool could fall far
-        below ``max_configs_to_validate``.
+        Two orderings are deliberate and both were load-bearing bugs:
+
+        * Dedup runs before the sample: with the previous order the sampling
+          cap was spent on duplicates and the surviving pool could fall far
+          below ``max_configs_to_validate``.
+        * The country filter runs before dedup. ``dedup_key`` deliberately
+          keeps ``remark`` out of the key (the same link from several sources
+          must still collapse), while country detection reads the remark. Two
+          links on one endpoint — one carrying a country-revealing remark
+          ("DE-01"), one opaque ("5777") — share a dedup key, so with dedup
+          first the survivor was whichever arrived first; the opaque copy then
+          failed the country filter and the only country-eligible link for
+          that endpoint was lost. Filtering first drops the ineligible copy
+          while the eligible one is still present to dedup against.
         """
         if not configs:
             return []
         configs, _ = self.garbage.filter_garbage(configs)
         if not configs:
             return []
+        configs = self.country.filter_countries(configs, list_type=label)
+        logger.info("%s after country filter: %d configs.", label, len(configs))
         configs = self.dedup.dedup_only(configs)
+        logger.info("%s after dedup: %d configs.", label, len(configs))
         max_to_process = self.settings.as_int(
             self.settings.section("validator").get("max_configs_to_validate"),
             20000,
@@ -173,7 +207,4 @@ class PreprocessFilter(PipelineStage):
                 label,
             )
             configs = random.sample(configs, max_to_process)
-        logger.info("%s after dedup: %d configs.", label, len(configs))
-        configs = self.country.filter_countries(configs, list_type=label)
-        logger.info("%s after country filter: %d configs.", label, len(configs))
         return configs

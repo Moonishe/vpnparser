@@ -187,9 +187,19 @@ def test_filter_by_country_invalid_code_warns(caplog) -> None:
 
 
 def test_ca_domain_is_not_california() -> None:
-    """'.ca' in a hostname used to be read as California -> US."""
-    assert detect_country("", "vpn.example.ca") is None
-    assert detect_country("Server", None, "vpn.example.ca") is None
+    """'.ca' in a hostname used to be read as California -> US.
+
+    It is now read as what it actually is — the Canadian ccTLD, a complete DNS
+    label — so the two-letter California candidate stays out of hostnames
+    entirely and the verdict is Canada. "Not California" is the invariant; the
+    code it resolves to changed because the ambiguity was resolved, not
+    loosened.
+    """
+    assert detect_country("", "vpn.example.ca") == "CA"
+    assert detect_country("Server", None, "vpn.example.ca") == "CA"
+    # "ca" is not in the two-letter CITY candidate set at all, so a remark can
+    # never resolve to California in place of Canada.
+    assert detect_country("vpn.example.ca") is None
 
 
 def test_la_domain_is_not_los_angeles() -> None:
@@ -330,3 +340,176 @@ def test_remark_names_unsupported_country() -> None:
     assert remark_names_unsupported_country("DE-01") is None
     assert remark_names_unsupported_country(None) is None
     assert remark_names_unsupported_country("") is None
+
+
+# ---------------------------------------------------------------------------
+# Ambiguous codes in a hostname: a complete DNS label, or the documented
+# ordinal token for US. The exhaustive per-code matrix lives in
+# tests/test_country_matrix.py; these cases keep the story readable.
+# ---------------------------------------------------------------------------
+
+#: Codes that are also English words: a complete label is the only spelling
+#: that is unambiguously a country.
+_WORD_CODES = ("IN", "ID", "AT", "BE", "IT", "MY", "TH", "ES")
+#: US is ambiguous in prose ("CONTACT US") but stamped as "us-01" in a host.
+_ORDINAL_CODE = "US"
+
+
+@pytest.mark.parametrize("code", _WORD_CODES)
+def test_word_like_code_needs_a_complete_hostname_label(code: str) -> None:
+    """Every word-like code follows the same, strict rule.
+
+    The old pattern accepted the code plus a digit, a hyphen or an underscore,
+    which is the shape of every "server-2"/"node_1" label: "id2.host.net" was
+    stamped ID, "it3.pop.net" IT, "at5" AT, "es1" ES. A wrong country silently
+    files the server under the wrong per-list output.
+    """
+    low = code.lower()
+    # NOT a stamp: the code is only the head of a longer label.
+    for host in (
+        f"{low}2.host.net",
+        f"{low}3.pop.net",
+        f"{low}5",
+        f"{low}1",
+        f"{low}99.example.com",
+        f"{low}-01.example.com",
+        f"{low}_01.example.com",
+        f"{low}-server.example.com",
+        f"node-{low}1.example.com",
+        f"cdn-{low}1.example.com",
+    ):
+        assert detect_country("", host) is None, host
+    # IS a stamp: the label is exactly the code (the ccTLD form).
+    for host in (
+        f"{low}.example.com",
+        f"example.{low}",
+        f"{low}.example.com",
+        f"edge.{low}.cdn.net",
+    ):
+        assert detect_country("", host) == code, host
+
+
+@pytest.mark.parametrize("code", (_ORDINAL_CODE,))
+def test_us_needs_a_separator_before_its_digits(code: str) -> None:
+    """The separator is the only difference between "us-01" and "us1-node".
+
+    A bare digit right after the code is instance numbering (the shape that
+    produced the id2/it3/at5/es1 false stamps), so it stays rejected for US
+    too — with or without a hyphen.
+    """
+    low = code.lower()
+    for host in (
+        f"{low}1-node.example.com",
+        f"{low}1.example.com",
+        f"{low}99.example.com",
+        f"{low}123.example.com",
+        f"node-{low}1.example.com",
+    ):
+        assert detect_country("", host) is None, host
+    # The documented ordinal token, and the complete label, both count.
+    assert detect_country("", f"{low}-01.example.com") == code
+    assert detect_country("", f"{low}_1.example.com") == code
+    assert detect_country("", f"{low}.example.com") == code
+    assert detect_country("", f"example.{low}") == code
+
+
+@pytest.mark.parametrize(
+    ("host", "expected"),
+    [
+        # Prefix-tier codes keep their documented stamp forms.
+        ("de01.vpn.com", "DE"),
+        ("nl-ams.vpn.net", "NL"),
+        ("ru.store.x.com", "RU"),
+        ("fi-01.example.com", "FI"),
+        ("de.example.com", "DE"),
+        ("ch-01.example.com", "CH"),
+        ("sg2.example.com", "SG"),
+        # A complete label is a stamp for every code, ccTLD included.
+        ("example.de", "DE"),
+        ("example.it", "IT"),
+        ("example.us", "US"),
+        ("example.ru", "RU"),
+    ],
+)
+def test_safe_country_codes_in_hostnames_are_unaffected(
+    host: str, expected: str
+) -> None:
+    """Tightening the word-like set must not move a DE/FI/NL/... host.
+
+    Each of these resolves to ITS OWN country, not to an ambiguous code that
+    happens to appear earlier in the same name.
+    """
+    assert detect_country("", host) == expected
+
+
+def test_ambiguous_label_does_not_override_a_safe_code() -> None:
+    """The first field that matches wins, and a safe stamp keeps its own code."""
+    # "de." is found in the same hostname before the trailing ".it" label.
+    assert detect_country("", "de01.example.com") == "DE"
+    assert detect_country("", "example.de.com") == "DE"
+    # A complete ambiguous label in a LATER field is still reached.
+    assert detect_country("", "example.com", "it") == "IT"
+    # Two complete labels resolve to the FIRST one, deterministically.
+    assert detect_country("", "us.example.it") == "US"
+
+
+def test_shipped_allowlists_do_not_stamp_foreign_codes() -> None:
+    """The allowlists in config/settings.yaml must only ever match their code.
+
+    A hostname that merely CONTAINS an allowlisted code as part of a longer
+    label must resolve to nothing: the country filter would otherwise file a
+    server under a country the operator never allowed. Codes with a documented
+    prefix form ("de01") are exempt by design — that IS their stamp, and the
+    per-code matrix in tests/test_country_matrix.py pins the exemption.
+    """
+    blacklist = ["DE", "FI", "NL", "US", "GB", "FR", "JP", "SG", "CA"]
+    whitelist = ["RU", "DE", "FI", "NL", "FR"]
+    allowlist = sorted(set(blacklist + whitelist))
+    word_like = {code.lower() for code in _WORD_CODES} | {_ORDINAL_CODE.lower()}
+    for code in allowlist:
+        low = code.lower()
+        if low not in word_like:
+            # Prefix-tier codes keep their documented stamp form (covered by
+            # test_safe_country_codes_in_hostnames_are_unaffected).
+            continue
+        # A bare digit is instance numbering for every word-like code; the
+        # ordinal token needs its separator, and only US has that form.
+        for host in (f"{low}2.pool.example", f"a-{low}7.b"):
+            assert detect_country("", host) is None, host
+        if low != _ORDINAL_CODE.lower():
+            assert detect_country("", f"{low}-01.pool.example") is None
+        # ...and the genuine complete-label stamp still resolves to it.
+        assert detect_country("", f"{low}.example.com") == code
+    # Every allowlist entry is actually reachable, so a tightening can never
+    # quietly empty one of the shipped lists: the word-like codes through a
+    # complete label, the rest through their stamp form.
+    for code in allowlist:
+        low = code.lower()
+        if low == _ORDINAL_CODE.lower():
+            stamp = f"{low}-01.example.com"
+        elif low in word_like:
+            stamp = f"{low}.example.com"
+        else:
+            stamp = f"{low}01.example.com"
+        assert detect_country("", stamp) == code, stamp
+
+
+def test_ambiguous_code_remark_rule_is_unchanged() -> None:
+    """The stricter hostname rule must not leak into the remark rule.
+
+    A remark stamp ("US-01", "[ID]") is an operator label and stays recognised
+    exactly as before; only the hostname form is tightened.
+    """
+    assert detect_country("US-01") == "US"
+    assert detect_country("server_US_01") == "US"
+    assert detect_country("[ID]-07") == "ID"
+    assert detect_country("IT-01 Roma") == "IT"
+
+
+def test_detect_country_survives_non_string_inputs() -> None:
+    """Junk remark/host types fail closed to None instead of raising."""
+    assert detect_country(None, "de01.example.com") == "DE"  # type: ignore[arg-type]
+    assert detect_country(123) is None  # type: ignore[arg-type]
+    assert detect_country("", 123) is None  # type: ignore[arg-type]
+    assert detect_country(None, None) is None  # type: ignore[arg-type]
+    assert detect_country("DE-01", 123) == "DE"  # type: ignore[arg-type]

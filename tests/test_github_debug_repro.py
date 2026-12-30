@@ -54,11 +54,11 @@ def test_budget_counts_attempts_not_successes() -> None:
 
     call_log: list[str] = []
 
-    async def fake_list(owner, repo, path, branch="main"):
+    async def fake_list(owner, repo, path, branch="main", **_kwargs):
         call_log.append(f"list:{path}")
         return root_listing if path == "" or path == "root" else sub_listing
 
-    async def fake_fetch_file(owner, repo, path, branch="main"):
+    async def fake_fetch_file(owner, repo, path, branch="main", **_kwargs):
         # Root files return EMPTY (simulate 404/empty); subdir files return data.
         if path.startswith("sub/"):
             return f"DATA:{path}"
@@ -98,7 +98,7 @@ def test_recursion_handles_none_path() -> None:
         {"name": "sub", "path": None, "download_url": None, "type": "dir"},
     ]
 
-    async def fake_list(owner, repo, path, branch="main"):
+    async def fake_list(owner, repo, path, branch="main", **_kwargs):
         if path in ("", "root"):
             return root_listing
         # If we get here, recursion used a real path (the name fallback).
@@ -111,7 +111,7 @@ def test_recursion_handles_none_path() -> None:
             }
         ]
 
-    async def fake_fetch_file(owner, repo, path, branch="main"):
+    async def fake_fetch_file(owner, repo, path, branch="main", **_kwargs):
         return f"DATA:{path}"
 
     client.list_repo_contents = fake_list  # type: ignore[method-assign]
@@ -139,6 +139,7 @@ def test_secondary_rate_limit_via_retry_after(monkeypatch) -> None:
         def __init__(self, status: int, headers: dict):
             self.status_code = status
             self.headers = headers
+            self.text = "{}" if status == 200 else ""
 
         def raise_for_status(self):
             if self.status_code >= 400:
@@ -152,14 +153,29 @@ def test_secondary_rate_limit_via_retry_after(monkeypatch) -> None:
             return {}
 
     class FakeClient:
-        async def request(self, *a, **kw):
+        def _response(self):
             attempts["n"] += 1
             if attempts["n"] == 1:
-                # Secondary rate limit: 403 + Retry-After, but remaining=100.
                 return FakeResponse(
-                    403, {"X-RateLimit-Remaining": "100", "Retry-After": "2"}
+                    403,
+                    {"X-RateLimit-Remaining": "100", "Retry-After": "2"},
                 )
             return FakeResponse(200, {})
+
+        async def request(self, *a, **kw):
+            return self._response()
+
+        def stream(self, *a, **kw):
+            response = self._response()
+
+            class _Context:
+                async def __aenter__(self):
+                    return response
+
+                async def __aexit__(self, *args):
+                    return None
+
+            return _Context()
 
     async def fake_get_client():
         return FakeClient()
@@ -188,7 +204,7 @@ def test_subdir_recursion_is_concurrent() -> None:
     in_flight = {"n": 0}
     overlap = {"detected": False}
 
-    async def fake_list(owner, repo, path, branch="main"):
+    async def fake_list(owner, repo, path, branch="main", **_kwargs):
         if path in ("", "root"):
             return [
                 {"name": "a", "path": "a", "download_url": None, "type": "dir"},
@@ -208,7 +224,7 @@ def test_subdir_recursion_is_concurrent() -> None:
             }
         ]
 
-    async def fake_fetch_file(owner, repo, path, branch="main"):
+    async def fake_fetch_file(owner, repo, path, branch="main", **_kwargs):
         return f"DATA:{path}"
 
     client.list_repo_contents = fake_list  # type: ignore[method-assign]
@@ -234,6 +250,7 @@ def test_request_is_bounded_by_semaphore(monkeypatch) -> None:
 
     class FakeResponse(_StreamBody):
         status_code = 200
+        text = '{"ok": true}'
 
         def raise_for_status(self):
             return None
@@ -242,12 +259,22 @@ def test_request_is_bounded_by_semaphore(monkeypatch) -> None:
             return {"ok": True}
 
     class FakeClient:
-        async def request(self, *a, **kw):
+        def stream(self, *a, **kw):
             in_flight["n"] += 1
             in_flight["max"] = max(in_flight["max"], in_flight["n"])
-            await asyncio.sleep(0.03)
-            in_flight["n"] -= 1
-            return FakeResponse()
+
+            class _Context:
+                async def __aenter__(self):
+                    await asyncio.sleep(0.03)
+                    return FakeResponse()
+
+                async def __aexit__(self, *args):
+                    in_flight["n"] -= 1
+
+            return _Context()
+
+        async def request(self, *a, **kw):
+            raise AssertionError("request() must not buffer the API response")
 
     async def fake_get_client():
         return FakeClient()

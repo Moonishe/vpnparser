@@ -3,15 +3,54 @@
 from __future__ import annotations
 
 import asyncio
+import base64
 import json
+import math
+import time
+from concurrent.futures import Future
+from email.utils import formatdate
 from unittest import mock
 
 import httpx
 import pytest
 
 import src.sources.manager as manager_module
+import src.utils.net as net_module
+from src.scheduler.settings import SettingsParseError
+from src.sources.github import (
+    GitHubRateLimitError,
+    SourceBudget,
+    charge_source_content,
+)
 from src.sources.list_types import DEFAULT_LIST_TYPE
-from src.sources.manager import SourceManager, SourceResult
+from src.sources.manager import (
+    SourceConfigError,
+    SourceManager,
+    SourceResult,
+    validate_source_definition,
+    validate_sources_document,
+)
+
+
+def _empty_sources_file(tmp_path):
+    path = tmp_path / "empty-sources.json"
+    path.write_text('{"sources": []}', encoding="utf-8")
+    return str(path)
+
+
+def _empty_settings_file(tmp_path):
+    path = tmp_path / "empty-settings.yaml"
+    path.write_text("sources:\n  max_concurrent_fetches: 10\n", encoding="utf-8")
+    return str(path)
+
+
+def _budget_settings_file(tmp_path, **values):
+    path = tmp_path / "budget-settings.yaml"
+    lines = ["sources:", "  max_concurrent_fetches: 10"]
+    lines.extend(f"  {key}: {value}" for key, value in values.items())
+    path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+    return str(path)
+
 
 # ===================================================================
 # _redact_url / _safe_error_message
@@ -175,15 +214,56 @@ def _patch_url_guard(
 # ===================================================================
 
 
+def test_source_bool_normalizes_true_and_false_strings() -> None:
+    for value in ("true", "yes", "on", "1"):
+        assert manager_module._source_bool(value, "source.enabled") is True
+    for value in ("false", "no", "off", "0", " FALSE "):
+        assert manager_module._source_bool(value, "source.enabled") is False
+
+
 class TestConfigLoading:
     def test_init_with_missing_files(self, tmp_path) -> None:
-        """Missing sources/settings files produce empty config."""
-        sm = SourceManager(
-            sources_file=str(tmp_path / "missing.json"),
-            settings_file=str(tmp_path / "missing.yaml"),
+        with pytest.raises(FileNotFoundError, match="Sources file not found"):
+            SourceManager(
+                sources_file=str(tmp_path / "missing.json"),
+                settings_file=_empty_settings_file(tmp_path),
+            )
+        with pytest.raises(FileNotFoundError, match="Settings file not found"):
+            SourceManager(
+                sources_file=_empty_sources_file(tmp_path),
+                settings_file=str(tmp_path / "missing.yaml"),
+            )
+
+    def test_sources_file_with_utf8_bom_is_loaded(self, tmp_path) -> None:
+        """A Windows PowerShell BOM must not abort startup.
+
+        ``> config/sources.json`` from PowerShell 5.1 writes a UTF-8 BOM, and
+        ``json.load`` rejects a leading U+FEFF with "Expecting value" — the
+        whole pipeline died at construction time over a byte-order mark.
+        """
+        sources_file = tmp_path / "sources.json"
+        payload = json.dumps(
+            {
+                "sources": [
+                    {
+                        "name": "src1",
+                        "type": "raw",
+                        "owner": "o",
+                        "repo": "r",
+                        "path": "",
+                        "enabled": True,
+                    },
+                ],
+            },
         )
-        assert sm.sources == []
-        assert sm.settings == {}
+        sources_file.write_text(payload, encoding="utf-8-sig")
+        assert sources_file.read_bytes().startswith(b"\xef\xbb\xbf")
+
+        sm = SourceManager(
+            sources_file=str(sources_file),
+            settings_file=_empty_settings_file(tmp_path),
+        )
+        assert [source["name"] for source in sm.sources] == ["src1"]
 
     def test_init_with_valid_files(self, tmp_path) -> None:
         sources_file = tmp_path / "sources.json"
@@ -191,7 +271,14 @@ class TestConfigLoading:
             json.dumps(
                 {
                     "sources": [
-                        {"name": "src1", "type": "raw", "enabled": True},
+                        {
+                            "name": "src1",
+                            "type": "raw",
+                            "owner": "o",
+                            "repo": "r",
+                            "path": "",
+                            "enabled": True,
+                        },
                     ]
                 }
             ),
@@ -211,28 +298,27 @@ class TestConfigLoading:
         assert sm.settings["sources"]["max_concurrent_fetches"] == 5
         assert sm._semaphore._value == 5
 
-    def test_init_bad_max_concurrent_falls_back(self, tmp_path) -> None:
+    def test_init_bad_max_concurrent_fails_fast(self, tmp_path) -> None:
         settings_file = tmp_path / "settings.yaml"
         settings_file.write_text(
             "sources:\n  max_concurrent_fetches: invalid\n", encoding="utf-8"
         )
 
-        sm = SourceManager(
-            sources_file=str(tmp_path / "missing.json"),
-            settings_file=str(settings_file),
-        )
-        # Falls back to default 10
-        assert sm._semaphore._value == 10
+        with pytest.raises(SettingsParseError, match="expected number"):
+            SourceManager(
+                sources_file=_empty_sources_file(tmp_path),
+                settings_file=str(settings_file),
+            )
 
     def test_load_settings_yaml_error(self, tmp_path) -> None:
         settings_file = tmp_path / "settings.yaml"
         settings_file.write_text("{invalid: yaml: [\n", encoding="utf-8")
 
-        sm = SourceManager(
-            sources_file=str(tmp_path / "missing.json"),
-            settings_file=str(settings_file),
-        )
-        assert sm.settings == {}
+        with pytest.raises(SettingsParseError, match="failed to parse"):
+            SourceManager(
+                sources_file=_empty_sources_file(tmp_path),
+                settings_file=str(settings_file),
+            )
 
     def test_load_settings_os_error(self, tmp_path, monkeypatch) -> None:
         settings_file = tmp_path / "settings.yaml"
@@ -245,22 +331,34 @@ class TestConfigLoading:
 
         monkeypatch.setattr(yaml_mod, "safe_load", broken_yaml_load)
 
-        sm = SourceManager(
-            sources_file=str(tmp_path / "missing.json"),
-            settings_file=str(settings_file),
-        )
-        # yaml.safe_load raises OSError, caught by except (YAMLError, OSError)
-        assert sm.settings == {}
+        with pytest.raises(SettingsParseError, match="could not be read"):
+            SourceManager(
+                sources_file=_empty_sources_file(tmp_path),
+                settings_file=str(settings_file),
+            )
 
     def test_load_sources_json_decode_error(self, tmp_path) -> None:
         sources_file = tmp_path / "sources.json"
         sources_file.write_text("not json\n", encoding="utf-8")
 
-        sm = SourceManager(
-            sources_file=str(sources_file),
-            settings_file=str(tmp_path / "missing.yaml"),
+        with pytest.raises(SourceConfigError, match="Failed to load sources file"):
+            SourceManager(
+                sources_file=str(sources_file),
+                settings_file=_empty_settings_file(tmp_path),
+            )
+
+    def test_load_sources_rejects_duplicate_json_keys(self, tmp_path) -> None:
+        sources_file = tmp_path / "sources.json"
+        sources_file.write_text(
+            '{"sources": [], "sources": []}',
+            encoding="utf-8",
         )
-        assert sm.sources == []
+
+        with pytest.raises(SourceConfigError, match="duplicate JSON key"):
+            SourceManager(
+                sources_file=str(sources_file),
+                settings_file=_empty_settings_file(tmp_path),
+            )
 
     def test_load_sources_os_error(self, tmp_path, monkeypatch) -> None:
         sources_file = tmp_path / "sources.json"
@@ -268,59 +366,61 @@ class TestConfigLoading:
 
         import json as json_mod
 
-        def broken_json_load(fh):
+        def broken_json_load(fh, **_kwargs):
             raise OSError("disk read error")
 
         monkeypatch.setattr(json_mod, "load", broken_json_load)
 
-        sm = SourceManager(
-            sources_file=str(sources_file),
-            settings_file=str(tmp_path / "missing.yaml"),
-        )
-        assert sm.sources == []
+        with pytest.raises(SourceConfigError, match="Failed to load sources file"):
+            SourceManager(
+                sources_file=str(sources_file),
+                settings_file=_empty_settings_file(tmp_path),
+            )
 
-    def test_sources_filter_to_dicts_only(self, tmp_path) -> None:
+    def test_sources_reject_non_object_entries(self, tmp_path) -> None:
         sources_file = tmp_path / "sources.json"
         sources_file.write_text(
             json.dumps(
                 {
                     "sources": [
-                        {"name": "valid", "enabled": True},
+                        {
+                            "name": "valid",
+                            "type": "url",
+                            "url": "https://example.com/a.txt",
+                            "enabled": True,
+                        },
                         "not a dict",
-                        None,
-                        42,
                     ]
                 }
             ),
             encoding="utf-8",
         )
 
-        sm = SourceManager(
-            sources_file=str(sources_file),
-            settings_file=str(tmp_path / "missing.yaml"),
-        )
-        assert len(sm.sources) == 1
-        assert sm.sources[0]["name"] == "valid"
+        with pytest.raises(SourceConfigError, match=r"sources\[1\].*mapping"):
+            SourceManager(
+                sources_file=str(sources_file),
+                settings_file=_empty_settings_file(tmp_path),
+            )
 
-    def test_sources_not_a_dict(self, tmp_path) -> None:
+    def test_sources_rejects_non_object_root(self, tmp_path) -> None:
         sources_file = tmp_path / "sources.json"
         sources_file.write_text('"just a string"', encoding="utf-8")
 
-        sm = SourceManager(
-            sources_file=str(sources_file),
-            settings_file=str(tmp_path / "missing.yaml"),
-        )
-        assert sm.sources == []
+        with pytest.raises(SourceConfigError, match="root must be an object"):
+            SourceManager(
+                sources_file=str(sources_file),
+                settings_file=_empty_settings_file(tmp_path),
+            )
 
     def test_settings_not_a_dict(self, tmp_path) -> None:
         settings_file = tmp_path / "settings.yaml"
         settings_file.write_text("just a string\n", encoding="utf-8")
 
-        sm = SourceManager(
-            sources_file=str(tmp_path / "missing.json"),
-            settings_file=str(settings_file),
-        )
-        assert sm.settings == {}
+        with pytest.raises(SettingsParseError, match="non-empty mapping"):
+            SourceManager(
+                sources_file=_empty_sources_file(tmp_path),
+                settings_file=str(settings_file),
+            )
 
     def test_enabled_sources_filters(self, tmp_path) -> None:
         sources_file = tmp_path / "sources.json"
@@ -328,10 +428,29 @@ class TestConfigLoading:
             json.dumps(
                 {
                     "sources": [
-                        {"name": "enabled1", "enabled": True},
-                        {"name": "disabled", "enabled": False},
-                        {"name": "enabled2", "enabled": "true"},
-                        {"name": "no_enabled_field"},
+                        {
+                            "name": "enabled1",
+                            "type": "url",
+                            "url": "https://example.com/1.txt",
+                            "enabled": True,
+                        },
+                        {
+                            "name": "disabled",
+                            "type": "url",
+                            "url": "https://example.com/2.txt",
+                            "enabled": False,
+                        },
+                        {
+                            "name": "enabled2",
+                            "type": "url",
+                            "url": "https://example.com/3.txt",
+                            "enabled": "true",
+                        },
+                        {
+                            "name": "no_enabled_field",
+                            "type": "url",
+                            "url": "https://example.com/4.txt",
+                        },
                     ]
                 }
             ),
@@ -340,7 +459,7 @@ class TestConfigLoading:
 
         sm = SourceManager(
             sources_file=str(sources_file),
-            settings_file=str(tmp_path / "missing.yaml"),
+            settings_file=_empty_settings_file(tmp_path),
         )
         enabled = sm.enabled_sources()
         assert len(enabled) == 2
@@ -358,12 +477,42 @@ class TestConfigLoading:
             json.dumps(
                 {
                     "sources": [
-                        {"name": "off_false", "enabled": "false"},
-                        {"name": "off_no", "enabled": "No"},
-                        {"name": "off_zero", "enabled": "0"},
-                        {"name": "off_off", "enabled": "off"},
-                        {"name": "on_yes", "enabled": "yes"},
-                        {"name": "on_one", "enabled": 1},
+                        {
+                            "name": "off_false",
+                            "type": "url",
+                            "url": "https://example.com/1.txt",
+                            "enabled": "false",
+                        },
+                        {
+                            "name": "off_no",
+                            "type": "url",
+                            "url": "https://example.com/2.txt",
+                            "enabled": "No",
+                        },
+                        {
+                            "name": "off_zero",
+                            "type": "url",
+                            "url": "https://example.com/3.txt",
+                            "enabled": "0",
+                        },
+                        {
+                            "name": "off_off",
+                            "type": "url",
+                            "url": "https://example.com/4.txt",
+                            "enabled": "off",
+                        },
+                        {
+                            "name": "on_yes",
+                            "type": "url",
+                            "url": "https://example.com/5.txt",
+                            "enabled": "yes",
+                        },
+                        {
+                            "name": "on_one",
+                            "type": "url",
+                            "url": "https://example.com/6.txt",
+                            "enabled": 1,
+                        },
                     ]
                 }
             ),
@@ -372,9 +521,101 @@ class TestConfigLoading:
 
         sm = SourceManager(
             sources_file=str(sources_file),
-            settings_file=str(tmp_path / "missing.yaml"),
+            settings_file=_empty_settings_file(tmp_path),
         )
         assert [s["name"] for s in sm.enabled_sources()] == ["on_yes", "on_one"]
+
+    def test_unknown_source_field_fails_fast(self, tmp_path) -> None:
+        sources_file = tmp_path / "sources.json"
+        sources_file.write_text(
+            json.dumps(
+                {
+                    "sources": [
+                        {
+                            "name": "bad",
+                            "type": "url",
+                            "url": "https://example.com/a.txt",
+                            "mystery": True,
+                        }
+                    ]
+                }
+            ),
+            encoding="utf-8",
+        )
+
+        with pytest.raises(SourceConfigError, match="unknown field"):
+            SourceManager(
+                sources_file=str(sources_file),
+                settings_file=_empty_settings_file(tmp_path),
+            )
+
+    def test_unknown_list_type_fails_fast(self, tmp_path) -> None:
+        sources_file = tmp_path / "sources.json"
+        sources_file.write_text(
+            json.dumps(
+                {
+                    "sources": [
+                        {
+                            "name": "bad",
+                            "type": "url",
+                            "url": "https://example.com/a.txt",
+                            "list_type": "surprise",
+                        }
+                    ]
+                }
+            ),
+            encoding="utf-8",
+        )
+
+        with pytest.raises(SourceConfigError, match="unknown list_type"):
+            SourceManager(
+                sources_file=str(sources_file),
+                settings_file=_empty_settings_file(tmp_path),
+            )
+
+    def test_invalid_source_path_fails_fast(self, tmp_path) -> None:
+        sources_file = tmp_path / "sources.json"
+        sources_file.write_text(
+            json.dumps(
+                {
+                    "sources": [
+                        {
+                            "name": "bad",
+                            "type": "subscription",
+                            "owner": "o",
+                            "repo": "r",
+                            "path": "../secret.txt",
+                        }
+                    ]
+                }
+            ),
+            encoding="utf-8",
+        )
+
+        with pytest.raises(SourceConfigError, match="repository-relative"):
+            SourceManager(
+                sources_file=str(sources_file),
+                settings_file=_empty_settings_file(tmp_path),
+            )
+
+    def test_relative_config_paths_use_project_root(
+        self, tmp_path, monkeypatch
+    ) -> None:
+        root = tmp_path / "root"
+        (root / "config").mkdir(parents=True)
+        (root / "config" / "sources.json").write_text(
+            '{"sources": []}', encoding="utf-8"
+        )
+        (root / "config" / "settings.yaml").write_text(
+            "sources:\n  max_concurrent_fetches: 2\n", encoding="utf-8"
+        )
+        monkeypatch.setenv("VPNPARSER_PROJECT_ROOT", str(root))
+
+        sm = SourceManager("config/sources.json", "config/settings.yaml")
+
+        assert sm.sources_file == (root / "config" / "sources.json").resolve()
+        assert sm.settings_file == (root / "config" / "settings.yaml").resolve()
+        assert sm._semaphore._value == 2
 
     def test_empty_github_api_base_falls_back(self, tmp_path) -> None:
         """A present-but-null github_api_base must not reach GitHubClient.
@@ -387,7 +628,7 @@ class TestConfigLoading:
         settings_file.write_text("sources:\n  github_api_base:\n", encoding="utf-8")
 
         sm = SourceManager(
-            sources_file=str(tmp_path / "missing.json"),
+            sources_file=_empty_sources_file(tmp_path),
             settings_file=str(settings_file),
         )
         assert sm._github.api_base == "https://api.github.com"
@@ -401,8 +642,8 @@ class TestConfigLoading:
 class TestFetchAll:
     def test_fetch_all_empty_enabled_returns_empty(self, tmp_path, monkeypatch) -> None:
         sm = SourceManager(
-            sources_file=str(tmp_path / "missing.json"),
-            settings_file=str(tmp_path / "missing.yaml"),
+            sources_file=_empty_sources_file(tmp_path),
+            settings_file=_empty_settings_file(tmp_path),
         )
         # No sources configured at all
         monkeypatch.setattr(sm, "sources", [])
@@ -439,7 +680,7 @@ class TestFetchAll:
 
         sm = SourceManager(
             sources_file=str(sources_file),
-            settings_file=str(tmp_path / "missing.yaml"),
+            settings_file=_empty_settings_file(tmp_path),
         )
 
         async def fake_fetch_source(src):
@@ -468,13 +709,15 @@ class TestFetchAll:
                             "enabled": True,
                             "owner": "o",
                             "repo": "r",
+                            "path": "",
                         },
                         {
                             "name": "bad",
-                            "type": "sub",
+                            "type": "raw",
                             "enabled": True,
                             "owner": "o",
                             "repo": "r",
+                            "path": "",
                         },
                     ]
                 }
@@ -484,7 +727,7 @@ class TestFetchAll:
 
         sm = SourceManager(
             sources_file=str(sources_file),
-            settings_file=str(tmp_path / "missing.yaml"),
+            settings_file=_empty_settings_file(tmp_path),
         )
 
         async def fake_fetch_source(src):
@@ -516,6 +759,7 @@ class TestFetchAll:
                             "enabled": True,
                             "owner": "o",
                             "repo": "r",
+                            "path": "",
                         },
                     ]
                 }
@@ -525,7 +769,7 @@ class TestFetchAll:
 
         sm = SourceManager(
             sources_file=str(sources_file),
-            settings_file=str(tmp_path / "missing.yaml"),
+            settings_file=_empty_settings_file(tmp_path),
         )
 
         async def fake_fetch_source(src):
@@ -537,6 +781,125 @@ class TestFetchAll:
         assert len(results) == 1
         assert results[0].ok is False
         assert "unexpected crash" in results[0].error
+
+    def test_fetch_all_task_exception_keeps_the_declared_hints(
+        self, tmp_path, monkeypatch
+    ) -> None:
+        """A crashed source still reports the metadata its definition declared.
+
+        ``fetch_all`` builds the error result itself instead of delegating to
+        ``fetch_source``, so the exception branch is a second implementation of
+        the success path's contract. It used to stop at ``SourceResult``'s
+        dataclass defaults, which is the one place where a source's own
+        ``list_type``/``default_country`` silently vanished: the parse stage
+        reads both off the result even for a failed fetch, and an operator
+        debugging the crash could not even tell WHICH list or country the
+        source belonged to.
+        """
+        sources_file = tmp_path / "sources.json"
+        sources_file.write_text(
+            json.dumps(
+                {
+                    "sources": [
+                        {
+                            "name": "raising",
+                            "type": "raw",
+                            "enabled": True,
+                            "owner": "o",
+                            "repo": "r",
+                            "path": "",
+                            "list_type": "whitelist",
+                            "default_country": "de",
+                        },
+                    ]
+                }
+            ),
+            encoding="utf-8",
+        )
+        sm = SourceManager(
+            sources_file=str(sources_file),
+            settings_file=_empty_settings_file(tmp_path),
+        )
+
+        async def fake_fetch_source(_src):
+            raise ValueError("unexpected crash")
+
+        monkeypatch.setattr(sm, "fetch_source", fake_fetch_source)
+
+        results = asyncio.run(sm.fetch_all())
+        assert len(results) == 1
+        assert results[0].ok is False
+        assert results[0].list_type == "whitelist"
+        assert results[0].default_country == "DE"
+
+    def test_fetch_all_task_exception_degrades_unreadable_hints(
+        self, tmp_path, monkeypatch
+    ) -> None:
+        """An unreadable hint must not replace the error being reported.
+
+        The crash path runs when a task raised anything at all, and the
+        definition itself may be what is broken — so a hint that cannot be
+        resolved falls back to the dataclass defaults instead of raising a
+        second time on top of         the original failure.
+        """
+        sources_file = tmp_path / "sources.json"
+        sources_file.write_text(
+            json.dumps(
+                {
+                    "sources": [
+                        {
+                            "name": "raising",
+                            "type": "raw",
+                            "enabled": True,
+                            "owner": "o",
+                            "repo": "r",
+                            "path": "",
+                        },
+                    ]
+                }
+            ),
+            encoding="utf-8",
+        )
+        sm = SourceManager(
+            sources_file=str(sources_file),
+            settings_file=_empty_settings_file(tmp_path),
+        )
+
+        def _boom(*_args: object, **_kwargs: object) -> object:
+            raise RuntimeError("the hint itself is broken")
+
+        async def fake_fetch_source(_src):
+            raise ValueError("unexpected crash")
+
+        monkeypatch.setattr(sm, "fetch_source", fake_fetch_source)
+        monkeypatch.setattr(manager_module, "infer_source_list_type", _boom)
+        monkeypatch.setattr(sm, "_source_default_country", staticmethod(_boom))
+
+        results = asyncio.run(sm.fetch_all())
+        assert len(results) == 1
+        assert results[0].ok is False
+        assert results[0].error is not None
+        assert "unexpected crash" in results[0].error
+        assert results[0].list_type == DEFAULT_LIST_TYPE
+        assert results[0].default_country is None
+
+    def test_declared_hints_tolerates_a_non_dict_source(self, tmp_path) -> None:
+        """The crash path must not need a usable definition to report a crash.
+
+        ``fetch_all`` pairs each result with the source it came from; a
+        definition that is not a mapping cannot yield either hint, so both
+        degrade to the dataclass defaults instead of raising here.
+        """
+        sm = SourceManager(
+            sources_file=_empty_sources_file(tmp_path),
+            settings_file=_empty_settings_file(tmp_path),
+        )
+        assert sm._declared_hints("not-a-source") == (DEFAULT_LIST_TYPE, None)
+        assert sm._declared_hints(None) == (DEFAULT_LIST_TYPE, None)
+        # A usable definition still reports both hints.
+        assert sm._declared_hints(
+            {"name": "declared", "list_type": "whitelist", "default_country": "de"},
+        ) == ("whitelist", "DE")
 
     def test_fetch_all_base_exception_propagates(self, tmp_path, monkeypatch) -> None:
         """Cancellation / SystemExit must propagate, not be swallowed."""
@@ -551,6 +914,7 @@ class TestFetchAll:
                             "enabled": True,
                             "owner": "o",
                             "repo": "r",
+                            "path": "",
                         },
                     ]
                 }
@@ -560,7 +924,7 @@ class TestFetchAll:
 
         sm = SourceManager(
             sources_file=str(sources_file),
-            settings_file=str(tmp_path / "missing.yaml"),
+            settings_file=_empty_settings_file(tmp_path),
         )
 
         async def fake_fetch_source(src):
@@ -572,6 +936,360 @@ class TestFetchAll:
             asyncio.run(sm.fetch_all())
 
 
+class TestSourceBudgets:
+    def test_global_budget_is_shared_across_sequential_sources(
+        self, tmp_path, monkeypatch
+    ) -> None:
+        sm = SourceManager(
+            sources_file=_empty_sources_file(tmp_path),
+            settings_file=_budget_settings_file(
+                tmp_path,
+                max_bytes_per_source=8,
+                max_bytes_per_run=10,
+            ),
+        )
+
+        async def fake_direct(url, **_kwargs):
+            return "123456"
+
+        monkeypatch.setattr(sm, "_fetch_direct_url", fake_direct)
+        source = {
+            "name": "direct",
+            "type": "url",
+            "url": "https://example.com/list.txt",
+        }
+
+        first = asyncio.run(sm.fetch_source(source))
+        second = asyncio.run(sm.fetch_source(source))
+
+        assert first.ok is True
+        assert second.ok is False
+        assert "fetch budget" in second.error
+        assert sm._run_budget.bytes_used == 6
+
+    def test_fetch_all_shares_link_and_file_budgets(
+        self, tmp_path, monkeypatch
+    ) -> None:
+        sources_file = tmp_path / "sources.json"
+        sources_file.write_text(
+            json.dumps(
+                {
+                    "sources": [
+                        {
+                            "name": "one",
+                            "type": "url",
+                            "url": "https://example.com/one.txt",
+                            "enabled": True,
+                        },
+                        {
+                            "name": "two",
+                            "type": "url",
+                            "url": "https://example.com/two.txt",
+                            "enabled": True,
+                        },
+                    ]
+                }
+            ),
+            encoding="utf-8",
+        )
+        sm = SourceManager(
+            sources_file=str(sources_file),
+            settings_file=_budget_settings_file(
+                tmp_path,
+                max_links_per_run=1,
+                max_files_per_run=2,
+            ),
+        )
+
+        async def fake_direct(url, **_kwargs):
+            return "vless://one"
+
+        monkeypatch.setattr(sm, "_fetch_direct_url", fake_direct)
+        results = asyncio.run(sm.fetch_all())
+
+        assert [result.ok for result in results].count(True) == 1
+        assert sm._run_budget.links_used == 1
+        assert sm._run_budget.files_used == 1
+
+    def test_url_list_drops_files_over_source_budget(
+        self, tmp_path, monkeypatch
+    ) -> None:
+        """The index costs a file slot, so it is part of ``max_files_per_source``.
+
+        Charged with ``file_count=0`` the index was free, and the whole
+        ``max_files_per_source`` ceiling was then available to listed URLs that
+        the byte budget rejected one by one — up to 200 further 12 MiB
+        downloads for a source that could retain none of them.
+        """
+        sm = SourceManager(
+            sources_file=_empty_sources_file(tmp_path),
+            settings_file=_budget_settings_file(
+                tmp_path,
+                max_files_per_source=2,
+                max_files_per_run=10,
+            ),
+        )
+
+        async def fake_direct(url, **_kwargs):
+            if url.endswith("index.txt"):
+                return "\n".join(
+                    [
+                        "https://example.com/a.txt",
+                        "https://example.com/b.txt",
+                        "https://example.com/c.txt",
+                    ]
+                )
+            return "x"
+
+        monkeypatch.setattr(sm, "_fetch_direct_url", fake_direct)
+        result = asyncio.run(
+            sm.fetch_source(
+                {
+                    "name": "listed",
+                    "type": "url-list",
+                    "url": "https://example.com/index.txt",
+                }
+            )
+        )
+
+        assert result.ok is True
+        # One slot went to the index, one to the first listed URL.
+        assert result.files == [("a.txt", "x")]
+        assert sm._run_budget.files_used == 2
+
+    def test_direct_subscription_drops_excess_decoded_links(
+        self, tmp_path, monkeypatch
+    ) -> None:
+        sm = SourceManager(
+            sources_file=_empty_sources_file(tmp_path),
+            settings_file=_budget_settings_file(
+                tmp_path,
+                max_links_per_source=1,
+                max_links_per_run=1,
+            ),
+        )
+        payload = base64.b64encode(
+            b"vless://one@example.com:443\ntrojan://two@example.com:443"
+        ).decode("ascii")
+
+        async def fake_direct(url, **_kwargs):
+            return payload
+
+        monkeypatch.setattr(sm, "_fetch_direct_url", fake_direct)
+        result = asyncio.run(
+            sm.fetch_source(
+                {
+                    "name": "subscription",
+                    "type": "subscription",
+                    "url": "https://example.com/subscription",
+                }
+            )
+        )
+
+        assert result.ok is False
+        assert "fetch budget" in result.error
+        assert sm._run_budget.links_used == 0
+
+    def test_url_source_charges_decoded_subscription_links(
+        self, tmp_path, monkeypatch
+    ) -> None:
+        """A base64 blob from a plain ``url`` source is tariffed, not free.
+
+        ``count_subscription_links`` used to be enabled for ``type:
+        subscription`` only, so the very same payload served from a ``url``
+        source decoded to 500 configs and was charged ZERO links — walking
+        straight through max_links_per_source and max_links_per_run.
+        """
+        sm = SourceManager(
+            sources_file=_empty_sources_file(tmp_path),
+            settings_file=_budget_settings_file(
+                tmp_path,
+                max_links_per_source=10,
+                max_links_per_run=100,
+            ),
+        )
+        payload = base64.b64encode(
+            "\n".join(f"vless://n{i}@example.com:443" for i in range(50)).encode(),
+        ).decode("ascii")
+
+        async def fake_direct(url, **_kwargs):
+            return payload
+
+        monkeypatch.setattr(sm, "_fetch_direct_url", fake_direct)
+        result = asyncio.run(
+            sm.fetch_source(
+                {
+                    "name": "injected",
+                    "type": "url",
+                    "url": "https://example.com/list.txt",
+                }
+            )
+        )
+
+        assert result.ok is False
+        assert "fetch budget" in (result.error or "")
+        assert sm._run_budget.links_used == 0
+
+    def test_url_source_charges_decoded_links_that_fit(
+        self, tmp_path, monkeypatch
+    ) -> None:
+        """The decoded count is what gets charged, not a flat 0."""
+        sm = SourceManager(
+            sources_file=_empty_sources_file(tmp_path),
+            settings_file=_budget_settings_file(
+                tmp_path,
+                max_links_per_source=10,
+                max_links_per_run=100,
+            ),
+        )
+        payload = base64.b64encode(
+            b"vless://one@example.com:443\ntrojan://two@example.com:443",
+        ).decode("ascii")
+
+        async def fake_direct(url, **_kwargs):
+            return payload
+
+        monkeypatch.setattr(sm, "_fetch_direct_url", fake_direct)
+        result = asyncio.run(
+            sm.fetch_source(
+                {
+                    "name": "decoded",
+                    "type": "url",
+                    "url": "https://example.com/list.txt",
+                }
+            )
+        )
+
+        assert result.ok is True
+        assert sm._run_budget.links_used == 2
+
+    def test_url_list_charges_decoded_links_of_listed_files(
+        self, tmp_path, monkeypatch
+    ) -> None:
+        """The same tariffing applies inside a url-list: index and files."""
+        sm = SourceManager(
+            sources_file=_empty_sources_file(tmp_path),
+            settings_file=_budget_settings_file(
+                tmp_path,
+                max_links_per_source=3,
+                max_links_per_run=100,
+            ),
+        )
+        index = "\n".join(f"https://example.com/{name}.txt" for name in ("a", "b", "c"))
+        blob = base64.b64encode(
+            "\n".join(f"vless://n{i}@example.com:443" for i in range(20)).encode(),
+        ).decode("ascii")
+
+        async def fake_direct(url, **_kwargs):
+            if str(url).endswith("index.txt"):
+                return index
+            return blob
+
+        monkeypatch.setattr(sm, "_fetch_direct_url", fake_direct)
+        result = asyncio.run(
+            sm.fetch_source(
+                {
+                    "name": "listed",
+                    "type": "url-list",
+                    "url": "https://example.com/index.txt",
+                }
+            )
+        )
+
+        # The first listed blob is over the 3-link ceiling on its own.
+        assert result.ok is False
+        assert sm._run_budget.links_used == 0
+
+    def test_url_list_index_is_charged_its_decoded_links(
+        self, tmp_path, monkeypatch
+    ) -> None:
+        """A base64 *index* cannot smuggle configs past the link ceiling."""
+        sm = SourceManager(
+            sources_file=_empty_sources_file(tmp_path),
+            settings_file=_budget_settings_file(
+                tmp_path,
+                max_links_per_source=5,
+                max_links_per_run=100,
+            ),
+        )
+        blob = base64.b64encode(
+            "\n".join(f"vless://n{i}@example.com:443" for i in range(30)).encode(),
+        ).decode("ascii")
+
+        async def fake_direct(url, **_kwargs):
+            return blob
+
+        monkeypatch.setattr(sm, "_fetch_direct_url", fake_direct)
+        result = asyncio.run(
+            sm._fetch_url_list(
+                {"name": "index", "url": "https://example.com/index.txt"},
+                "index",
+                DEFAULT_LIST_TYPE,
+                None,
+            )
+        )
+
+        assert result.ok is False
+        assert "fetch budget" in (result.error or "")
+        assert sm._run_budget.links_used == 0
+
+    def test_raw_and_subscription_pass_the_source_budget(
+        self, tmp_path, monkeypatch
+    ) -> None:
+        sm = SourceManager(
+            sources_file=_empty_sources_file(tmp_path),
+            settings_file=_budget_settings_file(
+                tmp_path,
+                max_files_per_source=1,
+                max_files_per_run=2,
+            ),
+        )
+        seen = []
+
+        async def fake_directory(*_args, budget=None, **_kwargs):
+            seen.append(budget)
+            return [("kept.txt", "vless://one")]
+
+        async def fake_file(*_args, budget=None, **_kwargs):
+            seen.append(budget)
+            assert charge_source_content(budget, "vless://one")
+            return "vless://one"
+
+        monkeypatch.setattr(sm._github, "fetch_directory", fake_directory)
+        monkeypatch.setattr(sm._github, "fetch_file", fake_file)
+
+        raw = asyncio.run(
+            sm.fetch_source(
+                {
+                    "name": "raw",
+                    "type": "raw",
+                    "owner": "o",
+                    "repo": "r",
+                    "path": "dir",
+                }
+            )
+        )
+        subscription = asyncio.run(
+            sm.fetch_source(
+                {
+                    "name": "subscription",
+                    "type": "subscription",
+                    "owner": "o",
+                    "repo": "r",
+                    "path": "sub.txt",
+                }
+            )
+        )
+
+        assert raw.ok is True
+        assert subscription.ok is True
+        assert len(seen) == 2
+        assert all(
+            item is not sm._run_budget and item.global_budget is sm._run_budget
+            for item in seen
+        )
+
+
 # ===================================================================
 # _fetch_with_semaphore
 # ===================================================================
@@ -580,8 +1298,8 @@ class TestFetchAll:
 class TestFetchWithSemaphore:
     def test_semaphore_bounds_concurrency(self, tmp_path, monkeypatch) -> None:
         sm = SourceManager(
-            sources_file=str(tmp_path / "missing.json"),
-            settings_file=str(tmp_path / "missing.yaml"),
+            sources_file=_empty_sources_file(tmp_path),
+            settings_file=_empty_settings_file(tmp_path),
         )
         call_order = []
 
@@ -610,8 +1328,8 @@ class TestFetchWithSemaphore:
 class TestFetchSourceRouting:
     def test_unknown_source_type(self, tmp_path) -> None:
         sm = SourceManager(
-            sources_file=str(tmp_path / "missing.json"),
-            settings_file=str(tmp_path / "missing.yaml"),
+            sources_file=_empty_sources_file(tmp_path),
+            settings_file=_empty_settings_file(tmp_path),
         )
         result = asyncio.run(
             sm.fetch_source(
@@ -628,8 +1346,8 @@ class TestFetchSourceRouting:
 
     def test_source_exception_caught(self, tmp_path) -> None:
         sm = SourceManager(
-            sources_file=str(tmp_path / "missing.json"),
-            settings_file=str(tmp_path / "missing.yaml"),
+            sources_file=_empty_sources_file(tmp_path),
+            settings_file=_empty_settings_file(tmp_path),
         )
 
         class ExplodingSource(dict):
@@ -659,8 +1377,8 @@ class TestFetchSourceRouting:
     def test_exception_in_fetch_source_caught(self, tmp_path, monkeypatch) -> None:
         """Any exception in fetch_source is caught and returned as error."""
         sm = SourceManager(
-            sources_file=str(tmp_path / "missing.json"),
-            settings_file=str(tmp_path / "missing.yaml"),
+            sources_file=_empty_sources_file(tmp_path),
+            settings_file=_empty_settings_file(tmp_path),
         )
 
         async def failing_fetch(*args, **kwargs):
@@ -691,8 +1409,8 @@ class TestFetchSourceRouting:
 class TestFetchSourceUrl:
     def test_url_type_fetches(self, tmp_path) -> None:
         sm = SourceManager(
-            sources_file=str(tmp_path / "missing.json"),
-            settings_file=str(tmp_path / "missing.yaml"),
+            sources_file=_empty_sources_file(tmp_path),
+            settings_file=_empty_settings_file(tmp_path),
         )
 
         async def fake_direct(url, **kw):
@@ -717,8 +1435,8 @@ class TestFetchSourceUrl:
 
     def test_url_type_empty_content(self, tmp_path) -> None:
         sm = SourceManager(
-            sources_file=str(tmp_path / "missing.json"),
-            settings_file=str(tmp_path / "missing.yaml"),
+            sources_file=_empty_sources_file(tmp_path),
+            settings_file=_empty_settings_file(tmp_path),
         )
 
         async def fake_direct(url, **kw):
@@ -741,8 +1459,8 @@ class TestFetchSourceUrl:
 
     def test_subscription_with_url_type(self, tmp_path) -> None:
         sm = SourceManager(
-            sources_file=str(tmp_path / "missing.json"),
-            settings_file=str(tmp_path / "missing.yaml"),
+            sources_file=_empty_sources_file(tmp_path),
+            settings_file=_empty_settings_file(tmp_path),
         )
 
         async def fake_direct(url, **kw):
@@ -765,8 +1483,8 @@ class TestFetchSourceUrl:
 
     def test_subscription_with_url_but_empty(self, tmp_path) -> None:
         sm = SourceManager(
-            sources_file=str(tmp_path / "missing.json"),
-            settings_file=str(tmp_path / "missing.yaml"),
+            sources_file=_empty_sources_file(tmp_path),
+            settings_file=_empty_settings_file(tmp_path),
         )
 
         async def fake_direct(url, **kw):
@@ -788,8 +1506,8 @@ class TestFetchSourceUrl:
 
     def test_url_type_with_filename(self, tmp_path) -> None:
         sm = SourceManager(
-            sources_file=str(tmp_path / "missing.json"),
-            settings_file=str(tmp_path / "missing.yaml"),
+            sources_file=_empty_sources_file(tmp_path),
+            settings_file=_empty_settings_file(tmp_path),
         )
 
         async def fake_direct(url, **kw):
@@ -813,8 +1531,8 @@ class TestFetchSourceUrl:
 
     def test_url_type_custom_list_type_and_country(self, tmp_path) -> None:
         sm = SourceManager(
-            sources_file=str(tmp_path / "missing.json"),
-            settings_file=str(tmp_path / "missing.yaml"),
+            sources_file=_empty_sources_file(tmp_path),
+            settings_file=_empty_settings_file(tmp_path),
         )
 
         async def fake_direct(url, **kw):
@@ -847,8 +1565,8 @@ class TestFetchSourceUrl:
 class TestFetchSourceSubscription:
     def test_missing_owner_repo(self, tmp_path) -> None:
         sm = SourceManager(
-            sources_file=str(tmp_path / "missing.json"),
-            settings_file=str(tmp_path / "missing.yaml"),
+            sources_file=_empty_sources_file(tmp_path),
+            settings_file=_empty_settings_file(tmp_path),
         )
         result = asyncio.run(
             sm.fetch_source(
@@ -863,8 +1581,8 @@ class TestFetchSourceSubscription:
 
     def test_missing_path(self, tmp_path) -> None:
         sm = SourceManager(
-            sources_file=str(tmp_path / "missing.json"),
-            settings_file=str(tmp_path / "missing.yaml"),
+            sources_file=_empty_sources_file(tmp_path),
+            settings_file=_empty_settings_file(tmp_path),
         )
         result = asyncio.run(
             sm.fetch_source(
@@ -881,11 +1599,13 @@ class TestFetchSourceSubscription:
 
     def test_successful_fetch(self, tmp_path, monkeypatch) -> None:
         sm = SourceManager(
-            sources_file=str(tmp_path / "missing.json"),
-            settings_file=str(tmp_path / "missing.yaml"),
+            sources_file=_empty_sources_file(tmp_path),
+            settings_file=_empty_settings_file(tmp_path),
         )
 
-        async def fake_fetch_file(owner, repo, path, branch="main"):
+        async def fake_fetch_file(
+            owner, repo, path, branch="main", *, budget=None, **_kwargs
+        ):
             return "file-content"
 
         monkeypatch.setattr(sm._github, "fetch_file", fake_fetch_file)
@@ -907,11 +1627,13 @@ class TestFetchSourceSubscription:
 
     def test_empty_file(self, tmp_path, monkeypatch) -> None:
         sm = SourceManager(
-            sources_file=str(tmp_path / "missing.json"),
-            settings_file=str(tmp_path / "missing.yaml"),
+            sources_file=_empty_sources_file(tmp_path),
+            settings_file=_empty_settings_file(tmp_path),
         )
 
-        async def fake_fetch_file(owner, repo, path, branch="main"):
+        async def fake_fetch_file(
+            owner, repo, path, branch="main", *, budget=None, **_kwargs
+        ):
             return ""
 
         monkeypatch.setattr(sm._github, "fetch_file", fake_fetch_file)
@@ -932,11 +1654,13 @@ class TestFetchSourceSubscription:
 
     def test_subscription_with_country_info(self, tmp_path, monkeypatch) -> None:
         sm = SourceManager(
-            sources_file=str(tmp_path / "missing.json"),
-            settings_file=str(tmp_path / "missing.yaml"),
+            sources_file=_empty_sources_file(tmp_path),
+            settings_file=_empty_settings_file(tmp_path),
         )
 
-        async def fake_fetch_file(owner, repo, path, branch="main"):
+        async def fake_fetch_file(
+            owner, repo, path, branch="main", *, budget=None, **_kwargs
+        ):
             return "data"
 
         monkeypatch.setattr(sm._github, "fetch_file", fake_fetch_file)
@@ -967,8 +1691,8 @@ class TestFetchSourceSubscription:
 class TestFetchSourceRaw:
     def test_empty_directory(self, tmp_path, monkeypatch) -> None:
         sm = SourceManager(
-            sources_file=str(tmp_path / "missing.json"),
-            settings_file=str(tmp_path / "missing.yaml"),
+            sources_file=_empty_sources_file(tmp_path),
+            settings_file=_empty_settings_file(tmp_path),
         )
 
         async def fake_fetch_directory(*args, **kwargs):
@@ -992,8 +1716,8 @@ class TestFetchSourceRaw:
 
     def test_successful_raw_with_filters(self, tmp_path, monkeypatch) -> None:
         sm = SourceManager(
-            sources_file=str(tmp_path / "missing.json"),
-            settings_file=str(tmp_path / "missing.yaml"),
+            sources_file=_empty_sources_file(tmp_path),
+            settings_file=_empty_settings_file(tmp_path),
         )
 
         async def fake_fetch_directory(*args, **kwargs):
@@ -1023,8 +1747,8 @@ class TestFetchSourceRaw:
 
     def test_raw_with_custom_depth_and_max_files(self, tmp_path, monkeypatch) -> None:
         sm = SourceManager(
-            sources_file=str(tmp_path / "missing.json"),
-            settings_file=str(tmp_path / "missing.yaml"),
+            sources_file=_empty_sources_file(tmp_path),
+            settings_file=_empty_settings_file(tmp_path),
         )
 
         captured = {}
@@ -1063,8 +1787,8 @@ class TestFetchSourceRaw:
 class TestFetchDirectUrl:
     def test_fetch_direct_url_success(self, tmp_path, monkeypatch) -> None:
         sm = SourceManager(
-            sources_file=str(tmp_path / "missing.json"),
-            settings_file=str(tmp_path / "missing.yaml"),
+            sources_file=_empty_sources_file(tmp_path),
+            settings_file=_empty_settings_file(tmp_path),
         )
         _patch_url_guard(monkeypatch)
         monkeypatch.setattr(
@@ -1077,8 +1801,8 @@ class TestFetchDirectUrl:
 
     def test_fetch_direct_url_404(self, tmp_path, monkeypatch) -> None:
         sm = SourceManager(
-            sources_file=str(tmp_path / "missing.json"),
-            settings_file=str(tmp_path / "missing.yaml"),
+            sources_file=_empty_sources_file(tmp_path),
+            settings_file=_empty_settings_file(tmp_path),
         )
         _patch_url_guard(monkeypatch)
         monkeypatch.setattr(
@@ -1091,8 +1815,8 @@ class TestFetchDirectUrl:
 
     def test_fetch_direct_url_raises_on_invalid_scheme(self) -> None:
         sm = SourceManager(
-            sources_file="missing.json",
-            settings_file="missing.yaml",
+            sources_file="config/sources.json",
+            settings_file="config/settings.yaml",
         )
         with pytest.raises(ValueError, match="absolute HTTP/HTTPS"):
             asyncio.run(sm._fetch_direct_url("ftp://example.com/f.txt"))
@@ -1107,8 +1831,8 @@ class TestFetchDirectUrl:
         outside the wall-clock budget so queue time is not the host's fault.
         """
         sm = SourceManager(
-            sources_file=str(tmp_path / "missing.json"),
-            settings_file=str(tmp_path / "missing.yaml"),
+            sources_file=_empty_sources_file(tmp_path),
+            settings_file=_empty_settings_file(tmp_path),
         )
         monkeypatch.setattr(
             "src.sources.manager.httpx.AsyncClient",
@@ -1137,8 +1861,8 @@ class TestFetchDirectUrl:
 
     def test_fetch_direct_url_retry_then_success(self, tmp_path, monkeypatch) -> None:
         sm = SourceManager(
-            sources_file=str(tmp_path / "missing.json"),
-            settings_file=str(tmp_path / "missing.yaml"),
+            sources_file=_empty_sources_file(tmp_path),
+            settings_file=_empty_settings_file(tmp_path),
         )
         attempt = {"count": 0}
 
@@ -1165,8 +1889,8 @@ class TestFetchDirectUrl:
 
     def test_fetch_direct_url_all_attempts_fail(self, tmp_path, monkeypatch) -> None:
         sm = SourceManager(
-            sources_file=str(tmp_path / "missing.json"),
-            settings_file=str(tmp_path / "missing.yaml"),
+            sources_file=_empty_sources_file(tmp_path),
+            settings_file=_empty_settings_file(tmp_path),
         )
 
         def always_fail(url):
@@ -1188,8 +1912,8 @@ class TestFetchDirectUrl:
 
     def test_fetch_direct_url_http_error_retries(self, tmp_path, monkeypatch) -> None:
         sm = SourceManager(
-            sources_file=str(tmp_path / "missing.json"),
-            settings_file=str(tmp_path / "missing.yaml"),
+            sources_file=_empty_sources_file(tmp_path),
+            settings_file=_empty_settings_file(tmp_path),
         )
         attempt = {"count": 0}
 
@@ -1222,8 +1946,8 @@ class TestFetchDirectUrl:
         """A URL resolving to a private address is never requested."""
         caplog.set_level("WARNING")
         sm = SourceManager(
-            sources_file=str(tmp_path / "missing.json"),
-            settings_file=str(tmp_path / "missing.yaml"),
+            sources_file=_empty_sources_file(tmp_path),
+            settings_file=_empty_settings_file(tmp_path),
         )
         requested: list[str] = []
         _patch_url_guard(monkeypatch, blocked={"127.0.0.1"})
@@ -1242,8 +1966,8 @@ class TestFetchDirectUrl:
     ) -> None:
         """A public URL redirecting to 127.0.0.1 must not reach the loopback."""
         sm = SourceManager(
-            sources_file=str(tmp_path / "missing.json"),
-            settings_file=str(tmp_path / "missing.yaml"),
+            sources_file=_empty_sources_file(tmp_path),
+            settings_file=_empty_settings_file(tmp_path),
         )
         requested: list[str] = []
 
@@ -1273,8 +1997,8 @@ class TestFetchDirectUrl:
     ) -> None:
         """An https source redirecting to a *public* http URL is still refused."""
         sm = SourceManager(
-            sources_file=str(tmp_path / "missing.json"),
-            settings_file=str(tmp_path / "missing.yaml"),
+            sources_file=_empty_sources_file(tmp_path),
+            settings_file=_empty_settings_file(tmp_path),
         )
         requested: list[str] = []
 
@@ -1301,8 +2025,8 @@ class TestFetchDirectUrl:
     ) -> None:
         """A redirect to another public host is followed and validated."""
         sm = SourceManager(
-            sources_file=str(tmp_path / "missing.json"),
-            settings_file=str(tmp_path / "missing.yaml"),
+            sources_file=_empty_sources_file(tmp_path),
+            settings_file=_empty_settings_file(tmp_path),
         )
         requested: list[str] = []
 
@@ -1331,8 +2055,8 @@ class TestFetchDirectUrl:
     ) -> None:
         """An endless redirect chain raises instead of looping forever."""
         sm = SourceManager(
-            sources_file=str(tmp_path / "missing.json"),
-            settings_file=str(tmp_path / "missing.yaml"),
+            sources_file=_empty_sources_file(tmp_path),
+            settings_file=_empty_settings_file(tmp_path),
         )
         requested: list[str] = []
         counter = {"n": 0}
@@ -1362,8 +2086,8 @@ class TestFetchDirectUrl:
         """A body past MAX_DOWNLOAD_BYTES is dropped instead of buffered."""
         caplog.set_level("WARNING")
         sm = SourceManager(
-            sources_file=str(tmp_path / "missing.json"),
-            settings_file=str(tmp_path / "missing.yaml"),
+            sources_file=_empty_sources_file(tmp_path),
+            settings_file=_empty_settings_file(tmp_path),
         )
         monkeypatch.setattr("src.sources.manager.MAX_DOWNLOAD_BYTES", 8)
         _patch_url_guard(monkeypatch)
@@ -1390,8 +2114,8 @@ class TestFetchDirectUrl:
         timeout and MAX_DOWNLOAD_BYTES while parking the fetch stage forever.
         """
         sm = SourceManager(
-            sources_file=str(tmp_path / "missing.json"),
-            settings_file=str(tmp_path / "missing.yaml"),
+            sources_file=_empty_sources_file(tmp_path),
+            settings_file=_empty_settings_file(tmp_path),
         )
         _patch_url_guard(monkeypatch)
         monkeypatch.setattr(
@@ -1419,8 +2143,8 @@ class TestFetchDirectUrl:
     ) -> None:
         """A timed-out attempt is retried like any other transport failure."""
         sm = SourceManager(
-            sources_file=str(tmp_path / "missing.json"),
-            settings_file=str(tmp_path / "missing.yaml"),
+            sources_file=_empty_sources_file(tmp_path),
+            settings_file=_empty_settings_file(tmp_path),
         )
         attempt = {"count": 0}
 
@@ -1453,14 +2177,177 @@ class TestFetchDirectUrl:
 
     def test_filename_from_url(self) -> None:
         sm = SourceManager(
-            sources_file="missing.json",
-            settings_file="missing.yaml",
+            sources_file="config/sources.json",
+            settings_file="config/settings.yaml",
         )
         assert sm._filename_from_url("https://example.com/dir/file.txt") == "file.txt"
         assert sm._filename_from_url("https://example.com/") == ""
         assert sm._filename_from_url("") == ""
         # For a string without path separators, PurePosixPath.name returns the whole string
         assert sm._filename_from_url("not-a-url") == "not-a-url"
+
+
+# ===================================================================
+# Retry-After on the direct-URL path
+# ===================================================================
+
+
+def _throttled_direct_client(
+    monkeypatch, header_value: str, attempts: int
+) -> list[float]:
+    """Serve one 429 carrying *header_value*, then 200; record the sleeps.
+
+    Returns the list the sleeps are appended to (already installed on
+    ``asyncio.sleep`` inside the manager module).
+    """
+    served = {"count": 0}
+    slept: list[float] = []
+
+    def handler(url):
+        served["count"] += 1
+        if served["count"] == 1:
+            return _FakeResponse(
+                status_code=429,
+                headers={"Retry-After": header_value},
+            )
+        return _FakeResponse(text="recovered")
+
+    _patch_url_guard(monkeypatch)
+    monkeypatch.setattr(
+        "src.sources.manager.httpx.AsyncClient",
+        _streaming_client(handler),
+    )
+
+    async def fake_sleep(seconds):
+        slept.append(seconds)
+
+    monkeypatch.setattr("src.sources.manager.asyncio.sleep", fake_sleep)
+    # attempts is applied by the caller; kept in the signature so every caller
+    # of this helper states the retry budget it exercises.
+    assert attempts >= 2
+    return slept
+
+
+class TestDirectUrlRetryAfter:
+    """A 408/429 must be retried after the delay its Retry-After asks for.
+
+    github.py has always honoured the header; the direct-URL path ignored it
+    and retried a throttled third-party mirror as fast as the backoff allowed,
+    which is how one shared index ends up blocking the run's egress.
+    """
+
+    def test_delta_seconds_retry_after_is_honoured(self, tmp_path, monkeypatch) -> None:
+        sm = _manager(tmp_path)
+        slept = _throttled_direct_client(monkeypatch, "12", attempts=2)
+
+        result = asyncio.run(
+            sm._fetch_direct_url("https://example.com/f.txt", attempts=2),
+        )
+        assert result == "recovered"
+        # The parsed 12s (plus bounded jitter) is used, not the 2s backoff.
+        assert len(slept) == 1
+        assert 12.0 <= slept[0] <= 12.0 * (1.0 + manager_module._RETRY_JITTER)
+
+    def test_http_date_retry_after_is_honoured(self, tmp_path, monkeypatch) -> None:
+        """The RFC 7231 date form is parsed, not treated as garbage."""
+        sm = _manager(tmp_path)
+        future = time.time() + 20
+        slept = _throttled_direct_client(
+            monkeypatch, formatdate(timeval=future, usegmt=False), attempts=2
+        )
+
+        result = asyncio.run(
+            sm._fetch_direct_url("https://example.com/f.txt", attempts=2),
+        )
+        assert result == "recovered"
+        assert 10 <= slept[0] <= 30
+
+    def test_malformed_retry_after_falls_back_to_backoff(
+        self, tmp_path, monkeypatch
+    ) -> None:
+        sm = _manager(tmp_path)
+        slept = _throttled_direct_client(monkeypatch, "soon", attempts=2)
+
+        result = asyncio.run(
+            sm._fetch_direct_url("https://example.com/f.txt", attempts=2),
+        )
+        assert result == "recovered"
+        # Plain exponential backoff (2s for the first retry) with jitter.
+        assert 2.0 <= slept[0] <= 2.0 * (1.0 + manager_module._RETRY_JITTER)
+
+    def test_hostile_retry_after_fails_fast(self, tmp_path, monkeypatch) -> None:
+        """>300s is refused instead of parking the whole job on a mirror."""
+        sm = _manager(tmp_path)
+        slept = _throttled_direct_client(monkeypatch, "3600", attempts=2)
+
+        with pytest.raises(GitHubRateLimitError, match="300s cap"):
+            asyncio.run(
+                sm._fetch_direct_url("https://example.com/f.txt", attempts=2),
+            )
+        # Fail fast means no backoff was ever slept on.
+        assert slept == []
+
+    def test_retry_after_delay_stays_capped(self, tmp_path, monkeypatch) -> None:
+        """A 120s ask is clamped to the shared 30s cap, never taken raw."""
+        sm = _manager(tmp_path)
+        slept = _throttled_direct_client(monkeypatch, "120", attempts=2)
+
+        result = asyncio.run(
+            sm._fetch_direct_url("https://example.com/f.txt", attempts=2),
+        )
+        assert result == "recovered"
+        assert 1.0 <= slept[0] <= 30.0 * (1.0 + manager_module._RETRY_JITTER)
+
+    def test_direct_url_attempts_are_capped(self, tmp_path, monkeypatch) -> None:
+        sm = _manager(tmp_path)
+        calls: list[str] = []
+
+        async def always_fail(_client, url, _headers):
+            calls.append(url)
+            raise httpx.ConnectError("always fails")
+
+        async def fake_sleep(_seconds):
+            return None
+
+        monkeypatch.setattr(SourceManager, "_get_validated", always_fail)
+        monkeypatch.setattr(manager_module.asyncio, "sleep", fake_sleep)
+
+        with pytest.raises(httpx.ConnectError, match="always fails"):
+            asyncio.run(
+                sm._fetch_direct_url("https://example.com/f.txt", attempts=1000)
+            )
+        assert len(calls) == 10
+
+    def test_status_without_retry_after_keeps_the_backoff(
+        self, tmp_path, monkeypatch
+    ) -> None:
+        """A 500 with no header still uses the plain exponential backoff."""
+        sm = _manager(tmp_path)
+        served = {"count": 0}
+        slept: list[float] = []
+
+        def handler(url):
+            served["count"] += 1
+            if served["count"] == 1:
+                return _FakeResponse(status_code=500)
+            return _FakeResponse(text="recovered")
+
+        _patch_url_guard(monkeypatch)
+        monkeypatch.setattr(
+            "src.sources.manager.httpx.AsyncClient",
+            _streaming_client(handler),
+        )
+
+        async def fake_sleep(seconds):
+            slept.append(seconds)
+
+        monkeypatch.setattr("src.sources.manager.asyncio.sleep", fake_sleep)
+
+        result = asyncio.run(
+            sm._fetch_direct_url("https://example.com/f.txt", attempts=2),
+        )
+        assert result == "recovered"
+        assert 2.0 <= slept[0] <= 2.0 * (1.0 + manager_module._RETRY_JITTER)
 
 
 # ===================================================================
@@ -1471,8 +2358,8 @@ class TestFetchDirectUrl:
 class TestFetchUrlList:
     def test_missing_url(self, tmp_path) -> None:
         sm = SourceManager(
-            sources_file=str(tmp_path / "missing.json"),
-            settings_file=str(tmp_path / "missing.yaml"),
+            sources_file=_empty_sources_file(tmp_path),
+            settings_file=_empty_settings_file(tmp_path),
         )
 
         result = asyncio.run(
@@ -1489,8 +2376,8 @@ class TestFetchUrlList:
     def test_duplicate_filenames_are_disambiguated(self, tmp_path, monkeypatch) -> None:
         """Two URLs sharing one basename (or a source-wide filename) survive."""
         sm = SourceManager(
-            sources_file=str(tmp_path / "missing.json"),
-            settings_file=str(tmp_path / "missing.yaml"),
+            sources_file=_empty_sources_file(tmp_path),
+            settings_file=_empty_settings_file(tmp_path),
         )
 
         async def fake_direct(url, **kw):
@@ -1534,8 +2421,8 @@ class TestFetchUrlList:
         import httpx as httpx_mod
 
         sm = SourceManager(
-            sources_file=str(tmp_path / "missing.json"),
-            settings_file=str(tmp_path / "missing.yaml"),
+            sources_file=_empty_sources_file(tmp_path),
+            settings_file=_empty_settings_file(tmp_path),
         )
 
         class _FakeResp:
@@ -1556,6 +2443,7 @@ class TestFetchUrlList:
             connect_urls = ("https://r.example/file.txt",)
             host_header = "r.example"
             extensions: dict[str, str] = {}
+            reuse_headers: dict[str, str] = {}
 
         async def fake_pin(url):
             return _FakePinned()
@@ -1571,8 +2459,8 @@ class TestFetchUrlList:
 
     def test_empty_index(self, tmp_path, monkeypatch) -> None:
         sm = SourceManager(
-            sources_file=str(tmp_path / "missing.json"),
-            settings_file=str(tmp_path / "missing.yaml"),
+            sources_file=_empty_sources_file(tmp_path),
+            settings_file=_empty_settings_file(tmp_path),
         )
 
         async def fake_direct(url, **kw):
@@ -1593,8 +2481,8 @@ class TestFetchUrlList:
 
     def test_no_valid_urls(self, tmp_path, monkeypatch) -> None:
         sm = SourceManager(
-            sources_file=str(tmp_path / "missing.json"),
-            settings_file=str(tmp_path / "missing.yaml"),
+            sources_file=_empty_sources_file(tmp_path),
+            settings_file=_empty_settings_file(tmp_path),
         )
 
         async def fake_direct(url, **kw):
@@ -1615,8 +2503,8 @@ class TestFetchUrlList:
 
     def test_successful_fetch(self, tmp_path, monkeypatch) -> None:
         sm = SourceManager(
-            sources_file=str(tmp_path / "missing.json"),
-            settings_file=str(tmp_path / "missing.yaml"),
+            sources_file=_empty_sources_file(tmp_path),
+            settings_file=_empty_settings_file(tmp_path),
         )
 
         index_text = "\n".join(
@@ -1657,8 +2545,8 @@ class TestFetchUrlList:
 
     def test_all_fetches_fail(self, tmp_path, monkeypatch) -> None:
         sm = SourceManager(
-            sources_file=str(tmp_path / "missing.json"),
-            settings_file=str(tmp_path / "missing.yaml"),
+            sources_file=_empty_sources_file(tmp_path),
+            settings_file=_empty_settings_file(tmp_path),
         )
 
         async def fake_direct(url, **kw):
@@ -1685,8 +2573,8 @@ class TestFetchUrlList:
         import datetime as datetime_module
 
         sm = SourceManager(
-            sources_file=str(tmp_path / "missing.json"),
-            settings_file=str(tmp_path / "missing.yaml"),
+            sources_file=_empty_sources_file(tmp_path),
+            settings_file=_empty_settings_file(tmp_path),
         )
 
         class _FrozenDatetime(datetime_module.datetime):
@@ -1724,8 +2612,8 @@ class TestFetchUrlList:
 
     def test_url_list_with_exception_in_fetch(self, tmp_path, monkeypatch) -> None:
         sm = SourceManager(
-            sources_file=str(tmp_path / "missing.json"),
-            settings_file=str(tmp_path / "missing.yaml"),
+            sources_file=_empty_sources_file(tmp_path),
+            settings_file=_empty_settings_file(tmp_path),
         )
 
         async def fake_direct(url, **kw):
@@ -1753,8 +2641,8 @@ class TestFetchUrlList:
 
     def test_deduplication(self, tmp_path, monkeypatch) -> None:
         sm = SourceManager(
-            sources_file=str(tmp_path / "missing.json"),
-            settings_file=str(tmp_path / "missing.yaml"),
+            sources_file=_empty_sources_file(tmp_path),
+            settings_file=_empty_settings_file(tmp_path),
         )
 
         async def fake_direct(url, **kw):
@@ -1788,8 +2676,8 @@ class TestFetchUrlList:
         """A loopback URL listed in an untrusted index is never requested."""
         caplog.set_level("WARNING")
         sm = SourceManager(
-            sources_file=str(tmp_path / "missing.json"),
-            settings_file=str(tmp_path / "missing.yaml"),
+            sources_file=_empty_sources_file(tmp_path),
+            settings_file=_empty_settings_file(tmp_path),
         )
         index = "\n".join(
             [
@@ -1833,8 +2721,8 @@ class TestFetchUrlList:
         replace(",", " ") truncated "…/list?alpn=h3,h2" and silently fetched
         the wrong address."""
         sm = SourceManager(
-            sources_file=str(tmp_path / "missing.json"),
-            settings_file=str(tmp_path / "missing.yaml"),
+            sources_file=_empty_sources_file(tmp_path),
+            settings_file=_empty_settings_file(tmp_path),
         )
         index = "\n".join(
             [
@@ -1873,6 +2761,239 @@ class TestFetchUrlList:
             f"https://{PUBLIC_IP}/list?alpn=h3,h2",
             f"https://{PUBLIC_IP}/path,with,commas.txt",
         ]
+
+    def test_url_list_parses_every_url_on_a_line(self, tmp_path, monkeypatch) -> None:
+        """A line can hold several URLs; the old ``break`` kept only the first.
+
+        The comma splitter exists precisely for "a.txt,b.txt", and it was dead
+        code: the inner loop stopped at the first valid candidate, so the
+        second URL — and every listed URL after a label on the same line — was
+        silently dropped.
+        """
+        sm = SourceManager(
+            sources_file=_empty_sources_file(tmp_path),
+            settings_file=_empty_settings_file(tmp_path),
+        )
+        index = "\n".join(
+            [
+                "https://example.com/a.txt,https://example.com/b.txt",
+                "URL: https://example.com/c.txt https://example.com/d.txt",
+                "https://example.com/e.txt ,https://example.com/f.txt",
+                "https://example.com/g.txt,",
+            ]
+        )
+        requested: list[str] = []
+
+        def handler(url):
+            if url.endswith("index.txt"):
+                return _FakeResponse(text=index)
+            return _FakeResponse(text="vless://ok")
+
+        _patch_url_guard(monkeypatch, blocked=set())
+        monkeypatch.setattr(
+            "src.sources.manager.httpx.AsyncClient",
+            _streaming_client(handler, requested),
+        )
+
+        result = asyncio.run(
+            sm._fetch_url_list(
+                {"name": "index", "url": "https://example.com/index.txt"},
+                "index",
+                DEFAULT_LIST_TYPE,
+                None,
+            )
+        )
+        assert result.ok is True
+        # All seven listed URLs, and the trailing comma never joined a path.
+        assert sorted(name for name, _ in result.files) == [
+            "a.txt",
+            "b.txt",
+            "c.txt",
+            "d.txt",
+            "e.txt",
+            "f.txt",
+            "g.txt",
+        ]
+        assert f"https://{PUBLIC_IP}/g.txt" in requested
+        assert not any(url.endswith(",") for url in requested)
+
+    def test_trailing_comma_is_trimmed_but_inner_commas_survive(
+        self, tmp_path, monkeypatch
+    ) -> None:
+        """Separators are trimmed at the ends only."""
+        assert (
+            manager_module._trim_url_candidate("https://example.com/a.txt,")
+            == "https://example.com/a.txt"
+        )
+        assert (
+            manager_module._trim_url_candidate(",https://example.com/a.txt;")
+            == "https://example.com/a.txt"
+        )
+        assert (
+            manager_module._trim_url_candidate("  https://example.com/list?a=1,2  ")
+            == "https://example.com/list?a=1,2"
+        )
+        assert (
+            manager_module._trim_url_candidate("https://example.com/p,q.txt")
+            == "https://example.com/p,q.txt"
+        )
+        assert manager_module._trim_url_candidate(" , ") == ""
+
+
+class TestUrlListBudgetStopsDownloads:
+    """A rejected charge must stop the download loop, not just the file.
+
+    ``SourceBudget.charge`` is all-or-nothing, so a rejection leaves every
+    counter untouched. Nothing then told the fetch loop to stop: with the
+    shipped defaults (max_files_per_source=200, MAX_DOWNLOAD_BYTES=12 MiB) a
+    single index kept pulling 12 MiB bodies that were all discarded — ~2.4 GB
+    of third-party traffic for a source that retained nothing.
+    """
+
+    def test_rejected_listed_content_stops_the_remaining_downloads(
+        self, tmp_path, monkeypatch
+    ) -> None:
+        index = "\n".join(f"https://example.com/{i}.txt" for i in range(50))
+        body = "x" * 40
+        sm = SourceManager(
+            sources_file=_empty_sources_file(tmp_path),
+            settings_file=_budget_settings_file(tmp_path),
+        )
+        # Room for the index, one listed body and one spare byte: the SECOND
+        # body does not fit, so exhaust() — not the ceiling — stops the loop.
+        sm.settings = {"sources": {"max_bytes_per_source": len(index) + len(body) + 1}}
+        fetched: list[str] = []
+
+        async def fake_direct(url, **_kwargs):
+            url = str(url)
+            if url.endswith("index.txt"):
+                return index
+            fetched.append(url)
+            return body
+
+        monkeypatch.setattr(sm, "_fetch_direct_url", fake_direct)
+        result = asyncio.run(
+            sm._fetch_url_list(
+                {
+                    "name": "listed",
+                    "url": "https://example.com/index.txt",
+                    "max_concurrent_urls": 1,
+                },
+                "listed",
+                DEFAULT_LIST_TYPE,
+                None,
+            )
+        )
+
+        # The second body is rejected, and the 48 URLs after it are never
+        # requested at all — the rejection spends the budget.
+        assert len(fetched) == 2
+        assert result.error is None
+        assert result.files == [("0.txt", body)]
+        # Only what was actually retained is charged — and the run budget is
+        # untouched, so later sources keep their own budget.
+        assert sm._run_budget.files_used == 2
+        assert sm._run_budget.bytes_used == len(index) + len(body)
+
+    def test_earlier_source_exhaustion_does_not_stop_later_sources(
+        self, tmp_path, monkeypatch
+    ) -> None:
+        """The documented isolation survives: exhaust() spends only the source.
+
+        One source blowing its ceiling must not end the run for the sources
+        fetched after it, so the per-source budget is spent while the shared
+        run budget keeps the headroom the next source needs.
+        """
+        sources_file = tmp_path / "sources.json"
+        sources_file.write_text(
+            json.dumps(
+                {
+                    "sources": [
+                        {
+                            "name": "greedy",
+                            "type": "url-list",
+                            "url": "https://example.com/index.txt",
+                            "enabled": True,
+                        },
+                        {
+                            "name": "after",
+                            "type": "url",
+                            "url": "https://example.com/after.txt",
+                            "enabled": True,
+                        },
+                    ]
+                }
+            ),
+            encoding="utf-8",
+        )
+        sm = SourceManager(
+            sources_file=str(sources_file),
+            settings_file=_budget_settings_file(
+                tmp_path,
+                max_bytes_per_source=200,
+                max_bytes_per_run=10_000,
+                max_files_per_source=100,
+            ),
+        )
+
+        async def fake_direct(url, **_kwargs):
+            url = str(url)
+            if url.endswith("index.txt"):
+                return "\n".join(f"https://example.com/{i}.txt" for i in range(50))
+            if url.endswith("after.txt"):
+                return "vless://after"
+            return "x" * 100
+
+        monkeypatch.setattr(sm, "_fetch_direct_url", fake_direct)
+        results = asyncio.run(sm.fetch_all())
+
+        assert [result.source_name for result in results] == ["greedy", "after"]
+        # The second source still fetched and retained its content.
+        assert results[1].ok is True
+        assert results[1].files == [("after.txt", "vless://after")]
+
+    def test_exhausted_file_budget_stops_scheduling(
+        self, tmp_path, monkeypatch
+    ) -> None:
+        """No URL is fetched once the file ceiling is reached."""
+        sm = SourceManager(
+            sources_file=_empty_sources_file(tmp_path),
+            settings_file=_budget_settings_file(
+                tmp_path,
+                # Index + two listed files is the whole budget.
+                max_files_per_source=3,
+                max_files_per_run=100,
+            ),
+        )
+        index = "\n".join(f"https://example.com/{i}.txt" for i in range(40))
+        fetched: list[str] = []
+
+        async def fake_direct(url, **_kwargs):
+            url = str(url)
+            if url.endswith("index.txt"):
+                return index
+            fetched.append(url)
+            return "x"
+
+        monkeypatch.setattr(sm, "_fetch_direct_url", fake_direct)
+        result = asyncio.run(
+            sm._fetch_url_list(
+                {
+                    "name": "listed",
+                    "url": "https://example.com/index.txt",
+                    "max_concurrent_urls": 1,
+                },
+                "listed",
+                DEFAULT_LIST_TYPE,
+                None,
+            )
+        )
+
+        # Index consumed one file slot, so only two listed URLs were fetched
+        # and the 38 remaining ones were never even requested.
+        assert len(fetched) == 2
+        assert result.ok is True
+        assert sm._run_budget.files_used == 3
 
 
 # ===================================================================
@@ -1915,6 +3036,68 @@ class TestSourceDefaultCountry:
         # A 2-letter string that is not a supported ISO code is also rejected:
         # stamping it onto Config.country would leak into location files.
         assert SourceManager._source_default_country({"default_country": "XX"}) is None
+
+    def test_error_branch_keeps_the_declared_default_country(
+        self, tmp_path, monkeypatch
+    ) -> None:
+        """A failing fetch still reports the hint its source declared.
+
+        The parse stage reads ``default_country`` off the result, so dropping
+        it in the exception branch turned "this source failed" into "this
+        source has no country" for the one path where the operator most wants
+        to know which source it was.
+        """
+        sm = SourceManager(
+            sources_file=_empty_sources_file(tmp_path),
+            settings_file=_budget_settings_file(tmp_path),
+        )
+
+        async def _boom(*_args: object, **_kwargs: object) -> str:
+            raise RuntimeError("upstream is down")
+
+        monkeypatch.setattr(sm, "_github", type("GH", (), {"fetch_file": _boom})())
+        result = asyncio.run(
+            sm.fetch_source(
+                {
+                    "name": "declared",
+                    "type": "subscription",
+                    "owner": "o",
+                    "repo": "r",
+                    "path": "sub.txt",
+                    "default_country": "de",
+                },
+            ),
+        )
+        assert result.ok is False
+        assert result.error is not None
+        assert result.default_country == "DE"
+
+    def test_error_branch_before_the_hint_is_read_still_builds(
+        self, tmp_path, monkeypatch
+    ) -> None:
+        """A failure while resolving the hint must not raise ``NameError``."""
+        sm = SourceManager(
+            sources_file=_empty_sources_file(tmp_path),
+            settings_file=_budget_settings_file(tmp_path),
+        )
+        monkeypatch.setattr(
+            sm,
+            "_source_default_country",
+            staticmethod(lambda _source: 1 / 0),
+        )
+        result = asyncio.run(
+            sm.fetch_source(
+                {
+                    "name": "bad-hint",
+                    "type": "subscription",
+                    "owner": "o",
+                    "repo": "r",
+                    "path": "sub.txt",
+                },
+            ),
+        )
+        assert result.ok is False
+        assert result.default_country is None
 
 
 # ===================================================================
@@ -2030,21 +3213,24 @@ class TestFilterFiles:
 class TestLifecycle:
     def test_aclose(self, tmp_path) -> None:
         sm = SourceManager(
-            sources_file=str(tmp_path / "missing.json"),
-            settings_file=str(tmp_path / "missing.yaml"),
+            sources_file=_empty_sources_file(tmp_path),
+            settings_file=_empty_settings_file(tmp_path),
         )
         # Should not crash
         asyncio.run(sm.aclose())
 
     def test_async_context_manager(self, tmp_path) -> None:
-        async def test():
+        # Named `_body`, not `test`: pytest never collects a nested function, so
+        # a helper called `test` here reads like a test that is silently not
+        # running.
+        async def _body() -> None:
             async with SourceManager(
-                sources_file=str(tmp_path / "missing.json"),
-                settings_file=str(tmp_path / "missing.yaml"),
+                sources_file=_empty_sources_file(tmp_path),
+                settings_file=_empty_settings_file(tmp_path),
             ) as sm:
                 assert sm is not None
 
-        asyncio.run(test())
+        asyncio.run(_body())
 
 
 # ===================================================================
@@ -2054,8 +3240,8 @@ class TestLifecycle:
 
 def _manager(tmp_path) -> SourceManager:
     return SourceManager(
-        sources_file=str(tmp_path / "missing.json"),
-        settings_file=str(tmp_path / "missing.yaml"),
+        sources_file=_empty_sources_file(tmp_path),
+        settings_file=_empty_settings_file(tmp_path),
     )
 
 
@@ -2447,32 +3633,102 @@ class TestPerSourceFetchOptions:
             ("https://example.com/sub.txt", {"timeout": 7.5, "attempts": 1}),
         ]
 
-    def test_bad_override_values_fall_back_to_the_defaults(
-        self, tmp_path, monkeypatch
-    ) -> None:
+    def test_bad_override_values_fail_fast(self, tmp_path, monkeypatch) -> None:
         sm = _manager(tmp_path)
         calls = self._record(sm, monkeypatch)
 
-        asyncio.run(
-            sm.fetch_source(
-                {
-                    "name": "direct",
-                    "type": "url",
-                    "url": "https://example.com/sub.txt",
-                    "timeout": "soon",
-                    "attempts": True,
-                }
+        with pytest.raises(SourceConfigError, match=r"source\.(timeout|attempts)"):
+            asyncio.run(
+                sm.fetch_source(
+                    {
+                        "name": "direct",
+                        "type": "url",
+                        "url": "https://example.com/sub.txt",
+                        "timeout": "soon",
+                        "attempts": True,
+                    }
+                )
             )
+        assert calls == []
+
+
+class TestManualPinningForbidsConnectionReuse:
+    """A manually pinned fetch must not ride another host's TLS session.
+
+    ``_PinnedTarget`` rewrites the URL origin to the validated address, which is
+    what httpcore keys its connection pool on. ``sni_hostname`` steers the
+    handshake but is not part of that key, so without an explicit close the
+    second of two hostnames sharing one address is answered over the first one's
+    verified session — its certificate is never checked against its own name.
+    ``PinnedAsyncTransport`` decides this in ``pinned_reuse_headers``; this is
+    the manual path asking the same question and getting the same answer.
+    """
+
+    async def test_hostname_target_forbids_reuse(self, monkeypatch) -> None:
+        async def resolve(host: str, **_kwargs) -> list[str]:
+            return ["93.184.216.34"]
+
+        monkeypatch.setattr("src.sources.manager.resolve_global_ips", resolve)
+        pinned = await SourceManager._pin_public_target("https://a.example/f.txt")
+        assert pinned.reuse_headers == {"Connection": "close"}
+        assert pinned.extensions == {"sni_hostname": "a.example"}
+        assert pinned.host_header == "a.example"
+
+    async def test_ip_literal_target_keeps_the_pool(self, monkeypatch) -> None:
+        async def resolve(_host: str, **_kwargs) -> list[str]:
+            return ["93.184.216.34"]
+
+        monkeypatch.setattr("src.sources.manager.resolve_global_ips", resolve)
+        pinned = await SourceManager._pin_public_target("https://93.184.216.34/f.txt")
+        assert pinned.reuse_headers == {}
+
+    async def test_the_hop_sends_the_close_and_keeps_host_and_sni(
+        self, monkeypatch
+    ) -> None:
+        seen: list[dict[str, object]] = []
+
+        class _Response:
+            status_code = 200
+            headers: dict[str, str] = {}
+            encoding = "utf-8"
+            content = b"body"
+
+            def raise_for_status(self) -> None:
+                return None
+
+            async def aiter_bytes(self, chunk_size: int = 0):
+                yield self.content
+
+        class _Stream:
+            async def __aenter__(self) -> _Response:
+                return _Response()
+
+            async def __aexit__(self, *_exc: object) -> None:
+                return None
+
+        class _Client:
+            def stream(self, _method, url, **kwargs):
+                seen.append({"url": url, **kwargs})
+                return _Stream()
+
+        async def resolve(_host: str, **_kwargs) -> list[str]:
+            return ["93.184.216.34"]
+
+        monkeypatch.setattr("src.sources.manager.resolve_global_ips", resolve)
+        location, body = await SourceManager._stream_hop(
+            _Client(),  # type: ignore[arg-type]
+            await SourceManager._pin_public_target("https://a.example/f.txt"),
+            {"User-Agent": "probe"},
+            logical_url="https://a.example/f.txt",
         )
-        assert calls == [
-            (
-                "https://example.com/sub.txt",
-                {
-                    "timeout": manager_module.DEFAULT_FETCH_TIMEOUT,
-                    "attempts": manager_module.DEFAULT_FETCH_ATTEMPTS,
-                },
-            ),
-        ]
+        assert location is None
+        assert body == "body"
+        assert seen[0]["headers"] == {
+            "User-Agent": "probe",
+            "Connection": "close",
+            "Host": "a.example",
+        }
+        assert seen[0]["extensions"] == {"sni_hostname": "a.example"}
 
 
 class TestTransientResolverRetry:
@@ -2516,3 +3772,683 @@ class TestTransientResolverRetry:
         with pytest.raises(ValueError, match="non-public"):
             await sm._pin_public_target(url)
         assert calls == ["internal.example"]
+
+
+class TestStrictSourceValidation:
+    def test_string_and_boolean_fields_fail_closed(self) -> None:
+        with pytest.raises(SourceConfigError, match="expected string"):
+            validate_source_definition({"name": 1}, require_runtime=False)
+        with pytest.raises(SourceConfigError, match="must not be empty"):
+            validate_source_definition({"name": " "}, require_runtime=False)
+        with pytest.raises(SourceConfigError, match="expected boolean"):
+            validate_source_definition({"enabled": "maybe"}, require_runtime=False)
+
+    def test_url_and_list_type_fields_fail_closed(self) -> None:
+        with pytest.raises(SourceConfigError, match="absolute HTTP/HTTPS"):
+            validate_source_definition(
+                {"url": "ftp://example.com/a.txt"}, require_runtime=False
+            )
+        with pytest.raises(SourceConfigError, match="invalid port"):
+            validate_source_definition(
+                {"url": "https://example.com:bad/a.txt"}, require_runtime=False
+            )
+        with pytest.raises(SourceConfigError, match="non-empty list_type"):
+            validate_source_definition({"list_type": 1}, require_runtime=False)
+        with pytest.raises(SourceConfigError, match="expected list"):
+            validate_source_definition(
+                {"include_files": "a.txt"}, require_runtime=False
+            )
+
+    def test_disabled_metadata_is_structurally_checked(self) -> None:
+        with pytest.raises(SourceConfigError, match="expected mapping"):
+            validate_source_definition({"disabled": []}, require_runtime=False)
+        with pytest.raises(SourceConfigError, match="unknown disabled key"):
+            validate_source_definition(
+                {"disabled": {"unknown": True}}, require_runtime=False
+            )
+        with pytest.raises(SourceConfigError, match=r"disabled\.at"):
+            validate_source_definition({"disabled": {"at": 1}}, require_runtime=False)
+        with pytest.raises(SourceConfigError, match=r"disabled\.reason"):
+            validate_source_definition(
+                {"disabled": {"reason": " "}}, require_runtime=False
+            )
+        with pytest.raises(SourceConfigError, match=r"disabled\.auto"):
+            validate_source_definition(
+                {"disabled": {"auto": "sometimes"}}, require_runtime=False
+            )
+
+    def test_runtime_requirements_are_not_implicit(self) -> None:
+        with pytest.raises(SourceConfigError, match="type.*required"):
+            validate_source_definition({"name": "x"}, require_runtime=True)
+        with pytest.raises(SourceConfigError, match="unknown source type"):
+            validate_source_definition(
+                {"name": "x", "type": "ftp"}, require_runtime=True
+            )
+        with pytest.raises(SourceConfigError, match=r"\.url.*required"):
+            validate_source_definition(
+                {"name": "x", "type": "url"}, require_runtime=True
+            )
+        with pytest.raises(SourceConfigError, match="absolute HTTP/HTTPS"):
+            validate_source_definition(
+                {"name": "x", "type": "subscription", "url": "ftp://example.com/a"},
+                require_runtime=True,
+            )
+        with pytest.raises(SourceConfigError, match="owner.*required"):
+            validate_source_definition(
+                {"name": "x", "type": "raw", "repo": "r"}, require_runtime=True
+            )
+        with pytest.raises(SourceConfigError, match="path.*required for raw"):
+            validate_source_definition(
+                {"name": "x", "type": "raw", "owner": "o", "repo": "r"},
+                require_runtime=True,
+            )
+        with pytest.raises(SourceConfigError, match="path.*required for subscription"):
+            validate_source_definition(
+                {"name": "x", "type": "subscription", "owner": "o", "repo": "r"},
+                require_runtime=True,
+            )
+
+    def test_document_shape_and_duplicate_list_type_fail(self) -> None:
+        with pytest.raises(SourceConfigError, match="root must be an object"):
+            validate_sources_document([])
+        with pytest.raises(SourceConfigError, match="unknown root field"):
+            validate_sources_document({"sources": [], "extra": True})
+        with pytest.raises(SourceConfigError, match="missing required root field"):
+            validate_sources_document({})
+        with pytest.raises(SourceConfigError, match="expected list"):
+            validate_sources_document({"sources": {}})
+        with pytest.raises(SourceConfigError, match="conflicting list_type"):
+            validate_sources_document(
+                {
+                    "sources": [
+                        {
+                            "name": "x",
+                            "type": "url",
+                            "url": "https://example.com/a",
+                            "list_type": "blacklist",
+                            "group": "whitelist",
+                        }
+                    ]
+                }
+            )
+        # Same value across keys is consistent, not a conflict.
+        docs = validate_sources_document(
+            {
+                "sources": [
+                    {
+                        "name": "x",
+                        "type": "url",
+                        "url": "https://example.com/a",
+                        "list_type": "blacklist",
+                        "group": "BLACKLIST",
+                    }
+                ]
+            }
+        )
+        assert docs[0]["name"] == "x"
+
+
+class TestManagerConfigBoundaries:
+    def test_directory_config_paths_are_rejected(self, tmp_path) -> None:
+        settings = tmp_path / "settings.yaml"
+        settings.write_text("sources:\n  max_concurrent_fetches: 1\n", encoding="utf-8")
+        sources_dir = tmp_path / "sources.json"
+        sources_dir.mkdir()
+        with pytest.raises(ValueError, match="Sources path is not a file"):
+            SourceManager(sources_file=sources_dir, settings_file=settings)
+
+        sources = tmp_path / "valid-sources.json"
+        sources.write_text('{"sources": []}', encoding="utf-8")
+        settings_dir = tmp_path / "settings-dir"
+        settings_dir.mkdir()
+        with pytest.raises(ValueError, match="Settings path is not a file"):
+            SourceManager(sources_file=sources, settings_file=settings_dir)
+
+    def test_resolve_config_path_errors_are_wrapped(
+        self, tmp_path, monkeypatch
+    ) -> None:
+        def broken_resolve(*args, **kwargs):
+            raise OSError("path service failed")
+
+        monkeypatch.setattr(manager_module, "resolve_project_path", broken_resolve)
+        with pytest.raises(SourceConfigError, match="sources_file is invalid"):
+            SourceManager(
+                sources_file=str(tmp_path / "sources.json"),
+                settings_file=str(tmp_path / "settings.yaml"),
+            )
+
+    def test_settings_sources_must_be_mapping(self, tmp_path) -> None:
+        sm = _manager(tmp_path)
+        sm.settings["sources"] = []
+        with pytest.raises(
+            SourceConfigError, match="settings.sources must be a mapping"
+        ):
+            sm._settings_sources()
+
+    def test_invalid_concurrency_falls_back_to_ten(self, tmp_path, monkeypatch) -> None:
+        monkeypatch.setattr(
+            SourceManager,
+            "_load_settings",
+            lambda self: {"sources": {"max_concurrent_fetches": "bad"}},
+        )
+        monkeypatch.setattr(SourceManager, "_load_sources", lambda self: [])
+        sm = SourceManager(
+            sources_file=str(tmp_path / "sources.json"),
+            settings_file=str(tmp_path / "settings.yaml"),
+        )
+        assert sm._semaphore._value == 10
+
+    def test_global_budget_stops_raw_source_before_github_call(self, tmp_path) -> None:
+        sm = _manager(tmp_path)
+        sm._run_budget.files_used = sm._run_budget.max_files or 0
+        result = asyncio.run(
+            sm.fetch_source(
+                {
+                    "name": "raw",
+                    "type": "raw",
+                    "owner": "o",
+                    "repo": "r",
+                    "path": "dir",
+                }
+            )
+        )
+        assert result.ok is False
+        assert "fetch budget" in (result.error or "")
+
+
+class TestManagerFetchErrors:
+    def test_url_list_index_budget_failure(self, tmp_path, monkeypatch) -> None:
+        sm = SourceManager(
+            sources_file=_empty_sources_file(tmp_path),
+            settings_file=_budget_settings_file(tmp_path, max_bytes_per_source=1),
+        )
+
+        async def fake_direct(url, **kwargs):
+            return "too-large-index"
+
+        monkeypatch.setattr(sm, "_fetch_direct_url", fake_direct)
+        result = asyncio.run(
+            sm._fetch_url_list(
+                {"name": "index", "url": "https://example.com/index.txt"},
+                "index",
+                DEFAULT_LIST_TYPE,
+                None,
+            )
+        )
+        assert result.ok is False
+        assert "fetch budget" in (result.error or "")
+
+    def test_url_list_exhaustion_after_index(self, tmp_path, monkeypatch) -> None:
+        sm = SourceManager(
+            sources_file=_empty_sources_file(tmp_path),
+            settings_file=_budget_settings_file(tmp_path, max_bytes_per_source=4),
+        )
+
+        async def fake_direct(url, **kwargs):
+            return "1234"
+
+        monkeypatch.setattr(sm, "_fetch_direct_url", fake_direct)
+        result = asyncio.run(
+            sm._fetch_url_list(
+                {"name": "index", "url": "https://example.com/index.txt"},
+                "index",
+                DEFAULT_LIST_TYPE,
+                None,
+            )
+        )
+        assert result.ok is False
+        assert "fetch budget" in (result.error or "")
+
+    def test_url_list_rejects_content_after_charge_failure(
+        self, tmp_path, monkeypatch, caplog
+    ) -> None:
+        caplog.set_level("WARNING", logger="src.sources.manager")
+        sm = SourceManager(
+            sources_file=_empty_sources_file(tmp_path),
+            settings_file=_budget_settings_file(tmp_path, max_bytes_per_source=20),
+        )
+
+        async def fake_direct(url, **kwargs):
+            if str(url).endswith("index.txt"):
+                return "https://a"
+            return "x" * 20
+
+        monkeypatch.setattr(sm, "_fetch_direct_url", fake_direct)
+        result = asyncio.run(
+            sm._fetch_url_list(
+                {"name": "index", "url": "https://example.com/index.txt"},
+                "index",
+                DEFAULT_LIST_TYPE,
+                None,
+            )
+        )
+        assert result.ok is False
+        assert "after the fetch budget" in caplog.text
+
+    def test_shared_client_retries_transport_errors(
+        self, tmp_path, monkeypatch
+    ) -> None:
+        sm = _manager(tmp_path)
+        calls: list[str] = []
+
+        async def fake_validated(client, url, headers):
+            calls.append(url)
+            if len(calls) == 1:
+                raise httpx.ConnectError("temporary")
+            return "recovered"
+
+        async def fake_sleep(seconds):
+            return None
+
+        monkeypatch.setattr(
+            SourceManager, "_get_validated", staticmethod(fake_validated)
+        )
+        monkeypatch.setattr(manager_module.asyncio, "sleep", fake_sleep)
+        result = asyncio.run(
+            sm._fetch_direct_url(
+                "https://example.com/file.txt",
+                attempts=2,
+                client=mock.MagicMock(),
+            )
+        )
+        assert result == "recovered"
+        assert len(calls) == 2
+
+    def test_url_list_source_validation_runs_before_fetch(self, tmp_path) -> None:
+        sm = _manager(tmp_path)
+        with pytest.raises(SourceConfigError, match="unknown field"):
+            asyncio.run(
+                sm.fetch_source(
+                    {
+                        "name": "bad",
+                        "type": "url",
+                        "url": "https://example.com/a",
+                        "mystery": True,
+                    }
+                )
+            )
+
+
+class TestSourceBudgetBoundaries:
+    def test_negative_limits_and_usage_are_rejected(self) -> None:
+        with pytest.raises(ValueError, match="max_bytes"):
+            SourceBudget(max_bytes=-1)
+        with pytest.raises(ValueError, match="max_links"):
+            SourceBudget(max_links=-1)
+        with pytest.raises(ValueError, match="budget usage"):
+            SourceBudget(bytes_used=-1)
+        with pytest.raises(ValueError, match="budget usage"):
+            SourceBudget(links_used=-1)
+        with pytest.raises(ValueError, match="budget usage"):
+            SourceBudget(files_used=-1)
+
+    def test_charge_helpers_update_each_counter(self) -> None:
+        budget = SourceBudget(max_bytes=3, max_links=2, max_files=2)
+        assert budget.charge_bytes(1) is True
+        assert budget.charge_links(1) is True
+        assert budget.charge_files(1) is True
+        assert budget.remaining_values == (2, 1, 1)
+        assert budget.exhausted is False
+        with pytest.raises(ValueError, match="charge must be non-negative"):
+            budget.charge(byte_count=-1)
+
+    def test_global_budget_boundary_is_atomic(self) -> None:
+        run_budget = SourceBudget(max_bytes=4, max_links=1, max_files=1)
+        source_budget = SourceBudget(
+            max_bytes=10,
+            max_links=10,
+            max_files=10,
+            global_budget=run_budget,
+        )
+        assert source_budget.charge(byte_count=4, link_count=1, file_count=1)
+        assert source_budget.exhausted is True
+        assert run_budget.bytes_used == 4
+        assert source_budget.charge(byte_count=1, link_count=1, file_count=1) is False
+        assert run_budget.links_used == 1
+        assert run_budget.files_used == 1
+
+    def test_exhaust_spends_only_the_source_budget(self) -> None:
+        """A rejected charge must become a visible stop for this source.
+
+        Nothing is charged when a charge does not fit, so the fetch loop had no
+        way to notice. exhaust() records it — while leaving the shared run
+        budget alone, because one source hitting its ceiling must never end the
+        run for the sources fetched after it.
+        """
+        run_budget = SourceBudget(max_bytes=100, max_links=100, max_files=100)
+        source_budget = SourceBudget(
+            max_bytes=10,
+            max_links=5,
+            max_files=2,
+            global_budget=run_budget,
+        )
+        assert source_budget.charge(byte_count=3, link_count=1) is True
+        source_budget.exhaust()
+        assert source_budget.exhausted is True
+        assert source_budget.remaining_values == (0, 0, 0)
+        assert source_budget.charge(byte_count=1) is False
+        # The run budget is untouched, so the next source still has room.
+        assert run_budget.remaining_values == (97, 99, 100)
+        assert run_budget.exhausted is False
+
+    def test_exhaust_leaves_unbounded_dimensions_alone(self) -> None:
+        """An unlimited dimension must not be pinned to a made-up zero."""
+        run_budget = SourceBudget(max_bytes=100)
+        source_budget = SourceBudget(max_bytes=10, global_budget=run_budget)
+        source_budget.exhaust()
+        assert source_budget.exhausted is True
+        assert source_budget.remaining_links is None
+        assert source_budget.remaining_files is None
+        assert run_budget.remaining_values == (100, None, None)
+
+
+class TestDnsTimeoutEdges:
+    @pytest.mark.parametrize("timeout", ["bad", math.nan, math.inf, 0, -1])
+    async def test_invalid_timeout_returns_none_without_dns(self, timeout) -> None:
+        assert (
+            await net_module.resolve_host_addresses("example.test", timeout=timeout)
+            is None
+        )
+
+    async def test_timeout_includes_slow_slot_acquisition(self, monkeypatch) -> None:
+        class _SlowSlots:
+            def __init__(self) -> None:
+                self.released = 0
+
+            def acquire(self) -> bool:
+                time.sleep(0.03)
+                return True
+
+            def release(self) -> None:
+                self.released += 1
+
+        slots = _SlowSlots()
+        monkeypatch.setattr(net_module, "_lookup_slots", slots)
+        assert (
+            await net_module.resolve_host_addresses("example.test", timeout=0.01)
+            is None
+        )
+        assert slots.released == 1
+
+    async def test_timeout_after_lookup_completion_is_none(self, monkeypatch) -> None:
+        def completed_lookup(host: str) -> Future[list[tuple[object, ...]]]:
+            future: Future[list[tuple[object, ...]]] = Future()
+            future.set_result([(4, 1, 6, "", ("93.184.216.34", 0))])
+            return future
+
+        async def delayed_wrap(_future):
+            await asyncio.sleep(0.03)
+            return [(4, 1, 6, "", ("93.184.216.34", 0))]
+
+        monkeypatch.setattr(net_module, "_start_lookup", completed_lookup)
+        monkeypatch.setattr(net_module.asyncio, "wrap_future", delayed_wrap)
+        assert (
+            await net_module.resolve_host_addresses("example.test", timeout=0.01)
+            is None
+        )
+
+    async def test_deadline_after_slot_acquisition_is_checked(
+        self, monkeypatch
+    ) -> None:
+        class _Clock:
+            def __init__(self) -> None:
+                self.calls = 0
+
+            def time(self) -> float:
+                # 1: the deadline, 2: the check right after the slot is taken.
+                self.calls += 1
+                return {1: 0.0, 2: 1.5}.get(self.calls, 1.5)
+
+        class _NoTimeout:
+            async def __aenter__(self):
+                return self
+
+            async def __aexit__(self, *_args):
+                return False
+
+        class _RecordingSlots:
+            def __init__(self) -> None:
+                self.released = 0
+
+            def acquire(self) -> bool:
+                return True
+
+            def release(self) -> None:
+                self.released += 1
+
+        slots = _RecordingSlots()
+        clock = _Clock()
+        monkeypatch.setattr(net_module, "_lookup_slots", slots)
+        monkeypatch.setattr(net_module.asyncio, "get_running_loop", lambda: clock)
+        monkeypatch.setattr(
+            net_module.asyncio, "timeout", lambda _seconds: _NoTimeout()
+        )
+        # No resolver thread may be started: the deadline is already gone, and
+        # the slot it took has to go back.
+        monkeypatch.setattr(
+            net_module,
+            "_start_lookup",
+            lambda _host: pytest.fail("deadline must be checked before DNS starts"),
+        )
+        assert (
+            await net_module.resolve_host_addresses("example.test", timeout=1) is None
+        )
+        assert clock.calls >= 2
+        assert slots.released == 1
+
+    async def test_deadline_after_resolver_future_is_checked(self, monkeypatch) -> None:
+        class _Clock:
+            def __init__(self) -> None:
+                self.calls = 0
+
+            def time(self) -> float:
+                # 1: the deadline, 2: the check after the slot, 3: the check
+                # after the resolver answered.
+                self.calls += 1
+                return {1: 0.0, 2: 0.2, 3: 2.0}.get(self.calls, 2.0)
+
+        class _NoTimeout:
+            async def __aenter__(self):
+                return self
+
+            async def __aexit__(self, *_args):
+                return False
+
+        infos = [(4, 1, 6, "", ("93.184.216.34", 0))]
+
+        def completed_lookup(_host: str) -> Future[list[tuple[object, ...]]]:
+            future: Future[list[tuple[object, ...]]] = Future()
+            future.set_result(infos)
+            return future
+
+        async def immediate_wrap(_future):
+            return infos
+
+        clock = _Clock()
+        monkeypatch.setattr(net_module, "_start_lookup", completed_lookup)
+        monkeypatch.setattr(net_module.asyncio, "get_running_loop", lambda: clock)
+        monkeypatch.setattr(
+            net_module.asyncio, "wrap_future", lambda _future: immediate_wrap(None)
+        )
+        monkeypatch.setattr(
+            net_module.asyncio, "timeout", lambda _seconds: _NoTimeout()
+        )
+        assert (
+            await net_module.resolve_host_addresses("example.test", timeout=1) is None
+        )
+        assert clock.calls >= 3
+
+
+class TestAuditFixesManagerHardening:
+    def test_same_list_type_across_keys_is_allowed(self, tmp_path) -> None:
+        validated = validate_source_definition(
+            {
+                "name": "x",
+                "type": "url",
+                "url": "https://example.com/a.txt",
+                "list_type": "blacklist",
+                "group": "black",
+            },
+            require_runtime=False,
+        )
+        assert validated["name"] == "x"
+        with pytest.raises(SourceConfigError, match="conflicting"):
+            validate_source_definition(
+                {
+                    "name": "x",
+                    "type": "url",
+                    "url": "https://example.com/a.txt",
+                    "list_type": "blacklist",
+                    "group": "whitelist",
+                },
+                require_runtime=False,
+            )
+
+    def test_filename_fallback_is_sanitized(self, tmp_path, monkeypatch) -> None:
+        sm = SourceManager(
+            sources_file=_empty_sources_file(tmp_path),
+            settings_file=_empty_settings_file(tmp_path),
+        )
+
+        async def fake_direct(url, **kw):
+            return "data"
+
+        monkeypatch.setattr(sm, "_fetch_direct_url", fake_direct)
+        result = asyncio.run(
+            sm.fetch_source(
+                {
+                    "name": "../../evil",
+                    "type": "url",
+                    "url": "https://example.com/",
+                }
+            )
+        )
+        assert result.ok is True
+        filename = result.files[0][0]
+        assert "/" not in filename
+        assert "\\" not in filename
+        assert ".." not in filename
+
+    def test_branch_none_defaults_to_main(self, tmp_path, monkeypatch) -> None:
+        sm = SourceManager(
+            sources_file=_empty_sources_file(tmp_path),
+            settings_file=_empty_settings_file(tmp_path),
+        )
+        seen: dict[str, object] = {}
+
+        async def fake_file(owner, repo, path, branch="main", **kw):
+            seen["branch"] = branch
+            return "content"
+
+        monkeypatch.setattr(sm._github, "fetch_file", fake_file)
+        result = asyncio.run(
+            sm.fetch_source(
+                {
+                    "name": "s",
+                    "type": "subscription",
+                    "owner": "o",
+                    "repo": "r",
+                    "path": "f.txt",
+                    "branch": None,
+                }
+            )
+        )
+        assert result.ok is True
+        assert seen["branch"] == "main"
+
+    def test_pin_rejects_port_zero(self, tmp_path) -> None:
+        sm = SourceManager(
+            sources_file=_empty_sources_file(tmp_path),
+            settings_file=_empty_settings_file(tmp_path),
+        )
+        with pytest.raises(ValueError, match="non-public"):
+            asyncio.run(sm._pin_public_target("https://example.com:0/path"))
+
+    def test_whitespace_location_is_not_success(self, tmp_path, monkeypatch) -> None:
+        import httpx as httpx_mod
+
+        sm = SourceManager(
+            sources_file=_empty_sources_file(tmp_path),
+            settings_file=_empty_settings_file(tmp_path),
+        )
+
+        class _FakeResp:
+            status_code = 302
+            headers = {"location": "   "}
+
+            def raise_for_status(self) -> None:
+                return None
+
+        class _Ctx:
+            async def __aenter__(self) -> _FakeResp:
+                return _FakeResp()
+
+            async def __aexit__(self, *exc: object) -> None:
+                return None
+
+        class _FakePinned:
+            connect_urls = ("https://r.example/file.txt",)
+            host_header = "r.example"
+            extensions: dict[str, str] = {}
+            reuse_headers: dict[str, str] = {}
+
+        async def fake_pin(url):
+            return _FakePinned()
+
+        monkeypatch.setattr(SourceManager, "_pin_public_target", staticmethod(fake_pin))
+        monkeypatch.setattr(httpx_mod.AsyncClient, "stream", lambda *a, **k: _Ctx())
+        with pytest.raises(ValueError, match="without a Location"):
+            asyncio.run(sm._fetch_direct_url("https://r.example/file.txt", attempts=1))
+
+    def test_direct_url_coerces_bad_timeout_and_attempts(
+        self, tmp_path, monkeypatch
+    ) -> None:
+        sm = SourceManager(
+            sources_file=_empty_sources_file(tmp_path),
+            settings_file=_empty_settings_file(tmp_path),
+        )
+        _patch_url_guard(monkeypatch)
+        monkeypatch.setattr(
+            "src.sources.manager.httpx.AsyncClient",
+            _streaming_client(lambda url: _FakeResponse(text="ok")),
+        )
+        assert (
+            asyncio.run(
+                sm._fetch_direct_url(
+                    "https://example.com/f.txt",
+                    timeout=True,  # type: ignore[arg-type]
+                    attempts=None,  # type: ignore[arg-type]
+                )
+            )
+            == "ok"
+        )
+
+    def test_direct_url_coerces_an_unconvertible_timeout(
+        self, tmp_path, monkeypatch
+    ) -> None:
+        """``float(10 ** 400)`` raises OverflowError, not ValueError.
+
+        The conversion used to happen inside the ``isinstance`` guard, so the
+        validation raised on the very value it exists to reject: a per-source
+        ``timeout`` override (external config) aborted the fetch instead of
+        falling back to the shared default.
+        """
+        sm = SourceManager(
+            sources_file=_empty_sources_file(tmp_path),
+            settings_file=_empty_settings_file(tmp_path),
+        )
+        _patch_url_guard(monkeypatch)
+        monkeypatch.setattr(
+            "src.sources.manager.httpx.AsyncClient",
+            _streaming_client(lambda url: _FakeResponse(text="ok")),
+        )
+        assert (
+            asyncio.run(
+                sm._fetch_direct_url(
+                    "https://example.com/f.txt",
+                    timeout=10**400,  # type: ignore[arg-type]
+                    attempts=1,
+                )
+            )
+            == "ok"
+        )

@@ -4,9 +4,12 @@ from __future__ import annotations
 
 import io
 import json
+import logging
 import os
+import subprocess
 import urllib.error
 import urllib.request
+from unittest.mock import Mock
 
 import pytest
 
@@ -246,22 +249,52 @@ class TestLoadRunSummary:
 class TestFormatCountryCounts:
     """Cover lines 260-263, 270."""
 
-    def test_type_error_skips_bad_entry(self) -> None:
-        result = telegram_module._format_country_counts({"DE": "not-a-number"})
-        assert result == "страны не определены"
+    def test_garbage_count_is_rendered_as_unknown(self) -> None:
+        """A row with an unusable count is shown, not dropped.
 
-    def test_value_error_skips_bad_entry(self) -> None:
+        Dropping it made the line disagree with the total printed next to it,
+        and "the summary lost the number" looked exactly like "this country
+        produced nothing".
+        """
+        result = telegram_module._format_country_counts({"DE": "not-a-number"})
+        assert "?" in result
+        assert "Германия" in result
+        assert "страны не определены" not in result
+
+    def test_null_count_is_rendered_as_unknown(self) -> None:
         result = telegram_module._format_country_counts({"DE": None})
-        assert result == "страны не определены"
+        assert "?" in result
+        assert "Германия" in result
+
+    def test_unrenderable_key_is_still_skipped(self) -> None:
+        class _BadKey:
+            def __str__(self) -> str:
+                raise ValueError("bad key")
+
+        assert telegram_module._format_country_counts({_BadKey(): 1}) == (
+            "страны не определены"
+        )
 
     def test_empty_parsed_returns_not_defined(self) -> None:
         result = telegram_module._format_country_counts({})
         assert result == "страны не определены"
 
+    def test_unknown_counts_sort_behind_real_ones(self) -> None:
+        result = telegram_module._format_country_counts({"DE": None, "FI": 7, "US": 3})
+        assert result.index("Финляндия") < result.index("Германия")
+        assert result.index("США") < result.index("Германия")
+
     def test_remaining_countries_count(self) -> None:
         countries = {f"C{i}": i for i in range(1, 10)}
         result = telegram_module._format_country_counts(countries, max_items=3)
         assert "+6 стран" in result
+
+    def test_unknown_rows_count_towards_the_remainder(self) -> None:
+        result = telegram_module._format_country_counts(
+            {"DE": None, "FI": 1, "US": 2, "NL": 3},
+            max_items=2,
+        )
+        assert "+2 стран" in result
 
     def test_no_remaining_countries(self) -> None:
         countries = {"DE": 10, "FI": 5}
@@ -307,6 +340,120 @@ class TestFormatValidationSection:
             }
         )
         assert "выключена" in result
+
+    def test_tcp_tls_only_low_alive_uses_canonical_counts(self) -> None:
+        summary = {
+            "telegram": {"alert_min_alive": 10},
+            "validation": {
+                "status": "enabled",
+                "tcp_enabled": True,
+                "tls_enabled": True,
+                "xray_enabled": False,
+                "singbox_enabled": False,
+                "lists": {
+                    "blacklist": {
+                        "alive": 2,
+                        "checked": 80,
+                        "tcp_alive": 20,
+                        "tcp_checked": 100,
+                        "tls_alive": 2,
+                        "tls_checked": 80,
+                    }
+                },
+            },
+        }
+        text = telegram_module._format_low_alive_alert(summary)
+        assert "blacklist" in text
+        assert "<b>2</b>/80" in text
+
+        healthy = {
+            **summary,
+            "validation": {
+                **summary["validation"],
+                "lists": {
+                    "blacklist": {
+                        **summary["validation"]["lists"]["blacklist"],
+                        "alive": 20,
+                    }
+                },
+            },
+        }
+        assert telegram_module._format_low_alive_alert(healthy) == ""
+        report = telegram_module._format_validation_section(summary)
+        assert "выключена" not in report
+        assert "включена" in report
+
+    def test_singbox_only_report_uses_singbox_label(self) -> None:
+        summary = {
+            "validation": {
+                "status": "enabled",
+                "tcp_enabled": False,
+                "tls_enabled": False,
+                "xray_enabled": False,
+                "singbox_enabled": True,
+                "proxy_pool_enabled": True,
+                "proxy_pool_required": True,
+                "proxy_count": 0,
+                "lists": {
+                    "blacklist": {
+                        "alive": 3,
+                        "checked": 5,
+                        "singbox_alive": 3,
+                        "singbox_checked": 5,
+                    }
+                },
+            }
+        }
+        report = telegram_module._format_validation_section(summary)
+        assert "sing-box напрямую" in report
+        assert "sing-box" in report
+        assert "Xray" not in report
+        assert "выключена" not in report
+
+    def test_mixed_xray_singbox_report_keeps_counts_separate(self) -> None:
+        report = telegram_module._format_validation_section(
+            {
+                "validation": {
+                    "status": "enabled",
+                    "tcp_enabled": False,
+                    "tls_enabled": False,
+                    "xray_enabled": True,
+                    "singbox_enabled": True,
+                    "lists": {
+                        "blacklist": {
+                            "xray_checked": 2,
+                            "xray_alive": 1,
+                            "singbox_checked": 3,
+                            "singbox_alive": 2,
+                        }
+                    },
+                }
+            }
+        )
+        assert "<b>Blacklist Xray</b>: проверено 2, реально рабочих 1" in report
+        assert "<b>Blacklist sing-box</b>: проверено 3, реально рабочих 2" in report
+        assert "проверено 5" not in report
+
+    def test_disabled_validation_mode_is_not_reported_as_singbox(self) -> None:
+        report = telegram_module._format_validation_section(
+            {
+                "validation": {
+                    "status": "disabled",
+                    "tcp_enabled": False,
+                    "tls_enabled": False,
+                    "xray_enabled": False,
+                    "singbox_enabled": False,
+                    "lists": {
+                        "blacklist": {
+                            "xray_checked": 10,
+                            "xray_alive": 3,
+                        }
+                    },
+                }
+            }
+        )
+        assert "выключена" in report
+        assert "sing-box" not in report
 
     def test_proxy_pool_enabled_no_proxies_with_round_limit(self) -> None:
         result = telegram_module._format_validation_section(
@@ -694,6 +841,42 @@ class TestLoadFactsHistory:
         )
         assert telegram_module._load_facts_history() == []
 
+    def test_non_string_entries_are_dropped(self, tmp_path, monkeypatch) -> None:
+        """A hand-edited or older-format history must not crash the rotation.
+
+        The file is a tracked repository artifact, so it can hold anything: a
+        number, an object, ``null``. The rotation calls ``.lower()`` on every
+        entry it reads, so a single such element aborted the whole
+        notification with an ``AttributeError`` raised several frames away
+        from the unreadable file. Non-strings are dropped instead, which only
+        costs one rotation entry.
+        """
+        f = tmp_path / "facts_history.json"
+        f.write_text(
+            json.dumps(["kept fact", 42, None, {"a": 1}, ["nested"]]),
+            encoding="utf-8",
+        )
+        monkeypatch.setattr(
+            telegram_module,
+            "resolve_safe_output_path",
+            lambda p: f,
+        )
+        assert telegram_module._load_facts_history() == ["kept fact"]
+        # And the rotation survives it end to end.
+        assert isinstance(telegram_module._generate_fun_fact(save=False), str)
+
+    def test_all_non_string_entries_yield_an_empty_history(
+        self, tmp_path, monkeypatch
+    ) -> None:
+        f = tmp_path / "facts_history.json"
+        f.write_text(json.dumps([1, 2, 3]), encoding="utf-8")
+        monkeypatch.setattr(
+            telegram_module,
+            "resolve_safe_output_path",
+            lambda p: f,
+        )
+        assert telegram_module._load_facts_history() == []
+
 
 # ── _save_fact ──────────────────────────────────────────────────────────
 
@@ -838,8 +1021,8 @@ class TestSendTelegram:
         caplog.set_level("WARNING")
         long_text = "Hello <b>world</b>" + "x" * 4090
         monkeypatch.setattr(
-            telegram_module.urllib.request,
-            "urlopen",
+            telegram_module,
+            "_open_url",
             lambda req, timeout=15: FakeResponse(b'{"ok": true}'),
         )
         assert telegram_module._send_telegram(
@@ -869,7 +1052,7 @@ class TestSendTelegram:
             sent.update(json.loads(req.data.decode("utf-8")))
             return FakeResponse(b'{"ok": true}')
 
-        monkeypatch.setattr(telegram_module.urllib.request, "urlopen", fake_urlopen)
+        monkeypatch.setattr(telegram_module, "_open_url", fake_urlopen)
 
         long_text = f"{prefix}{'x' * 4200}{suffix}"
         assert telegram_module._send_telegram(
@@ -893,7 +1076,7 @@ class TestSendTelegram:
                 None,
             )
 
-        monkeypatch.setattr(telegram_module.urllib.request, "urlopen", fake_urlopen)
+        monkeypatch.setattr(telegram_module, "_open_url", fake_urlopen)
         assert (
             telegram_module._send_telegram(
                 "123456789:ABCDEFGHIJKLMNOPQRST", "-100123", "text"
@@ -908,7 +1091,7 @@ class TestSendTelegram:
         def fake_urlopen(req, timeout=15):
             raise urllib.error.URLError(TimeoutError("timed out"))
 
-        monkeypatch.setattr(telegram_module.urllib.request, "urlopen", fake_urlopen)
+        monkeypatch.setattr(telegram_module, "_open_url", fake_urlopen)
         assert (
             telegram_module._send_telegram(
                 "123456789:ABCDEFGHIJKLMNOPQRST", "-100123", "text"
@@ -930,7 +1113,7 @@ class TestSendTelegram:
             attempts["n"] += 1
             raise TimeoutError("read timed out")
 
-        monkeypatch.setattr(telegram_module.urllib.request, "urlopen", fake_urlopen)
+        monkeypatch.setattr(telegram_module, "_open_url", fake_urlopen)
         assert (
             telegram_module._send_telegram(
                 "123456789:ABCDEFGHIJKLMNOPQRST", "-100123", "text"
@@ -946,7 +1129,7 @@ class TestSendTelegram:
         def fake_urlopen(req, timeout=15):
             raise urllib.error.URLError("DNS resolution failed")
 
-        monkeypatch.setattr(telegram_module.urllib.request, "urlopen", fake_urlopen)
+        monkeypatch.setattr(telegram_module, "_open_url", fake_urlopen)
         assert (
             telegram_module._send_telegram(
                 "123456789:ABCDEFGHIJKLMNOPQRST", "-100123", "text"
@@ -961,7 +1144,7 @@ class TestSendTelegram:
         def fake_urlopen(req, timeout=15):
             raise RuntimeError("something unexpected")
 
-        monkeypatch.setattr(telegram_module.urllib.request, "urlopen", fake_urlopen)
+        monkeypatch.setattr(telegram_module, "_open_url", fake_urlopen)
         assert (
             telegram_module._send_telegram(
                 "123456789:ABCDEFGHIJKLMNOPQRST", "-100123", "text"
@@ -995,7 +1178,7 @@ class TestSendTelegram:
         def fail_urlopen(req, timeout=10):  # pragma: no cover - must not run
             raise AssertionError("malformed token must not reach urllib")
 
-        monkeypatch.setattr(telegram_module.urllib.request, "urlopen", fail_urlopen)
+        monkeypatch.setattr(telegram_module, "_open_url", fail_urlopen)
 
         assert telegram_module._send_telegram(token, "-100123", "text") is False
         assert "invalid format" in caplog.text
@@ -1009,7 +1192,7 @@ class TestSendTelegram:
         def fake_urlopen(req, timeout=10):
             raise RuntimeError(f"boom while posting to /bot{token}/sendMessage")
 
-        monkeypatch.setattr(telegram_module.urllib.request, "urlopen", fake_urlopen)
+        monkeypatch.setattr(telegram_module, "_open_url", fake_urlopen)
 
         assert telegram_module._send_telegram(token, "-100123", "text") is False
         assert "unexpectedly" in caplog.text
@@ -1026,12 +1209,58 @@ class TestSendTelegram:
         def fake_urlopen(req, timeout=10):
             raise RuntimeError(f"boom near /bot{quote(token, safe='')}/sendMessage")
 
-        monkeypatch.setattr(telegram_module.urllib.request, "urlopen", fake_urlopen)
+        monkeypatch.setattr(telegram_module, "_open_url", fake_urlopen)
 
         assert telegram_module._send_telegram(token, "-100123", "text") is False
         assert token not in caplog.text
         assert quote(token, safe="") not in caplog.text
         assert "<redacted>" in caplog.text
+
+    # --- A dropped connection is final, not retried ----------------------
+
+    @pytest.mark.parametrize(
+        "error",
+        [ConnectionResetError, ConnectionAbortedError, BrokenPipeError],
+    )
+    def test_dropped_connection_is_not_retried(self, monkeypatch, error) -> None:
+        """The peer already closed the socket: a retry cannot succeed.
+
+        ``sendMessage`` has no idempotency key, so a reset after the body was
+        on the wire may also mean the message WAS delivered — retrying would
+        post it twice.
+        """
+        calls: list[int] = []
+
+        def fake_urlopen(req, timeout=10):
+            calls.append(1)
+            raise error("peer went away")
+
+        monkeypatch.setattr(telegram_module, "_open_url", fake_urlopen)
+        assert (
+            telegram_module._send_telegram(
+                "123456789:ABCDEFGHIJKLMNOPQRST", "-100123", "text"
+            )
+            is False
+        )
+        assert len(calls) == 1
+
+    def test_dropped_connection_wrapped_in_urlerror_is_not_retried(
+        self, monkeypatch
+    ) -> None:
+        calls: list[int] = []
+
+        def fake_urlopen(req, timeout=10):
+            calls.append(1)
+            raise urllib.error.URLError(ConnectionResetError("reset"))
+
+        monkeypatch.setattr(telegram_module, "_open_url", fake_urlopen)
+        assert (
+            telegram_module._send_telegram(
+                "123456789:ABCDEFGHIJKLMNOPQRST", "-100123", "text"
+            )
+            is False
+        )
+        assert len(calls) == 1
 
     # --- 429 flood limit is retried once (regression) --------------------
 
@@ -1059,7 +1288,7 @@ class TestSendTelegram:
                 )
             return FakeResponse(b'{"ok": true}')
 
-        monkeypatch.setattr(telegram_module.urllib.request, "urlopen", fake_urlopen)
+        monkeypatch.setattr(telegram_module, "_open_url", fake_urlopen)
         monkeypatch.setattr(telegram_module.time, "sleep", slept.append)
 
         assert telegram_module._send_telegram(
@@ -1084,7 +1313,7 @@ class TestSendTelegram:
                 io.BytesIO(b'{"parameters": {"retry_after": 1}}'),
             )
 
-        monkeypatch.setattr(telegram_module.urllib.request, "urlopen", fake_urlopen)
+        monkeypatch.setattr(telegram_module, "_open_url", fake_urlopen)
         monkeypatch.setattr(telegram_module.time, "sleep", slept.append)
 
         assert (
@@ -1110,7 +1339,7 @@ class TestSendTelegram:
                 None,
             )
 
-        monkeypatch.setattr(telegram_module.urllib.request, "urlopen", fake_urlopen)
+        monkeypatch.setattr(telegram_module, "_open_url", fake_urlopen)
 
         assert (
             telegram_module._send_telegram(
@@ -1128,6 +1357,10 @@ class TestSendTelegram:
             ('{"parameters": {"retry_after": 9999}}', 30.0),
             ('{"parameters": {"retry_after": -4}}', 0.0),
             ('{"parameters": {"retry_after": "soon"}}', 3.0),
+            # A JSON integer literal with no float form: float(10**400) raises
+            # OverflowError, which the old (TypeError, ValueError) guard let
+            # escape out of the 429 handler.
+            ('{"parameters": {"retry_after": 1' + "0" * 400 + "}}", 3.0),
             ('{"parameters": null}', 3.0),
             ("{}", 3.0),
             ("not json", 3.0),
@@ -1154,7 +1387,7 @@ class TestSendTelegram:
                 None,
             )
 
-        monkeypatch.setattr(telegram_module.urllib.request, "urlopen", fake_urlopen)
+        monkeypatch.setattr(telegram_module, "_open_url", fake_urlopen)
         assert (
             telegram_module._send_telegram(
                 "123456789:ABCDEFGHIJKLMNOPQRST", "-100123", "text"
@@ -1243,7 +1476,7 @@ class TestMain:
         )
         monkeypatch.setenv("TELEGRAM_BOT_TOKEN", "123456789:ABCDEFGHIJKLMNOPQRST")
         monkeypatch.setenv("TELEGRAM_CHAT_ID", "-100123")
-        monkeypatch.setattr(telegram_module, "send_notification", lambda **kw: True)
+        monkeypatch.setattr(telegram_module, "_send_notification", lambda **kw: True)
 
         assert telegram_module.main() == 0
 
@@ -1255,18 +1488,119 @@ class TestMain:
         with pytest.raises(SystemExit):
             telegram_module.main()
 
-    def test_main_notification_fails_still_returns_zero(self, monkeypatch) -> None:
-        # Contract changed: CLI reports send failure with exit 1 so the
-        # workflow step is visibly red (was: non-fatal 0 that hid failures).
+    def test_main_notification_failure_returns_one(self, monkeypatch) -> None:
         monkeypatch.setattr(
             "sys.argv",
             ["telegram.py", "--configs", "10", "--countries", "DE"],
         )
         monkeypatch.setenv("TELEGRAM_BOT_TOKEN", "123456789:ABCDEFGHIJKLMNOPQRST")
         monkeypatch.setenv("TELEGRAM_CHAT_ID", "-100123")
-        monkeypatch.setattr(telegram_module, "send_notification", lambda **kw: False)
+        monkeypatch.setattr(telegram_module, "_send_notification", lambda **kw: False)
 
         assert telegram_module.main() == 1
+
+    def test_main_reports_an_unexpected_error_as_a_failed_send(
+        self, monkeypatch, caplog
+    ) -> None:
+        """A broken artefact must not exit the CLI with a traceback.
+
+        The standalone notifier is a workflow step: an unhandled exception
+        surfaces as a red job with a stack trace instead of the documented
+        "notification failed" exit code, and it hides which file was
+        unreadable. The type is still named, so a genuine bug stays
+        debuggable.
+        """
+        monkeypatch.setattr(
+            "sys.argv",
+            ["telegram.py", "--configs", "10", "--countries", "DE"],
+        )
+        monkeypatch.setenv("TELEGRAM_BOT_TOKEN", "123456789:ABCDEFGHIJKLMNOPQRST")
+        monkeypatch.setenv("TELEGRAM_CHAT_ID", "-100123")
+
+        def _boom(**_kwargs: object) -> bool:
+            raise AttributeError("'NoneType' object has no attribute 'lower'")
+
+        monkeypatch.setattr(telegram_module, "_send_notification", _boom)
+
+        assert telegram_module.main() == 1
+        assert "AttributeError" in caplog.text
+
+    @pytest.mark.parametrize("reason", ["missing_token", "missing_chat", "disabled"])
+    def test_main_optional_notification_skip_returns_zero(
+        self, monkeypatch, tmp_path, reason: str
+    ) -> None:
+        settings = tmp_path / "settings.yaml"
+        settings.write_text(
+            f"telegram:\n  enabled: {str(reason != 'disabled').lower()}\n",
+            encoding="utf-8",
+        )
+        monkeypatch.setattr(
+            "sys.argv",
+            [
+                "telegram.py",
+                "--configs",
+                "10",
+                "--settings",
+                str(settings),
+                "--status-file",
+                str(tmp_path / "summary.json"),
+            ],
+        )
+        monkeypatch.setenv(
+            "TELEGRAM_BOT_TOKEN", "" if reason == "missing_token" else "test-token"
+        )
+        monkeypatch.setenv(
+            "TELEGRAM_CHAT_ID", "" if reason == "missing_chat" else "-100123"
+        )
+        send = Mock()
+        monkeypatch.setattr(telegram_module, "_send_telegram", send)
+
+        assert telegram_module.main() == 0
+        send.assert_not_called()
+
+    @pytest.mark.parametrize("verification_failed", [True, False])
+    def test_main_keeps_publish_outcome_when_reporting_failure(
+        self, monkeypatch, verification_failed: bool
+    ) -> None:
+        args = ["telegram.py", "--configs", "10"]
+        if verification_failed:
+            args.append("--github-verification-failed")
+        monkeypatch.setattr("sys.argv", args)
+        monkeypatch.setenv("TELEGRAM_BOT_TOKEN", "test-token")
+        monkeypatch.setenv("TELEGRAM_CHAT_ID", "-100123")
+        summary = {
+            "telegram": {"enabled": True},
+            "publish": {
+                "requested": True,
+                "succeeded": verification_failed,
+                "failed": not verification_failed,
+                "published": ["output/subscription.txt"],
+            },
+        }
+        monkeypatch.setattr(telegram_module, "_load_run_summary", lambda _: summary)
+        monkeypatch.setattr(telegram_module, "_generate_fun_fact", lambda **_: "факт")
+        monkeypatch.setattr(telegram_module, "_format_trend_alert", lambda _: "")
+        monkeypatch.setattr(telegram_module, "_save_fact", Mock())
+        monkeypatch.setattr(
+            telegram_module, "_current_subscription_lines", lambda _: set()
+        )
+        previous = Mock(return_value=set())
+        monkeypatch.setattr(telegram_module, "_previous_published_lines", previous)
+        send = Mock(return_value=True)
+        monkeypatch.setattr(telegram_module, "_send_telegram", send)
+
+        assert telegram_module.main() == 0
+        message = send.call_args.args[2]
+        assert "обновите конфигурацию" not in message
+        assert "Время отчёта" in message
+        warning = "Не удалось подтвердить результат на GitHub"  # noqa: RUF001
+        if verification_failed:
+            assert warning in message
+            assert "Конфиг опубликован" in message
+            previous.assert_not_called()
+        else:
+            assert "часть файлов уже опубликована" in message
+            assert warning not in message
 
 
 # ── _subscription_urls ──────────────────────────────────────────────────
@@ -1792,14 +2126,27 @@ def test_current_subscription_lines_reads_and_decodes(tmp_path, monkeypatch) -> 
     }
 
 
-def test_previous_published_lines_git_failure_returns_empty(monkeypatch) -> None:
+def test_previous_published_lines_git_failure_returns_empty(
+    monkeypatch, caplog
+) -> None:
+    """A broken baseline is reported, not silently turned into "all new"."""
     monkeypatch.setenv("GITHUB_SHA", "abc123def4567890")
+    caplog.set_level(logging.WARNING, logger="src.notify.telegram")
 
     def boom(*args, **kwargs):
-        raise OSError("git unavailable")
+        raise subprocess.CalledProcessError(
+            128,
+            ["git", "show"],
+            stderr="fatal: path does not exist",
+        )
 
     monkeypatch.setattr(telegram_module.subprocess, "run", boom)
     assert telegram_module._previous_published_lines("output/subscription.txt") == set()
+    # The empty baseline only omits the delta line, so the failure has to be
+    # visible somewhere: a missing git, a shallow clone or a file that was not
+    # at that SHA are all operator-fixable.
+    assert "omitting the publish delta" in caplog.text
+    assert "CalledProcessError" in caplog.text
 
 
 def test_send_notification_includes_alerts_and_delta(monkeypatch) -> None:
@@ -1980,6 +2327,45 @@ class TestSendCrashNotification:
         monkeypatch.setattr(telegram_module, "_repo_slug", lambda: "acme/r<b>x")
         assert telegram_module.send_crash_notification()
         assert "acme/r&lt;b&gt;x" in sent["text"]
+
+    def test_telegram_disabled_suppresses_the_crash_alert(
+        self, monkeypatch, tmp_path, caplog
+    ) -> None:
+        """``telegram.enabled: false`` gated only the regular report.
+
+        An operator who turned notifications off still got crash alerts — the
+        same setting meaning two different things on the two send paths.
+        """
+        sent = self._capture_send(monkeypatch)
+        caplog.set_level("INFO")
+        settings = tmp_path / "settings.yaml"
+        settings.write_text("telegram:\n  enabled: false\n", encoding="utf-8")
+        assert (
+            telegram_module.send_crash_notification(
+                "boom",
+                settings_path=str(settings),
+            )
+            is False
+        )
+        assert sent == {}
+        assert "skipping crash notification" in caplog.text
+
+    def test_an_explicit_settings_path_wins_over_the_project_default(
+        self, monkeypatch, tmp_path
+    ) -> None:
+        """``--settings other.yaml`` must decide, not the project's own file."""
+        sent = self._capture_send(monkeypatch)
+        settings = tmp_path / "other.yaml"
+        settings.write_text("telegram:\n  enabled: false\n", encoding="utf-8")
+        assert (
+            telegram_module.send_crash_notification(
+                "boom",
+                settings_path=str(settings),
+            )
+            is False
+        )
+        assert sent == {}
+        assert telegram_module._telegram_enabled(None, str(settings)) is False
 
 
 # ── _mix_label ──────────────────────────────────────────────────────────
@@ -2378,3 +2764,288 @@ class TestBotAuthorOverride:
     def test_blank_env_falls_back_to_the_default(self, monkeypatch) -> None:
         monkeypatch.setenv("TELEGRAM_BOT_AUTHOR", "   ")
         assert telegram_module._bot_author() == telegram_module._DEFAULT_BOT_AUTHOR
+
+
+def test_publish_headline_is_conditional() -> None:
+    assert telegram_module._format_publish_headline("published") == "Конфиг опубликован"
+    assert (
+        telegram_module._format_publish_headline("unchanged") == "Конфиги не изменились"
+    )
+    assert telegram_module._format_publish_headline("failed") == "Публикация не удалась"
+    assert telegram_module._format_publish_headline("no_publish") == (
+        "Пайплайн завершён без публикации"
+    )
+
+
+def test_active_summary_alert_threshold_overrides_default() -> None:
+    summary = {
+        "telegram": {"alert_min_alive": 25},
+        "validation": {
+            "lists": {
+                "blacklist": {
+                    "xray_checked": 100,
+                    "xray_alive": 20,
+                },
+            },
+        },
+    }
+    text = telegram_module._format_low_alive_alert(summary)
+    assert "порог 25" in text
+
+
+def test_report_state_and_formatting_edge_branches(monkeypatch, tmp_path) -> None:
+    report = telegram_module._report
+    assert report._safe_int("1.5") == 1
+    assert report._safe_int(True) == 1
+    assert report._publish_state({}, "changed") == "published"
+    assert report._publish_state({}, "published_changed") == "published"
+    assert report._publish_state({}, "failed") == "failed"
+    monkeypatch.setenv("VPNPARSER_PUBLISH_STATE", "metadata_only")
+    assert report._publish_state({}) == "metadata_only"
+    monkeypatch.setenv("VPNPARSER_PUBLISH_STATE", "not_published")
+    assert report._publish_state({}) == "no_publish"
+    monkeypatch.delenv("VPNPARSER_PUBLISH_STATE")
+    monkeypatch.delenv("PUBLISH_STATE", raising=False)
+    assert report._publish_state({"status": "publish_failed"}) == "failed"
+    assert report._publish_state({"publish": "failed"}) == "failed"
+    assert report._publish_state({"publish_state": "changed"}) == "published"
+    assert report._publish_state({"publish_state": "not_published"}) == "no_publish"
+    assert report._publish_state({"publish": {"no_publish": True}}) == "no_publish"
+    assert (
+        report._publish_state({"publish": {"requested": True, "failed": True}})
+        == "failed"
+    )
+    assert (
+        report._publish_state({"publish": {"requested": True, "succeeded": False}})
+        == "failed"
+    )
+    assert (
+        report._publish_state({"publish": {"requested": True, "metadata_only": True}})
+        == "metadata_only"
+    )
+    assert (
+        report._publish_state({"publish": {"requested": True, "changed": ["x"]}})
+        == "published"
+    )
+    assert (
+        report._publish_state({"publish": {"requested": True, "unchanged": ["x"]}})
+        == "unchanged"
+    )
+    assert (
+        report._publish_state({"publish": {"requested": True, "succeeded": True}})
+        == "unchanged"
+    )
+    assert report._publish_state({"publish": {"requested": True}}) == "no_publish"
+    assert report._publish_state({}) == "no_publish"
+    assert (
+        report._mix_label(
+            {"outputs": {"blacklist": {"count": True}, "whitelist": {"count": 1}}}
+        )
+        == "Mix"
+    )
+    assert (
+        report._mix_label(
+            {"outputs": {"blacklist": {"count": "x"}, "whitelist": {"count": 1}}}
+        )
+        == "Mix"
+    )
+    # An unparseable count is shown as unknown, not dropped and not rendered 0.
+    assert "?" in report._format_country_counts({"DE": object()})
+    # A boolean count is a shape mistake, not one server.
+    assert "?" in report._format_country_counts({"DE": True})
+
+    class _BadKey:
+        def __str__(self) -> str:
+            raise ValueError("bad key")
+
+    assert report._format_country_counts({_BadKey(): 1}) == "страны не определены"
+    monkeypatch.setattr(
+        "src.utils.paths.resolve_safe_output_path",
+        lambda *args, **kwargs: (_ for _ in ()).throw(ValueError("blocked")),
+    )
+    assert str(report._sibling_path("", "x")).endswith("x")
+    assert "quality" in report._format_validation_section(
+        {"validation": {"quality": {"blacklist": {"avg_score": "bad", "kept": 1}}}}
+    )
+    status = tmp_path / "status.json"
+    status.write_text("[]", encoding="utf-8")
+    history = report._stats_history_path(str(status))
+    history.write_text(
+        json.dumps(
+            [
+                {"status": "ok", "lists": {"blacklist": {}}},
+                {"status": "ok", "lists": {"blacklist": {}}},
+            ]
+        ),
+        encoding="utf-8",
+    )
+    assert report._format_trend_alert(str(status)) == ""
+    assert (
+        telegram_module._alert_min_alive(
+            {"settings": {"telegram": {"alert_min_alive": 3}}}
+        )
+        == 3
+    )
+    assert telegram_module._alert_min_alive({"alert_min_alive": 4}) == 4
+    settings = tmp_path / "settings.yaml"
+    settings.write_text("telegram:\n  alert_min_alive: 7\n", encoding="utf-8")
+    assert telegram_module._alert_min_alive({"settings_file": str(settings)}) == 7
+    monkeypatch.setenv("VPNPARSER_SETTINGS", str(settings))
+    assert (
+        telegram_module._alert_min_alive({"telegram": {"alert_min_alive": "bad"}}) == 7
+    )
+
+
+def test_telegram_retries_server_errors(monkeypatch) -> None:
+    calls = {"count": 0}
+    sleeps: list[float] = []
+
+    def fake_urlopen(request: object, timeout: int) -> object:
+        calls["count"] += 1
+        if calls["count"] < 3:
+            raise urllib.error.HTTPError(
+                "https://api.telegram.org",
+                500,
+                "error",
+                {},
+                io.BytesIO(b"server error"),
+            )
+        return io.BytesIO(b'{"ok": true}')
+
+    monkeypatch.setattr(telegram_module, "_open_url", fake_urlopen)
+    monkeypatch.setattr(telegram_module.time, "sleep", sleeps.append)
+    assert not telegram_module._send_telegram("123456:abcdefghijklmnop", "chat", "text")
+    assert calls["count"] == 2
+    assert sleeps == [2.0]
+
+
+def test_alert_floor_reads_valid_value_from_settings_file(tmp_path) -> None:
+    settings = tmp_path / "settings.yaml"
+    settings.write_text("telegram:\n  alert_min_alive: 17\n", encoding="utf-8")
+    assert telegram_module._alert_min_alive({}, str(settings)) == 17
+
+
+def test_fact_is_saved_only_after_successful_notification(monkeypatch) -> None:
+    monkeypatch.setenv("TELEGRAM_BOT_TOKEN", "123456789:ABCDEFGHIJKLMNOPQRST")
+    monkeypatch.setenv("TELEGRAM_CHAT_ID", "-100123")
+    monkeypatch.setattr(
+        telegram_module,
+        "_generate_fun_fact",
+        lambda *, save=True: "fact" if save else "new fact",
+    )
+    monkeypatch.setattr(telegram_module, "_load_run_summary", lambda _path: {})
+    monkeypatch.setattr(telegram_module, "_format_trend_alert", lambda _path: "")
+    monkeypatch.setattr(
+        telegram_module, "_current_subscription_lines", lambda _path: set()
+    )
+    monkeypatch.setattr(
+        telegram_module, "_previous_published_lines", lambda _path: set()
+    )
+    saved: list[str] = []
+    monkeypatch.setattr(telegram_module, "_save_fact", saved.append)
+    outcomes = iter([False, True])
+    sent: list[str] = []
+
+    def send(_token: str, _chat_id: str, text: str) -> bool:
+        sent.append(text)
+        return next(outcomes)
+
+    monkeypatch.setattr(telegram_module, "_send_telegram", send)
+
+    assert telegram_module.send_notification(configs_count=1) is False
+    assert saved == []
+    assert "new fact" in sent[0]
+    assert telegram_module.send_notification(configs_count=1) is True
+    assert saved == ["new fact"]
+
+
+def test_notification_renders_metadata_only_publish_state(monkeypatch) -> None:
+    monkeypatch.setenv("TELEGRAM_BOT_TOKEN", "123456789:ABCDEFGHIJKLMNOPQRST")
+    monkeypatch.setenv("TELEGRAM_CHAT_ID", "-100123")
+    monkeypatch.setattr(
+        telegram_module,
+        "_generate_fun_fact",
+        lambda *, save=True: "fact",
+    )
+    monkeypatch.setattr(telegram_module, "_load_run_summary", lambda _path: {})
+    monkeypatch.setattr(telegram_module, "_format_trend_alert", lambda _path: "")
+    monkeypatch.setattr(
+        telegram_module, "_current_subscription_lines", lambda _path: set()
+    )
+    monkeypatch.setattr(
+        telegram_module, "_previous_published_lines", lambda _path: set()
+    )
+    captured: dict[str, str] = {}
+
+    def send(_token: str, _chat_id: str, text: str) -> bool:
+        captured["text"] = text
+        return True
+
+    monkeypatch.setattr(telegram_module, "_send_telegram", send)
+    assert telegram_module.send_notification(
+        configs_count=3,
+        publish_state="metadata_only",
+    )
+    assert "Метаданные опубликованы, подписка не изменилась" in captured["text"]
+
+
+def test_publish_state_accepts_legacy_publish_outcome_alias() -> None:
+    report = telegram_module._report
+    assert (
+        report._publish_state(
+            {"publish_outcome": {"requested": True, "succeeded": True}}
+        )
+        == "unchanged"
+    )
+    assert report._publish_state({"publish_outcome": []}) == "no_publish"
+    assert report._publish_state({"publish_state": "metadata_only"}) == "metadata_only"
+
+
+def test_sibling_path_fails_closed_on_a_rejected_status_file(tmp_path, caplog) -> None:
+    """A rejected relative status file must not be re-read through the raw path.
+
+    ``_sibling_path`` guards the status file with
+    ``resolve_safe_output_path`` and then, on ``ValueError``, fell back to
+    ``Path(status_file).parent / name`` — the *unvalidated* candidate. The
+    traversal protection was therefore undone for the very caller that exists
+    to be safe, and a ``--status-file ../elsewhere/run-summary.json`` read a
+    health/stats history from outside the project. The notifier now fails
+    closed: the sibling is resolved inside the project output directory, so a
+    hostile path can at worst produce no alert.
+    """
+    report = telegram_module._report
+    from src.utils.paths import resolve_safe_output_path
+
+    project_root = resolve_safe_output_path(".")
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    (outside / "stats-history.json").write_text("[]", encoding="utf-8")
+
+    resolved = report._sibling_path("../outside/run-summary.json", "stats-history.json")
+
+    assert resolved == project_root / "output" / "stats-history.json"
+    assert project_root in resolved.parents
+    assert "Rejecting unsafe status file" in caplog.text
+    # The escaped file is never the one that would be read.
+    assert resolved != outside / "stats-history.json"
+
+
+def test_sibling_path_still_follows_a_safe_relative_status_file(tmp_path) -> None:
+    """The traversal fix must not move an ordinary sibling out of its dir."""
+    report = telegram_module._report
+    from src.utils.paths import resolve_safe_output_path
+
+    resolved = report._sibling_path("output/somewhere/run-summary.json", "health.json")
+    assert (
+        resolved
+        == resolve_safe_output_path(
+            "output/somewhere/run-summary.json",
+        ).parent
+        / "health.json"
+    )
+
+
+def test_sibling_path_uses_an_absolute_status_file_as_is(tmp_path) -> None:
+    report = telegram_module._report
+    resolved = report._sibling_path(str(tmp_path / "run-summary.json"), "stats.json")
+    assert resolved == tmp_path / "stats.json"

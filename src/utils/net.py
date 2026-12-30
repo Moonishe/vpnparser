@@ -20,12 +20,18 @@ from __future__ import annotations
 import asyncio
 import ipaddress
 import logging
+import math
+import os
 import re
 import socket
 import threading
+from collections.abc import Awaitable, Callable
 from concurrent.futures import Future
+from itertools import count
 from typing import Any
-from urllib.parse import urlsplit
+from urllib.parse import unquote, urlsplit
+
+import httpx
 
 logger = logging.getLogger(__name__)
 
@@ -43,6 +49,20 @@ _WEB_USERINFO_RE = re.compile(r"//[^\s/?#]*@")
 #: off ``https:``/``http:`` URLs so a mixed string (exception text carrying
 #: both a proxy URL and a source URL) gets the right treatment per scheme.
 _PROXY_USERINFO_RE = re.compile(r"(?<!https:)(?<!http:)//[^\s]*?@", re.IGNORECASE)
+
+#: Credentials whose password contains whitespace.
+#:
+#: Both patterns above stop at whitespace, so ``socks5://u:pa ss@host:1080``
+#: (a password copied verbatim from a provider panel) was logged in full.  A
+#: whitespace-bearing credential is only recognised in the unambiguous
+#: ``user:password`` form, and the run stops at sentence punctuation, so
+#: ``socks5://h:1080 refused; user@example.com`` still keeps the host and the
+#: diagnostic.  The greedy run plus the lookahead makes the mask end at the
+#: LAST ``@`` that is followed by a host character, so a password that itself
+#: contains ``@`` is masked completely instead of only up to the first one.
+_SPACED_USERINFO_RE = re.compile(
+    r"//[^\s/?#:@]+:[^/?#,;)\]}'\"<>\n]*@(?=[A-Za-z0-9\[])"
+)
 
 #: Query parameters whose values are credentials in source/download URLs:
 #: GitHub raw ``download_url``s carry ``?token=`` for private repos, CDN and
@@ -64,21 +84,70 @@ _PROXY_USERINFO_RE = re.compile(r"(?<!https:)(?<!http:)//[^\s]*?@", re.IGNORECAS
 #: suffix set after a secret word is limited to digits and credential-ish
 #: tokens (``id``/``token``/``sig``/versioned ``sigv4``).  A credential is
 #: never made safer by the prefix in front of it, but a false positive hides
-#: a diagnostic that had nothing to do with secrets.
+#: a diagnostic that had nothing to do with secrets. ``passphrase`` and
+#: ``ssh_passphrase`` are explicit credential names, not lookalikes.
 #:
 #: The token check runs in a lookahead over the parameter name so the name is
 #: still consumed (and captured) as a whole; both the lookahead scan and the
 #: name match are single, non-nested quantifiers, so there is no catastrophic
 #: backtracking.
+#: Query-parameter name shape: separator, then a name and ``=`` value. The
+#: separator class MUST stay identical to the one in _SECRET_QUERY_RE: when the
+#: two disagreed, a ``;``-delimited ``?a=1;%74oken=SECRET`` slipped past the
+#: decoded-name pass and leaked, because only the literal pass accepted ``;``.
+_QUERY_SEPARATORS = "?&#;"
 _SECRET_QUERY_RE = re.compile(
     r"([?&#;](?=[A-Za-z0-9_.-]*?"
     r"(?:(?<=[?&#;])|(?<=[_.-])|(?<=[A-Za-z0-9])(?=[A-Z]))"
-    r"(?i:token|api[_-]?key|apikey|key|secret|password|passwd|pass|pwd|signature|"
-    r"sig|credential|session|jwt|auth(?:orization)?|authentication)"
+    r"(?i:token|api[_-]?key|apikey|key|secret|password|passwd|pass|"
+    r"pwd|passphrase|ssh[_-]?passphrase|signature|sig|credentials?|session|jwt|"
+    r"auth(?:orization)?|authentication|client[_-]?assertion)"
     r"(?:(?==)|(?=[_.-])|(?<=[a-z0-9])(?=[A-Z])|(?i:(?:\d+|id|token|sig|v\d+))))"
     r"[A-Za-z0-9_.-]*=)"
     r"[^&#\s]*",
 )
+_QUERY_PART_RE = re.compile(
+    # The name and the value must BOTH stop at a separator, otherwise the
+    # first parameter swallows the rest of the string: with `;` allowed inside
+    # a value, `?a=1;%74oken=SECRET` parsed as name="a" value="1;%74oken=SECRET"
+    # and the secret was never inspected.
+    f"([{re.escape(_QUERY_SEPARATORS)}])([^=&#;\\s]+)(=)([^?&#;\\s]*)",
+)
+
+
+def _redact_decoded_query_names(url: str) -> str:
+    """Redact query values whose DECODED parameter name looks like a secret.
+
+    The literal pass can only see what is written, so a name spelled
+    ``%74oken`` or ``access%5Ftoken`` kept its value verbatim in logs and in
+    the published ``run-summary.json``. The name is decoded (never the value)
+    and then handed to the SAME structural regex, so the deliberate
+    lookarounds still hold: ``monkey`` and ``keyboard`` contain "key" as part
+    of an ordinary word and stay visible.
+    """
+
+    def _fully_decoded(name: str) -> str:
+        # Double (or triple) encoding must not smuggle a secret name past the
+        # single unquote this helper used to do: ``%2574oken`` decodes once to
+        # ``%74oken`` (still encoded) and only the second pass reveals
+        # ``token``. Loop until stable, bounded so a hostile ``%25%25...``
+        # chain cannot spin.
+        current = name
+        for _ in range(3):
+            decoded = unquote(current)
+            if decoded == current:
+                break
+            current = decoded
+        return current
+
+    def _sub(match: re.Match[str]) -> str:
+        name, equals = match.group(2), match.group(3)
+        decoded = _fully_decoded(name)
+        if decoded != name and _SECRET_QUERY_RE.search(f"?{decoded}=") is not None:
+            return f"{match.group(1)}{name}{equals}***"
+        return match.group(0)
+
+    return _QUERY_PART_RE.sub(_sub, url)
 
 
 def redact_proxy_url(url: str) -> str:
@@ -92,9 +161,13 @@ def redact_proxy_url(url: str) -> str:
     """
     if not url:
         return url
-    redacted = _WEB_USERINFO_RE.sub("//***@", url)
+    # The spaced form runs first: the greedy patterns below stop at the first
+    # ``@`` and would leave the tail of a password that contains one exposed.
+    redacted = _SPACED_USERINFO_RE.sub("//***@", url)
+    redacted = _WEB_USERINFO_RE.sub("//***@", redacted)
     redacted = _PROXY_USERINFO_RE.sub("//***@", redacted)
-    return _SECRET_QUERY_RE.sub(r"\1***", redacted)
+    redacted = _SECRET_QUERY_RE.sub(r"\1***", redacted)
+    return _redact_decoded_query_names(redacted)
 
 
 #: URL schemes the fetchers are allowed to touch.
@@ -103,6 +176,71 @@ SAFE_URL_SCHEMES = frozenset({"http", "https"})
 #: Well-known NAT64 prefix (RFC 6052): the low 32 bits carry the IPv4 address
 #: the synthesized answer stands for.
 _NAT64_WELL_KNOWN = ipaddress.IPv6Network("64:ff9b::/96")
+
+#: Env var holding extra NAT64 prefixes (comma-separated CIDRs) whose embedded
+#: IPv4 must be judged. RFC 6052 also allows network-specific prefixes of
+#: /32../64, and one of those embedding a loopback or link-local target is
+#: otherwise a "global" IPv6 address — so a hostname resolving into it walks
+#: straight past the SSRF guard below. An operator on such a network declares
+#: the prefix here (e.g. ``VPNPARSER_NAT64_PREFIXES=2001:db8:64::/96``).
+#: Deliberately not inferred from the RFC 6052 bit layouts for arbitrary IPv6:
+#: a legitimate address can carry private-looking bits by coincidence, and
+#: misreading one as internal empties the pipeline of every IPv6 config.
+_NAT64_EXTRA_ENV = "VPNPARSER_NAT64_PREFIXES"
+
+
+def _nat64_prefixes() -> tuple[ipaddress.IPv6Network, ...]:
+    """Return the well-known NAT64 prefix plus any operator-declared ones.
+
+    Only ``/96`` prefixes are accepted, and that restriction is load-bearing:
+    RFC 6052 also allows network-specific ``/32``..``/64`` prefixes, but only
+    ``/96`` places the embedded IPv4 in the low 32 bits. Unwrapping a shorter
+    prefix with ``int(addr) & 0xFFFFFFFF`` reads the always-zero suffix as
+    ``0.0.0.0`` — which classifies the operator's ENTIRE NAT64 network as
+    private and empties the pipeline, while a hostile AAAA inside the prefix
+    whose low 32 bits happen to be public would sail past the guard. Rejecting
+    is the safe failure mode; the correct per-length bit layout is not
+    something to guess at inside an SSRF check.
+
+    Cached on the raw env string: this runs on the address-guard hot path.
+    """
+    raw = os.environ.get(_NAT64_EXTRA_ENV, "")
+    cached = _nat64_prefix_cache.get("raw")
+    if cached is not None and cached[0] == raw:
+        return cached[1]
+    extra: list[ipaddress.IPv6Network] = []
+    for part in raw.split(","):
+        text = part.strip()
+        if not text:
+            continue
+        try:
+            network = ipaddress.IPv6Network(text, strict=False)
+        except ValueError:
+            logger.warning("Ignoring invalid %s entry %r.", _NAT64_EXTRA_ENV, text)
+            continue
+        if "/" not in text:
+            logger.warning(
+                "Ignoring %s entry %r: write the prefix length explicitly "
+                "(only /96 can be unwrapped correctly).",
+                _NAT64_EXTRA_ENV,
+                text,
+            )
+            continue
+        if network.prefixlen != 96:
+            logger.warning(
+                "Ignoring NAT64 prefix %r: only /96 is supported, because only "
+                "/96 places the embedded IPv4 in the low 32 bits.",
+                text,
+            )
+            continue
+        extra.append(network)
+    result = (_NAT64_WELL_KNOWN, *extra)
+    _nat64_prefix_cache["raw"] = (raw, result)
+    return result
+
+
+_nat64_prefix_cache: dict[str, tuple[str, tuple[ipaddress.IPv6Network, ...]]] = {}
+
 
 #: Non-public ranges no standard predicate reports: deprecated IPv6 site-local
 #: space (RFC 3879) is neither private nor reserved to Python, and ``is_global``
@@ -209,15 +347,18 @@ def _start_lookup(host: str) -> Future[list[Any]]:
 
 
 def _nat64_embedded(addr: _IpAddress) -> _IpAddress:
-    """Return the IPv4 address a well-known-prefix NAT64 answer stands for.
+    """Return the IPv4 address a NAT64 answer stands for.
 
     In a DNS64/NAT64 network every A record comes back as ``64:ff9b::<ipv4>``.
     Python files that prefix under ``::/8`` and therefore calls it *reserved*,
     so judging it as-is marks every hostname internal and empties the pipeline;
     the embedded IPv4 address is what a connection would actually reach.
+    Network-specific prefixes (see :func:`_nat64_prefixes`) are unwrapped too.
     """
-    if isinstance(addr, ipaddress.IPv6Address) and addr in _NAT64_WELL_KNOWN:
-        return ipaddress.IPv4Address(int(addr) & 0xFFFFFFFF)
+    if isinstance(addr, ipaddress.IPv6Address):
+        for prefix in _nat64_prefixes():
+            if addr in prefix:
+                return ipaddress.IPv4Address(int(addr) & 0xFFFFFFFF)
     return addr
 
 
@@ -262,6 +403,97 @@ def _strip_brackets(host: str) -> str:
     return host
 
 
+#: Host names that can only denote the local machine. RFC 6761 §6.3 reserves
+#: ``localhost`` and ``*.localhost`` for this, and ``ip6-loopback`` is the
+#: IPv6 counterpart some systemd setups resolve alongside ``ip6-localhost``.
+#: Such a name resolves to loopback on every resolver, so a connect target
+#: naming one is an SSRF attempt, not a server.
+_LOOPBACK_HOSTNAMES = frozenset(
+    {
+        "localhost",
+        "localhost.localdomain",
+        "ip6-localhost",
+        "ip6-loopback",
+    }
+)
+
+#: Host names reserved for documentation and never resolvable to anything real
+#: worth connecting to: the RFC 2606 example names, the RFC 6761 ``.test`` /
+#: ``.invalid`` TLDs, and the bare ``example`` name. ``example.ru`` /
+#: ``example.edu`` are NOT IANA-reserved (RFC 2606 lists only
+#: ``.com``/``.net``/``.org``); they are listed because they are only ever seen
+#: as template hosts, and no public VPN server lives on one.
+_DOCUMENTATION_HOSTNAMES = frozenset(
+    {
+        "example",
+        "example.com",
+        "example.net",
+        "example.org",
+        "example.ru",
+        "example.edu",
+    }
+)
+
+#: TLDs reserved for special use (RFC 6761 §6). Checked in every label position
+#: except the leftmost, so "host.test" and "a.invalid" are refused while a bare
+#: single-label host is left to the address guard. The ``example`` TLD is
+#: deliberately NOT here: a config under it is caught by the garbage filter
+#: through its template fields, and refusing the name outright would also
+#: reject an operator's own probe target for no security gain.
+_RESERVED_TLDS = frozenset({"test", "invalid", "localhost"})
+
+
+def _normalized_host(host: str | None) -> str:
+    """Lowercase *host*, without IPv6 brackets and without a trailing root dot."""
+    return _strip_brackets(str(host or "")).strip().rstrip(".").lower()
+
+
+def is_loopback_hostname(host: str | None) -> bool:
+    """Return ``True`` for a name that cannot denote a public server.
+
+    Two name-only rules, both decided before any lookup and therefore still
+    applying when an operator opts out of hostname validation
+    (``check_hostnames: false``), where an IP-literal-only guard would happily
+    hand ``localhost`` to a real connect:
+
+    * :data:`_LOOPBACK_HOSTNAMES` — the local machine itself;
+    * :data:`_RESERVED_TLDS` in any label position but the leftmost, so
+      ``host.test`` and ``a.invalid`` are refused alongside ``localhost``.
+
+    The name covers both, the *behaviour* is deliberately fail-closed: a
+    reserved name resolves to loopback (RFC 6761 §6.3) or to nothing at all
+    (RFC 2606), so dialling one is an SSRF attempt rather than a server, and
+    refusing it by name also saves a resolver slot. Note that this is stricter
+    than the garbage filter needs — :func:`is_reserved_hostname` is the
+    predicate that decides "a template, not a server" and is the one to use
+    for that question.
+    """
+    name = _normalized_host(host)
+    if not name:
+        return False
+    if name in _LOOPBACK_HOSTNAMES:
+        return True
+    labels = name.split(".")
+    return len(labels) > 1 and any(label in _RESERVED_TLDS for label in labels[1:])
+
+
+def is_reserved_hostname(host: str | None) -> bool:
+    """Return ``True`` for a loopback or documentation host *name*.
+
+    Used by the garbage filter: a config whose address (or SNI/Host header)
+    names documentation space is a template, not a server. Both sets are matched
+    as whole NAMES and as TLD-position LABELS, never as substrings, so
+    legitimate public domains are unaffected — "myexample.com",
+    "example-host.net" and "test.myserver.com" all stay real.
+    """
+    name = _normalized_host(host)
+    if not name:
+        return False
+    if name in _DOCUMENTATION_HOSTNAMES:
+        return True
+    return is_loopback_hostname(name)
+
+
 async def resolve_host_addresses(
     host: str,
     *,
@@ -271,10 +503,8 @@ async def resolve_host_addresses(
 
     Args:
         host: Hostname to look up; IP literals are the caller's business.
-        timeout: Lookup timeout in seconds. It covers the lookup itself; when
-            every lookup thread is stuck (see :data:`_MAX_LOOKUP_THREADS`) the
-            call waits for one to free up first, because reporting a lookup
-            that never ran as a failed one is what opens the SSRF guard.
+        timeout: Total lookup timeout in seconds, including waiting for a slot
+            and starting the resolver thread.
 
     Returns:
         The distinct addresses ``getaddrinfo`` returned, or ``None`` when the
@@ -283,22 +513,45 @@ async def resolve_host_addresses(
         distinguishable — see
         :func:`src.validators.address_guard.classify_host`.
     """
-    # Polled rather than event-driven on purpose: the slot is freed by a plain
-    # thread, which cannot set an asyncio.Event safely, and the counter is
-    # process-wide while an Event belongs to one event loop (``--continuous``
-    # runs several). Waiting only happens once DNS is black-holed.
-    while not _lookup_slots.acquire():  # noqa: ASYNC110
-        await asyncio.sleep(_LOOKUP_SLOT_POLL_SECONDS)
+
     try:
-        infos = await asyncio.wait_for(
-            asyncio.wrap_future(_start_lookup(host)),
-            timeout=timeout,
-        )
-    except (OSError, TimeoutError, UnicodeError):
-        # UnicodeError is a ValueError, *not* an OSError: it is what the idna
-        # codec raises for a DNS label over 63 bytes or an empty one, e.g. a
-        # base64 blob parsed as a host. Public subscriptions are full of those,
-        # and letting it escape kills the whole liveness stage.
+        timeout_value = float(timeout)
+    except (TypeError, ValueError, OverflowError):
+        # OverflowError: ``float(10 ** 400)`` has no representation, so a
+        # caller-supplied giant int is unusable input, not a resolvable one.
+        return None
+    if not math.isfinite(timeout_value) or timeout_value <= 0:
+        return None
+    loop = asyncio.get_running_loop()
+    deadline = loop.time() + timeout_value
+
+    async def _resolve_with_slot() -> list[Any]:
+        for _ in count():
+            if _lookup_slots.acquire():
+                break
+            await asyncio.sleep(_LOOKUP_SLOT_POLL_SECONDS)
+        # From here the slot is ours until _start_lookup hands it to its own
+        # thread, which gives it back in a ``finally``.  Every raise BEFORE
+        # that hand-off must release it: a leaked slot is never reclaimed, so
+        # each one eats a process-wide thread until later lookups wait
+        # forever for a thread that can no longer be created.  The explicit
+        # TimeoutError below does not pass through the enclosing
+        # asyncio.timeout either, so nothing else would give the slot back.
+        if loop.time() >= deadline:
+            _lookup_slots.release()
+            raise TimeoutError
+        infos = await asyncio.wrap_future(_start_lookup(host))
+        if loop.time() >= deadline:
+            # Late answer, but the lookup thread — not this coroutine — owns
+            # the slot now: releasing here would hand out a slot the thread is
+            # still using, and _LookupSlots' count is process-wide.
+            raise TimeoutError
+        return infos
+
+    try:
+        async with asyncio.timeout(timeout_value):
+            infos = await _resolve_with_slot()
+    except (OSError, TimeoutError, UnicodeError, RuntimeError):
         return None
 
     addresses: list[str] = []
@@ -438,3 +691,222 @@ async def is_safe_public_url(url: str, *, timeout: float = 5.0) -> bool:
     if not host:
         return False
     return await is_public_host(host, timeout=timeout)
+
+
+_MAX_PINNED_ADDRESSES = 4
+_PinnedResolver = Callable[..., Awaitable[list[str] | None]]
+
+#: Value of the ``Connection`` request header that makes httpcore close the
+#: connection after the response instead of returning it to its pool.
+_CONNECTION_CLOSE = "close"
+
+
+def is_ip_literal(host: str) -> bool:
+    """Return ``True`` when *host* is an IP address rather than a name.
+
+    IPv6 brackets are tolerated (``httpx`` keeps them on a URL host), because
+    "is this an address" must not depend on how the caller spelled it: the
+    pinned-reuse decision below keys on the answer.
+    """
+    try:
+        ipaddress.ip_address(_strip_brackets(host))
+    except ValueError:
+        return False
+    return True
+
+
+def pinned_reuse_headers(host: str) -> dict[str, str]:
+    """Headers that stop a pinned request from reusing another host's session.
+
+    httpcore keys its connection pool on the URL ORIGIN, and the origin of a
+    pinned request is the validated ADDRESS, not the logical host.
+    ``sni_hostname`` only steers a handshake that has not happened yet: it is
+    not part of the pool key, so the second of two hostnames sharing one
+    address is served over the TLS session the first one negotiated — and a
+    server holding only the first hostname's certificate is then trusted for
+    the second, with no handshake and therefore no verification at all.
+
+    ``Connection: close`` is the bounded fix: one connection per pinned
+    request, so every hostname is verified on its own handshake. It costs a
+    handshake and a CA parse per request and changes nothing else — Host, SNI,
+    streaming, timeouts and address failover are untouched. An IP-literal host
+    keeps the pool: there the origin already IS the identity, so no second
+    hostname can be laundered through it.
+
+    Args:
+        host: The LOGICAL host of the request (the name TLS must verify).
+    """
+    if is_ip_literal(host):
+        return {}
+    return {"Connection": _CONNECTION_CLOSE}
+
+
+class PinnedAsyncTransport(httpx.AsyncBaseTransport):
+    """Resolve each logical request and connect only to its public answers.
+
+    A hostname request is pinned by rewriting the URL origin to a validated
+    address, which is what closes the DNS-rebinding window — and which is also
+    why the connection must never be shared: the rewritten origin is the pool
+    key, so pooling would carry one hostname's verified TLS session to another.
+    :func:`pinned_reuse_headers` is the single place that decision is made, and
+    it is shared with the two manual pinning paths.
+    """
+
+    def __init__(
+        self,
+        transport: httpx.AsyncBaseTransport | None = None,
+        *,
+        max_addresses: int = _MAX_PINNED_ADDRESSES,
+        resolve_timeout: float = 5.0,
+        resolver: _PinnedResolver | None = None,
+    ) -> None:
+        if max_addresses < 1:
+            msg = "max_addresses must be positive"
+            raise ValueError(msg)
+        try:
+            timeout_finite = math.isfinite(resolve_timeout)
+        except OverflowError:
+            # An int too large for a float makes isfinite() raise instead of
+            # returning False; the contract is a ValueError either way.
+            timeout_finite = False
+        if not timeout_finite or resolve_timeout <= 0:
+            msg = "resolve_timeout must be positive and finite"
+            raise ValueError(msg)
+        self._transport = (
+            transport if transport is not None else httpx.AsyncHTTPTransport()
+        )
+        self._max_addresses = max_addresses
+        self._resolve_timeout = resolve_timeout
+        self._resolver = resolver
+
+    def _request_resolve_timeout(self, request: httpx.Request) -> float:
+        timeout = request.extensions.get("timeout")
+        if isinstance(timeout, dict):
+            value = timeout.get("connect")
+            if value is None:
+                value = timeout.get("pool")
+            if isinstance(value, (int, float)) and not isinstance(value, bool):
+                try:
+                    candidate = float(value)
+                except (OverflowError, ValueError):
+                    return self._resolve_timeout
+                if math.isfinite(candidate) and candidate > 0:
+                    return candidate
+        return self._resolve_timeout
+
+    @staticmethod
+    def _refusal(host: str) -> httpx.ConnectError:
+        return httpx.ConnectError(
+            f"refusing to connect to non-public or unresolvable host {host!r}"
+        )
+
+    async def _addresses_for(
+        self,
+        request: httpx.Request,
+        host: str,
+    ) -> list[str]:
+        resolver = self._resolver or resolve_global_ips
+        answers = await resolver(
+            host,
+            timeout=self._request_resolve_timeout(request),
+        )
+        if answers is None or not answers:
+            raise self._refusal(host)
+
+        validated: list[str] = []
+        for address in answers:
+            if not isinstance(address, str):
+                raise self._refusal(host)
+            try:
+                parsed = ipaddress.ip_address(address)
+            except ValueError:
+                raise self._refusal(host) from None
+            canonical = str(parsed)
+            if is_private_address(canonical):
+                raise self._refusal(host)
+            if canonical not in validated:
+                validated.append(canonical)
+        if not validated:
+            raise self._refusal(host)
+        return validated[: self._max_addresses]
+
+    @staticmethod
+    def _host_header(request: httpx.Request, host: str, scheme: str) -> str:
+        existing = request.headers.get("Host")
+        if isinstance(existing, str):
+            return existing
+        authority = f"[{host}]" if ":" in host else host
+        port = request.url.port
+        default_port = 443 if scheme == "https" else 80
+        if port is not None and port != default_port:
+            authority = f"{authority}:{port}"
+        return authority
+
+    @staticmethod
+    def _request_copy(
+        request: httpx.Request,
+        url: httpx.URL,
+        headers: httpx.Headers,
+        extensions: dict[str, Any],
+        body: bytes | None,
+    ) -> httpx.Request:
+        if body is None:
+            return httpx.Request(
+                request.method,
+                url,
+                headers=headers,
+                stream=request.stream,
+                extensions=extensions,
+            )
+        return httpx.Request(
+            request.method,
+            url,
+            headers=headers,
+            content=body,
+            extensions=extensions,
+        )
+
+    async def handle_async_request(self, request: httpx.Request) -> httpx.Response:
+        scheme = request.url.scheme.lower()
+        if scheme not in SAFE_URL_SCHEMES:
+            msg = "pinned transport requires an HTTP(S) URL"
+            raise httpx.InvalidURL(msg)
+        host = request.url.host
+        if not host:
+            msg = "pinned transport requires a host"
+            raise httpx.InvalidURL(msg)
+
+        addresses = await self._addresses_for(request, host)
+        host_header = self._host_header(request, host, scheme)
+        headers = request.headers.copy()
+        headers["Host"] = host_header
+        # Applied AFTER the caller's headers, so a client that asked for
+        # ``Connection: keep-alive`` cannot re-enable reuse: the pinned origin
+        # is the address, and reuse across origins is the defect being closed.
+        headers.update(pinned_reuse_headers(host))
+        extensions = dict(request.extensions)
+        if scheme == "https":
+            extensions["sni_hostname"] = host
+
+        try:
+            body: bytes | None = request.content
+        except httpx.RequestNotRead:
+            body = None
+
+        last_error: httpx.TransportError | None = None
+        for index, address in enumerate(addresses):
+            connect_url = request.url.copy_with(host=address)
+            try:
+                return await self._transport.handle_async_request(
+                    self._request_copy(request, connect_url, headers, extensions, body),
+                )
+            except httpx.TransportError as exc:
+                last_error = exc
+                if body is None and index + 1 < len(addresses):
+                    raise
+        if last_error is not None:
+            raise last_error
+        raise RuntimeError
+
+    async def aclose(self) -> None:
+        await self._transport.aclose()

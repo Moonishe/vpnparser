@@ -3,16 +3,26 @@
 from __future__ import annotations
 
 import asyncio
+import io
 import logging
 import os
 import shutil
 import socket
 import ssl
 import tempfile
+import time
+from collections.abc import Callable
+from contextlib import AbstractContextManager
 from pathlib import Path
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
+from conftest import (
+    ManualClock,
+    ScriptedClock,
+    pin_probe_temp_root,
+    real_system_tempdir,
+)
 
 from src.parsers.base import Config
 from src.validators import address_guard, xray_probe
@@ -289,6 +299,25 @@ def test_stream_settings_tls() -> None:
     assert result["tlsSettings"]["alpn"] == ["h2", "http/1.1"]
 
 
+def test_stream_settings_tls_pin_and_insecure_fail_closed() -> None:
+    pin = "aabbccddeeff00112233445566778899aabbccddeeff00112233445566778899"
+    secured = _make_cfg(
+        security="tls",
+        certificate_pin=pin,
+    )
+    result = _stream_settings(secured)
+    assert result is not None
+    assert result["tlsSettings"]["pinnedPeerCertSha256"] == pin
+
+    insecure = _make_cfg(security="tls", tls_insecure=True)
+    assert _stream_settings(insecure) is None
+    insecure.certificate_pin = pin
+    assert _stream_settings(insecure) is not None
+
+    invalid = _make_cfg(security="tls", certificate_pin="abcd")
+    assert _stream_settings(invalid) is None
+
+
 def test_stream_settings_tls_no_sni() -> None:
     cfg = _make_cfg(network="tcp", security="tls", sni=None, fp=None, alpn=None)
     result = _stream_settings(cfg)
@@ -547,6 +576,12 @@ def test_build_xray_config_no_stream(cfg_vless: Config) -> None:
     assert build_xray_config(cfg_vless, socks_port=10800) is None
 
 
+@pytest.mark.parametrize("port", [0, 70000, True, "bad", 443.5])
+def test_build_xray_config_rejects_invalid_port(port: object) -> None:
+    cfg = _make_cfg(port=port)
+    assert build_xray_config(cfg, socks_port=10800) is None
+
+
 def test_build_xray_config_with_dial_proxy(cfg_vless: Config) -> None:
     r = build_xray_config(
         cfg_vless, socks_port=10800, dial_proxy_url="socks5://10.0.0.1:1080"
@@ -575,6 +610,25 @@ def test_is_xray_supported_false() -> None:
 
 
 # ===================== find_xray_executable ======================
+
+
+def test_child_env_is_minimal_and_excludes_secrets(monkeypatch) -> None:
+    monkeypatch.setenv("PATH", "safe-path")
+    monkeypatch.setenv("GITHUB_TOKEN", "github-secret")
+    monkeypatch.setenv("LLM_API_KEY", "llm-secret")
+    monkeypatch.setenv("TELEGRAM_BOT_TOKEN", "telegram-secret")
+    monkeypatch.setenv("VALIDATOR_PROXY", "proxy-secret")
+    monkeypatch.setenv("HTTPS_PROXY", "https://proxy-secret@example.com")
+    env = xray_probe._child_env()
+    assert env["PATH"] == "safe-path"
+    assert set(env).issubset(set(xray_probe._CHILD_ENV_NAMES))
+    assert not {
+        "GITHUB_TOKEN",
+        "LLM_API_KEY",
+        "TELEGRAM_BOT_TOKEN",
+        "VALIDATOR_PROXY",
+        "HTTPS_PROXY",
+    } & set(env)
 
 
 def test_find_xray_explicit(monkeypatch) -> None:
@@ -679,7 +733,7 @@ def test_find_xray_accepts_configured_path_relative_to_project_root(
     binary = tmp_path / "bin" / "xray" / "xray.exe"
     binary.parent.mkdir(parents=True)
     binary.write_text("", encoding="utf-8")
-    monkeypatch.setattr(xray_probe, "_PROJECT_ROOT", tmp_path)
+    monkeypatch.setattr(xray_probe, "project_root", lambda: tmp_path)
     monkeypatch.setattr("shutil.which", lambda name: None)
     monkeypatch.setenv("XRAY_EXECUTABLE", "bin/xray/xray.exe")
     monkeypatch.chdir(tmp_path.parent)
@@ -767,6 +821,243 @@ def test_free_local_port_propagates_a_failing_bind(monkeypatch) -> None:
     with pytest.raises(OSError, match="permission denied"):
         _free_local_port()
     assert xray_probe._reserved_ports == set()
+
+
+# ============ quarantined ports (unconfirmed probe termination) ============
+
+
+def test_quarantine_keeps_the_number_out_of_circulation(monkeypatch) -> None:
+    """A quarantined number stays reserved and is remembered for reclaiming."""
+    monkeypatch.setattr(xray_probe, "_reserved_ports", set())
+    monkeypatch.setattr(xray_probe, "_quarantined_ports", {})
+
+    xray_probe._quarantine_local_port(12345)
+    xray_probe._quarantine_local_port(12345)
+
+    assert xray_probe._reserved_ports == {12345}
+    assert xray_probe._quarantined_ports == {12345: None}
+
+
+def test_quarantine_does_not_survive_a_confirmed_release(monkeypatch) -> None:
+    """The two states are mutually exclusive.
+
+    A live reservation that kept a quarantine record would let the reaper
+    retire the number under the probe that is about to bind it.
+    """
+    monkeypatch.setattr(xray_probe, "_reserved_ports", set())
+    monkeypatch.setattr(xray_probe, "_quarantined_ports", {})
+
+    xray_probe._quarantine_local_port(12345)
+    xray_probe._release_local_port(12345)
+
+    assert xray_probe._reserved_ports == set()
+    assert xray_probe._quarantined_ports == {}
+
+
+def test_a_quarantined_port_that_is_still_live_is_never_handed_out(monkeypatch) -> None:
+    """A live listener fails the exclusive bind, so the number stays out.
+
+    A child that could not be confirmed dead may still be answering SOCKS on
+    that number; a probe that bound it would read the old child's answers as
+    its own.
+    """
+    monkeypatch.setattr(xray_probe, "_reserved_ports", set())
+    monkeypatch.setattr(xray_probe, "_quarantined_ports", {})
+    xray_probe._quarantine_local_port(12345)
+    monkeypatch.setattr(xray_probe, "_port_is_free", lambda port: False)
+
+    class _Sock:
+        def bind(self, _addr: object) -> None:
+            return None
+
+        def getsockname(self) -> tuple[str, int]:
+            return ("127.0.0.1", 23456)
+
+        def close(self) -> None:
+            return None
+
+    monkeypatch.setattr(socket, "socket", lambda *a, **kw: _Sock())
+    assert xray_probe._free_local_port() == 23456
+    assert 12345 in xray_probe._quarantined_ports
+    assert xray_probe._reserved_ports == {23456, 12345}
+
+
+def test_a_quarantined_port_is_reclaimed_once_it_is_free(monkeypatch) -> None:
+    """A proven-free number comes back and is reused for the next probe."""
+    monkeypatch.setattr(xray_probe, "_reserved_ports", set())
+    monkeypatch.setattr(xray_probe, "_quarantined_ports", {})
+    xray_probe._quarantine_local_port(12345)
+    xray_probe._quarantine_local_port(12346)
+    monkeypatch.setattr(xray_probe, "_port_is_free", lambda port: port == 12345)
+
+    assert xray_probe._free_local_port() == 12345
+    # Oldest first: the re-provable number is taken, the live one stays put.
+    assert xray_probe._quarantined_ports == {12346: None}
+    assert xray_probe._reserved_ports == {12345, 12346}
+
+
+def test_the_reaper_is_bounded_and_leaves_live_ports_quarantined(monkeypatch) -> None:
+    """A reservation re-proves a bounded window, never the whole set.
+
+    The window also ROTATES, so a number 199 entries deep is still re-proved
+    within a bounded number of bounded sweeps. It used to sit behind a head the
+    reaper kept re-proving, so nothing behind it was ever examined again.
+    """
+    monkeypatch.setattr(xray_probe, "_reserved_ports", set())
+    quarantined: dict[int, None] = dict.fromkeys(range(40000, 40200))
+    monkeypatch.setattr(xray_probe, "_quarantined_ports", quarantined)
+    xray_probe._reserved_ports.update(quarantined)
+    # 40199 is free but sits 199 entries deep: a bounded reaper must not walk
+    # the whole quarantine in one go to find it.
+    free = {40199}
+    seen: list[int] = []
+
+    def _is_free(port: int) -> bool:
+        seen.append(port)
+        return port in free
+
+    monkeypatch.setattr(xray_probe, "_port_is_free", _is_free)
+
+    assert xray_probe._reclaim_quarantined_ports(budget=4) == []
+    assert len(seen) == 4
+    assert 40199 in quarantined
+    assert xray_probe._reclaim_quarantined_ports(budget=0) == []
+    assert len(seen) == 4
+
+    reclaimed: list[int] = []
+    for _ in range(30):
+        seen.clear()
+        reclaimed.extend(xray_probe._reclaim_quarantined_ports(budget=8))
+        assert len(seen) <= 8
+    assert reclaimed == [40199]
+    assert 40199 not in quarantined
+    assert 40199 not in xray_probe._reserved_ports
+    assert len(quarantined) == 199
+
+
+def test_a_live_quarantine_head_cannot_starve_the_numbers_behind_it(
+    monkeypatch,
+) -> None:
+    """More permanently live numbers than the budget still let later ones go.
+
+    The reaper re-proved the insertion-order head on every reservation, so the
+    first ``_QUARANTINE_CHECK_BUDGET`` unkillable children consumed the entire
+    window for the rest of the process: nothing behind them was ever examined,
+    the quarantine only shrank at the global cap, and from there every
+    reservation failed closed — a run in which every probe gets NO verdict.
+    """
+    monkeypatch.setattr(xray_probe, "_reserved_ports", set())
+    monkeypatch.setattr(xray_probe, "_quarantined_ports", {})
+    budget = xray_probe._QUARANTINE_CHECK_BUDGET
+    # Two more quarantines than the window is wide: a head-only reaper can
+    # never reach either of them.
+    numbers = list(range(45000, 45000 + budget + 2))
+    live = numbers[:budget]
+    released = set(numbers[budget:])
+    monkeypatch.setattr(
+        xray_probe,
+        "_port_is_free",
+        lambda port: port in released,
+    )
+    for port in numbers:
+        xray_probe._quarantine_local_port(port)
+
+    # The first sweep is all head: still live, still quarantined.
+    assert xray_probe._reclaim_quarantined_ports() == []
+    assert set(xray_probe._quarantined_ports) == set(numbers)
+    # The second sweep reaches the tail because the head rotated to the back.
+    assert xray_probe._reclaim_quarantined_ports() == numbers[budget:]
+    assert set(xray_probe._quarantined_ports) == set(live)
+    assert xray_probe._reserved_ports == set(live)
+    # And a reservation now succeeds instead of failing closed at the cap.
+    assert xray_probe._free_local_port() not in numbers
+    assert set(xray_probe._quarantined_ports) == set(live)
+
+
+def test_the_quarantine_cannot_grow_without_bound(monkeypatch) -> None:
+    """A long --continuous process refuses a number instead of leaking one.
+
+    Every ambiguous termination burns a number. Once the quarantine is full and
+    nothing in it can be proved free, a probe gets NO verdict instead of a
+    number whose owner is still unconfirmed — the alternative is that the
+    reservation set grows until the ephemeral range is gone.
+    """
+    monkeypatch.setattr(xray_probe, "_reserved_ports", set())
+    monkeypatch.setattr(xray_probe, "_quarantined_ports", {})
+    # Every unconfirmed child is still listening: nothing is ever reclaimable.
+    monkeypatch.setattr(xray_probe, "_port_is_free", lambda port: False)
+    counter = iter(range(41000, 41400))
+
+    class _Sock:
+        def bind(self, _addr: object) -> None:
+            return None
+
+        def getsockname(self) -> tuple[str, int]:
+            return ("127.0.0.1", next(counter))
+
+        def close(self) -> None:
+            return None
+
+    monkeypatch.setattr(socket, "socket", lambda *a, **kw: _Sock())
+    cap = xray_probe._MAX_QUARANTINED_PORTS
+    ambiguous_kills = 0
+    for _ in range(cap + 5):
+        try:
+            xray_probe._quarantine_local_port(xray_probe._free_local_port())
+        except OSError:
+            break
+        ambiguous_kills += 1
+
+    assert ambiguous_kills == cap
+    assert len(xray_probe._quarantined_ports) == cap
+    assert xray_probe._reserved_ports == set(xray_probe._quarantined_ports)
+    with pytest.raises(OSError, match="none of them provably free"):
+        xray_probe._free_local_port()
+
+
+def test_quarantine_is_bounded_by_reclaiming_instead_of_refusing(monkeypatch) -> None:
+    """One proven-free number unblocks the reservation path again."""
+    monkeypatch.setattr(xray_probe, "_reserved_ports", set())
+    monkeypatch.setattr(xray_probe, "_quarantined_ports", {})
+    monkeypatch.setattr(xray_probe, "_port_is_free", lambda port: port == 40000)
+    xray_probe._quarantine_local_port(40000)
+    xray_probe._quarantine_local_port(40001)
+    monkeypatch.setattr(xray_probe, "_MAX_QUARANTINED_PORTS", 2)
+
+    assert xray_probe._free_local_port() == 40000
+    assert xray_probe._quarantined_ports == {40001: None}
+
+
+def test_a_quarantined_port_comes_back_after_the_listener_is_gone() -> None:
+    """The reclamation proof against a real loopback listener.
+
+    Nothing here touches the network: one socket bound to 127.0.0.1 stands in
+    for the unconfirmed child, and the exclusive bind is the same one the
+    allocator uses to hand out a number.
+    """
+    picker = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    try:
+        picker.bind(("127.0.0.1", 0))
+        port = int(picker.getsockname()[1])
+    finally:
+        picker.close()
+    xray_probe._reserved_ports.add(port)
+    xray_probe._quarantined_ports[port] = None
+    listener = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    try:
+        listener.bind(("127.0.0.1", port))
+        listener.listen(1)
+        assert xray_probe._port_is_free(port) is False
+        assert xray_probe._free_local_port() != port
+        assert port in xray_probe._quarantined_ports
+    finally:
+        listener.close()
+    assert xray_probe._port_is_free(port) is True
+    assert xray_probe._free_local_port() == port
+    assert xray_probe._quarantined_ports == {}
+    # The number the OS handed out while the listener was up is a live
+    # reservation and stays put; the reclaimed one is reserved again.
+    assert port in xray_probe._reserved_ports
 
 
 @pytest.mark.asyncio
@@ -944,6 +1235,33 @@ async def test_https_probe_direct(monkeypatch) -> None:
     )
     assert code == 200
     assert body == "body"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("probe_url", "expected_host"),
+    [
+        ("https://example.com:8443/generate_204", "example.com:8443"),
+        ("https://[2606:4700:4700::1111]/", "[2606:4700:4700::1111]"),
+        ("https://[2606:4700:4700::1111]:8443/", "[2606:4700:4700::1111]:8443"),
+    ],
+)
+async def test_https_probe_host_header_includes_port_and_ipv6_brackets(
+    monkeypatch, probe_url: str, expected_host: str
+) -> None:
+    reader = AsyncMock()
+    reader.read = AsyncMock(return_value=b"HTTP/1.1 204 No Content\r\n\r\n")
+    writer = MagicMock()
+    writer.drain = AsyncMock()
+    writer.wait_closed = AsyncMock()
+
+    async def _open(host=None, port=None, ssl=None, server_hostname=None):
+        return reader, writer
+
+    monkeypatch.setattr(asyncio, "open_connection", _open)
+    await _https_probe_response(probe_url=probe_url, timeout=1.0)
+    request = writer.write.call_args.args[0].decode("ascii")
+    assert f"Host: {expected_host}\r\n" in request
 
 
 @pytest.mark.asyncio
@@ -1195,7 +1513,62 @@ async def test_discover_ip_skip_non_accepted() -> None:
         assert r == "5.6.7.8"
 
 
-# ===================== _rotated_proxy_urls_for_config ======================
+@pytest.mark.parametrize(
+    ("proxy_url", "body", "expected"),
+    [
+        (None, "10.0.0.1", None),
+        ("socks5://proxy.example:1080", "10.0.0.1", None),
+        (None, "127.0.0.1", None),
+        ("socks5://proxy.example:1080", "127.0.0.1", None),
+        (None, "169.254.169.254", None),
+        ("socks5://proxy.example:1080", "169.254.169.254", None),
+        (None, "100.64.0.1", None),
+        ("socks5://proxy.example:1080", "100.64.0.1", None),
+        (None, "not-an-ip", None),
+        ("socks5://proxy.example:1080", "not-an-ip", None),
+        (None, "8.8.8.8", "8.8.8.8"),
+        ("socks5://proxy.example:1080", "8.8.8.8", "8.8.8.8"),
+    ],
+)
+@pytest.mark.asyncio
+async def test_discover_ip_requires_public_parseable_answer(
+    proxy_url: str | None,
+    body: str,
+    expected: str | None,
+) -> None:
+    with patch(
+        "src.validators.xray_probe._https_probe_response",
+        new_callable=AsyncMock,
+    ) as probe:
+        probe.return_value = (200, body)
+        result = await discover_public_ip(
+            probe_urls=["https://api.ipify.org"],
+            proxy_url=proxy_url,
+            timeout=5.0,
+        )
+
+    assert result == expected
+
+
+@pytest.mark.asyncio
+async def test_discover_ip_skips_local_answer_for_next_identity_url() -> None:
+    calls: list[str] = []
+
+    async def _probe(*, probe_url: str, **_kwargs: object) -> tuple[int, str]:
+        calls.append(probe_url)
+        return (200, "127.0.0.1") if len(calls) == 1 else (200, "1.1.1.1")
+
+    with patch("src.validators.xray_probe._https_probe_response", side_effect=_probe):
+        result = await discover_public_ip(
+            probe_urls=["https://first.example", "https://second.example"],
+            timeout=5.0,
+        )
+
+    assert result == "1.1.1.1"
+    assert calls == ["https://first.example", "https://second.example"]
+
+
+# ===================== _rotated_proxy_urls_for_config =====================
 
 
 def test_rotated_proxy_urls_single() -> None:
@@ -1255,6 +1628,9 @@ async def test_probe_check_success(cfg_vless: Config) -> None:
                     startup_timeout=2.0,
                 )
                 assert r is not None
+                spawn_kwargs = mock_sub.await_args.kwargs
+                assert spawn_kwargs["env"] == xray_probe._child_env()
+                assert Path(spawn_kwargs["cwd"]) == Path(tmpdir)
 
 
 @pytest.mark.asyncio
@@ -1346,6 +1722,26 @@ async def test_probe_check_startup_timeout(cfg_vless: Config) -> None:
                         startup_timeout=1.0,
                         timeout=5.0,
                     )
+
+
+@pytest.mark.asyncio
+async def test_xray_startup_failure_is_not_retried_per_address(
+    monkeypatch,
+    cfg_vless: Config,
+) -> None:
+    monkeypatch.setattr(
+        xray_probe,
+        "resolve_pinned_addresses",
+        AsyncMock(return_value=["192.0.2.1", "192.0.2.2"]),
+    )
+    monkeypatch.setattr(xray_probe, "_free_local_port", lambda: 12345)
+    monkeypatch.setattr(xray_probe, "_wait_for_port", AsyncMock(return_value=False))
+    spawn = AsyncMock(return_value=_fake_xray_proc())
+    monkeypatch.setattr(asyncio, "create_subprocess_exec", spawn)
+    cfg_vless.address = "dual.example"
+    with pytest.raises(xray_probe._NoVerdictError):
+        await xray_probe_check(cfg_vless, xray_path="/x", startup_timeout=0.01)
+    assert spawn.await_count == 1
 
 
 @pytest.mark.asyncio
@@ -1498,7 +1894,10 @@ async def test_validate_empty() -> None:
 
 
 @pytest.mark.asyncio
-async def test_validate_time_budget_skips_without_verdict() -> None:
+async def test_validate_time_budget_skips_without_verdict(
+    monkeypatch: pytest.MonkeyPatch,
+    isolated_probe_tempdir: Path,
+) -> None:
     """Candidates arriving after the deadline get no verdict at all.
 
     The budget is a runaway-stage safety net: a skipped config must look
@@ -1507,15 +1906,18 @@ async def test_validate_time_budget_skips_without_verdict() -> None:
     """
     cfg1 = _make_cfg(address="1.2.3.4", port=443)
     cfg2 = _make_cfg(address="5.6.7.8", port=443)
-    fake_time = MagicMock()
-    # First call computes the deadline; later calls are already past it.
-    fake_time.monotonic.side_effect = [100.0, 200.0, 200.0, 200.0]
-    with (
-        patch(
-            "src.validators.xray_probe.xray_probe_check", new_callable=AsyncMock
-        ) as probe,
-        patch("src.validators.xray_probe.time", fake_time),
-    ):
+    # First call computes the deadline; later calls are already past it. Only
+    # time.monotonic is faked: the stage-start sweep reads time.time() to age
+    # the directories it finds, and a whole-module MagicMock had it compare a
+    # mock clock with real mtimes — a TypeError that only fired on a machine
+    # holding a leftover probe dir, which is what made this flake a one-off.
+    # The sweep still runs for real, against the pinned empty temp root.
+    monkeypatch.setattr(
+        xray_probe, "time", ScriptedClock(monotonic=[100.0, 200.0, 200.0, 200.0])
+    )
+    with patch(
+        "src.validators.xray_probe.xray_probe_check", new_callable=AsyncMock
+    ) as probe:
         result = await validate_configs_xray(
             [cfg1, cfg2],
             xray_path="/usr/bin/xray",
@@ -1531,7 +1933,7 @@ async def test_validate_time_budget_skips_without_verdict() -> None:
 
 
 @pytest.mark.asyncio
-async def test_validate_time_budget_zero_is_off() -> None:
+async def test_validate_time_budget_zero_is_off(isolated_probe_tempdir: Path) -> None:
     """time_budget_seconds=0 (default) never skips anything."""
     cfg1 = _make_cfg(address="1.2.3.4", port=443)
     with patch(
@@ -1611,6 +2013,75 @@ async def test_validate_attempts_exhausted() -> None:
             min_attempt_successes=2,
         )
         assert len(result) == 0
+
+
+@pytest.mark.asyncio
+async def test_validate_attempts_share_one_per_config_ceiling(
+    monkeypatch: pytest.MonkeyPatch,
+    isolated_probe_tempdir: Path,
+) -> None:
+    cfg = _make_cfg()
+    clock = ManualClock()
+    budgets: list[float] = []
+    work = iter((3.0, 1.5, 0.25, 0.25))
+
+    async def fake_check(_cfg: Config, **kwargs: object) -> None:
+        budget = kwargs["per_config_timeout"]
+        assert isinstance(budget, float)
+        budgets.append(budget)
+        clock.advance(next(work))
+
+    monkeypatch.setattr(xray_probe, "time", clock)
+    with patch("src.validators.xray_probe.xray_probe_check", fake_check):
+        result = await validate_configs_xray(
+            [cfg],
+            xray_path="/x",
+            attempts_per_config=5,
+            min_attempt_successes=1,
+            per_config_timeout=5.0,
+        )
+
+    assert result == []
+    assert budgets == pytest.approx([5.0, 2.0, 0.5, 0.25])
+    assert clock.now == pytest.approx(5.0)
+    assert cfg.xray_was_checked is False
+    assert cfg.is_alive is None
+
+
+@pytest.mark.asyncio
+async def test_extra_proxy_checks_use_remaining_per_config_budget(
+    monkeypatch: pytest.MonkeyPatch,
+    isolated_probe_tempdir: Path,
+) -> None:
+    cfg = _make_cfg()
+    clock = ManualClock()
+    calls: list[tuple[str | None, float | None]] = []
+
+    async def fake_check(_cfg: Config, **kwargs: object) -> float | None:
+        dial_proxy = kwargs["dial_proxy_url"]
+        budget = kwargs["per_config_timeout"]
+        assert isinstance(dial_proxy, (str, type(None)))
+        assert isinstance(budget, float)
+        calls.append((dial_proxy, budget))
+        clock.advance(4.0 if len(calls) == 1 else budget)
+        return 0.5 if len(calls) == 1 else None
+
+    monkeypatch.setattr(xray_probe, "time", clock)
+    with patch("src.validators.xray_probe.xray_probe_check", fake_check):
+        result = await validate_configs_xray(
+            [cfg],
+            xray_path="/x",
+            probe_proxy_urls=["socks5://p1:1080", "socks5://p2:1080"],
+            min_proxy_successes=2,
+            per_config_timeout=5.0,
+        )
+
+    assert result == []
+    assert [dial for dial, _budget in calls] == [None, "socks5://p1:1080"]
+    assert [budget for _dial, budget in calls] == pytest.approx([5.0, 1.0])
+    assert clock.now == pytest.approx(5.0)
+    assert cfg.xray_was_checked is False
+    assert cfg.is_alive is None
 
 
 @pytest.mark.asyncio
@@ -1725,8 +2196,8 @@ async def test_validate_via_proxies_skips_extra_proxy_checks() -> None:
 
 
 @pytest.mark.asyncio
-async def test_validate_via_proxies_rejects_proxy_exit_ip() -> None:
-    """A proxied attempt must also reject the SOCKS proxy's own exit IP."""
+async def test_validate_via_proxies_with_known_direct_identity_passes() -> None:
+    """Known direct and proxy identities make the distinct-IP check pass."""
     cfg = _make_cfg()
 
     async def fake_discover(*, proxy_url=None, **_kwargs):
@@ -1755,19 +2226,166 @@ async def test_validate_via_proxies_rejects_proxy_exit_ip() -> None:
 
 
 @pytest.mark.asyncio
-async def test_validate_via_proxies_survives_unknown_direct_ip() -> None:
-    """Broken direct egress must not fail-close a via-proxy stage."""
+async def test_validate_direct_mode_keeps_known_direct_identity_usable() -> None:
+    cfg = _make_cfg()
+    calls: list[str | None] = []
+
+    async def fake_discover(*, proxy_url: str | None = None, **_kwargs: object):
+        return "198.51.100.1" if proxy_url is None else None
+
+    async def fake_check(_cfg: Config, **kwargs: object) -> float:
+        calls.append(kwargs["dial_proxy_url"])
+        return 0.5
+
+    with (
+        patch("src.validators.xray_probe.discover_public_ip", fake_discover),
+        patch("src.validators.xray_probe.xray_probe_check", fake_check),
+    ):
+        result = await validate_configs_xray(
+            [cfg],
+            xray_path="/x",
+            probe_proxy_urls=["socks5://unknown:1080"],
+            require_distinct_outbound_ip=True,
+        )
+
+    assert result == [cfg]
+    assert calls == [None]
+    assert cfg.xray_was_checked is True
+    assert cfg.is_alive is True
+
+
+@pytest.mark.asyncio
+async def test_validate_via_proxies_skips_unknown_identity_without_verdict() -> None:
+    cfg = _make_cfg()
+
+    async def fake_discover(*, proxy_url: str | None = None, **_kwargs: object):
+        return "198.51.100.1" if proxy_url is None else None
+
+    probe = AsyncMock(return_value=0.5)
+    with (
+        patch("src.validators.xray_probe.discover_public_ip", fake_discover),
+        patch("src.validators.xray_probe.xray_probe_check", probe),
+    ):
+        result = await validate_configs_xray(
+            [cfg],
+            xray_path="/x",
+            probe_proxy_urls=["socks5://unknown:1080"],
+            probe_via_proxies=True,
+            require_distinct_outbound_ip=True,
+        )
+
+    assert result == []
+    probe.assert_not_awaited()
+    assert cfg.xray_was_checked is False
+    assert cfg.is_alive is None
+
+
+@pytest.mark.asyncio
+async def test_validate_via_proxies_treats_identity_exception_as_unknown() -> None:
+    cfg = _make_cfg()
+
+    async def fake_discover(*, proxy_url: str | None = None, **_kwargs: object):
+        if proxy_url is not None:
+            raise RuntimeError("identity endpoint failed")
+        return "198.51.100.1"
+
+    probe = AsyncMock(return_value=0.5)
+    with (
+        patch("src.validators.xray_probe.discover_public_ip", fake_discover),
+        patch("src.validators.xray_probe.xray_probe_check", probe),
+    ):
+        result = await validate_configs_xray(
+            [cfg],
+            xray_path="/x",
+            probe_proxy_urls=["socks5://broken:1080"],
+            probe_via_proxies=True,
+            require_distinct_outbound_ip=True,
+        )
+
+    assert result == []
+    probe.assert_not_awaited()
+    assert cfg.xray_was_checked is False
+    assert cfg.is_alive is None
+
+
+@pytest.mark.asyncio
+async def test_validate_via_proxies_uses_known_positive_identity() -> None:
+    cfg = _make_cfg()
+    seen_rejects: list[set[str]] = []
+
+    async def fake_discover(*, proxy_url: str | None = None, **_kwargs: object):
+        return "198.51.100.1" if proxy_url is None else "198.51.100.2"
+
+    async def fake_check(_cfg: Config, **kwargs: object) -> float:
+        seen_rejects.append(set(kwargs["reject_outbound_ips"]))
+        return 0.5
+
+    with (
+        patch("src.validators.xray_probe.discover_public_ip", fake_discover),
+        patch("src.validators.xray_probe.xray_probe_check", fake_check),
+    ):
+        result = await validate_configs_xray(
+            [cfg],
+            xray_path="/x",
+            probe_proxy_urls=["socks5://known:1080"],
+            probe_via_proxies=True,
+            require_distinct_outbound_ip=True,
+        )
+
+    assert result == [cfg]
+    assert seen_rejects == [{"198.51.100.1", "198.51.100.2"}]
+    assert cfg.xray_was_checked is True
+    assert cfg.is_alive is True
+
+
+@pytest.mark.asyncio
+async def test_validate_via_proxies_falls_back_to_known_proxy() -> None:
+    cfg = _make_cfg()
+    calls: list[str | None] = []
+
+    async def fake_discover(*, proxy_url: str | None = None, **_kwargs: object):
+        if proxy_url is None:
+            return "198.51.100.1"
+        if proxy_url == "socks5://unknown:1080":
+            return None
+        return "198.51.100.2"
+
+    async def fake_check(_cfg: Config, **kwargs: object) -> float:
+        calls.append(kwargs["dial_proxy_url"])
+        return 0.5
+
+    with (
+        patch("src.validators.xray_probe.discover_public_ip", fake_discover),
+        patch("src.validators.xray_probe.xray_probe_check", fake_check),
+    ):
+        result = await validate_configs_xray(
+            [cfg],
+            xray_path="/x",
+            probe_proxy_urls=[
+                "socks5://unknown:1080",
+                "socks5://known:1080",
+            ],
+            probe_via_proxies=True,
+            require_distinct_outbound_ip=True,
+        )
+
+    assert result == [cfg]
+    assert calls == ["socks5://known:1080"]
+    assert cfg.xray_was_checked is True
+    assert cfg.is_alive is True
+
+
+@pytest.mark.asyncio
+async def test_validate_via_proxies_fails_closed_when_direct_ip_unknown() -> None:
     cfg = _make_cfg()
 
     async def no_direct_ip(**_kwargs):
         return None
 
-    async def fake_check(_cfg, **_kwargs):
-        return 0.5
-
+    probe = AsyncMock(return_value=0.5)
     with (
         patch("src.validators.xray_probe.discover_public_ip", no_direct_ip),
-        patch("src.validators.xray_probe.xray_probe_check", fake_check),
+        patch("src.validators.xray_probe.xray_probe_check", probe),
     ):
         result = await validate_configs_xray(
             [cfg],
@@ -1777,8 +2395,31 @@ async def test_validate_via_proxies_survives_unknown_direct_ip() -> None:
             probe_via_proxies=True,
             require_distinct_outbound_ip=True,
         )
-    assert len(result) == 1
-    assert cfg.is_alive is True
+    assert result == []
+    probe.assert_not_awaited()
+    assert cfg.xray_was_checked is False
+    assert cfg.is_alive is None
+
+
+@pytest.mark.asyncio
+async def test_validate_via_proxies_relaxed_without_distinct_identity() -> None:
+    cfg = _make_cfg()
+    discover = AsyncMock(return_value=None)
+    probe = AsyncMock(return_value=0.5)
+    with (
+        patch("src.validators.xray_probe.discover_public_ip", discover),
+        patch("src.validators.xray_probe.xray_probe_check", probe),
+    ):
+        result = await validate_configs_xray(
+            [cfg],
+            xray_path="/usr/bin/xray",
+            probe_proxy_urls=["socks5://p1:1080"],
+            probe_via_proxies=True,
+            require_distinct_outbound_ip=False,
+        )
+    assert result == [cfg]
+    discover.assert_not_awaited()
+    probe.assert_awaited_once()
 
 
 @pytest.mark.asyncio
@@ -2369,7 +3010,10 @@ def test_normalize_probe_urls_drops_non_https(caplog) -> None:
         probe_urls=["http://a.example", "https://b.example", "https://"],
     )
     assert urls == ["https://b.example"]
-    assert "not an HTTPS URL" in caplog.text
+    # The warning names every rejection reason (bad scheme, no host, unusable
+    # port, non-ASCII) rather than only "not an HTTPS URL", which was wrong for
+    # a URL that IS https but unusable.
+    assert "not a usable HTTPS probe target" in caplog.text
 
 
 def test_normalize_probe_urls_falls_back_when_all_invalid() -> None:
@@ -2508,20 +3152,22 @@ async def test_probe_check_breaks_after_two_full_timeouts() -> None:
             proc.wait = AsyncMock(return_value=0)
             mock_sub.return_value = proc
             mock_tmp.return_value.__enter__.return_value = tmpdir
-            result = await xray_probe_check(
-                cfg,
-                xray_path="/usr/bin/xray",
-                probe_urls=[
-                    "https://a.example/1",
-                    "https://b.example/2",
-                    "https://c.example/3",
-                ],
-                timeout=0.2,
-                startup_timeout=1.0,
-            )
-            assert result is None
+            # Nothing ever answered, so the attempt has no verdict at all
+            # (see _raise_if_timeout_only) instead of marking the config dead.
+            with pytest.raises(xray_probe._NoVerdictError):
+                await xray_probe_check(
+                    cfg,
+                    xray_path="/usr/bin/xray",
+                    probe_urls=[
+                        "https://a.example/1",
+                        "https://b.example/2",
+                        "https://c.example/3",
+                    ],
+                    timeout=0.2,
+                    startup_timeout=1.0,
+                )
             # The third URL is never probed: two full timeouts already
-            # proved the tunnel dead.
+            # proved the tunnel is not answering.
             assert slow_dead_probe_calls[0] == 2
 
 
@@ -2561,11 +3207,11 @@ def test_proxy_outbound_invalid_port_is_skipped(caplog) -> None:
 
 
 def test_sweep_stale_probe_dirs_reclaims_leftover_dirs(
-    tmp_path,
-    monkeypatch,
+    isolated_probe_tempdir: Path,
     caplog,
 ) -> None:
     """Probe temp dirs left behind by killed runs are swept at stage start."""
+    tmp_path = isolated_probe_tempdir
     stale = tmp_path / "vpnparser-xray-old"
     stale.mkdir()
     (stale / "config.json").write_text("{}", encoding="utf-8")
@@ -2573,13 +3219,10 @@ def test_sweep_stale_probe_dirs_reclaims_leftover_dirs(
     # is the point of the age guard.
     fresh = tmp_path / "vpnparser-xray-live"
     fresh.mkdir()
-    old_time = __import__("time").time() - 3600
-    import os as _os
-
-    _os.utime(stale, (old_time, old_time))
+    old_time = time.time() - 3600
+    os.utime(stale, (old_time, old_time))
     other = tmp_path / "keep-me"
     other.mkdir()
-    monkeypatch.setattr(tempfile, "gettempdir", lambda: str(tmp_path))
     caplog.set_level(logging.INFO)
 
     assert xray_probe._sweep_stale_probe_dirs() == 1
@@ -2590,13 +3233,12 @@ def test_sweep_stale_probe_dirs_reclaims_leftover_dirs(
 
 
 def test_sweep_stale_probe_dirs_survives_locked_entry(
-    tmp_path,
+    isolated_probe_tempdir: Path,
     monkeypatch,
 ) -> None:
     """One unremovable dir costs nothing: the sweep continues without it."""
-    stuck = tmp_path / "vpnparser-singbox-stuck"
+    stuck = isolated_probe_tempdir / "vpnparser-singbox-stuck"
     stuck.mkdir()
-    monkeypatch.setattr(tempfile, "gettempdir", lambda: str(tmp_path))
     real_rmtree = shutil.rmtree
 
     def _locked(path, *args, **kwargs):
@@ -2607,6 +3249,172 @@ def test_sweep_stale_probe_dirs_survives_locked_entry(
     monkeypatch.setattr(shutil, "rmtree", _locked)
     assert xray_probe._sweep_stale_probe_dirs() == 0
     assert stuck.exists()
+
+
+@pytest.mark.asyncio
+async def test_sweep_never_reclaims_a_dir_outside_the_pinned_temp_root(
+    isolated_probe_tempdir: Path,
+    nested_probe_tempdir: Callable[[str], AbstractContextManager[Path]],
+) -> None:
+    """A leftover probe dir in the developer's ``%TEMP%`` survives a test sweep.
+
+    ``_sweep_stale_probe_dirs`` really does enumerate ``tempfile.gettempdir()``
+    and ``rmtree`` every ``vpnparser-*`` directory older than ten minutes, and
+    it really runs on a worker thread at the start of every probe stage. That
+    makes "which temp root does a test see?" a safety property rather than a
+    convenience: while the pin was opt-in, every fake-clock test and every
+    ``validate_configs_*`` test without one swept the machine's real temp dir.
+
+    The first half makes the sentinel a genuine victim — pinned at the
+    stand-in, an unpinned sweep finds and reclaims it — so the second half is
+    not vacuous. The stand-in is created *under this test's own temp tree* by
+    ``nested_probe_tempdir``, so nothing is ever planted in the real
+    ``%TEMP%``, and no other test can sweep the sentinel: it lives outside
+    every pinned root.
+    """
+    stale = time.time() - 3600
+
+    def _plant(sentinel: Path) -> None:
+        sentinel.mkdir(exist_ok=True)
+        (sentinel / "config.json").write_text("{}", encoding="utf-8")
+        os.utime(sentinel, (stale, stale))
+
+    with nested_probe_tempdir("system_temp") as system_temp:
+        sentinel = system_temp / "vpnparser-xray-sentinel"
+        _plant(sentinel)
+        # Pinned at the stand-in, this is exactly what an unpinned run reclaims.
+        assert xray_probe._sweep_stale_probe_dirs() == 1
+        assert not sentinel.exists()
+
+    # Back under the suite-wide pin: the sentinel is re-planted and must stay.
+    _plant(sentinel)
+
+    assert xray_probe._sweep_stale_probe_dirs() == 0
+    # And through a representative stage entry point, which runs the sweep for
+    # real on its worker thread before it skips the budget-past candidate.
+    cfg = _make_cfg(address="93.184.216.34", port=443)
+    assert await validate_configs_xray([cfg], xray_path="/x", deadline=0.0) == []
+    assert sentinel.exists(), "a test run deleted a probe dir outside its temp root"
+
+    # The pin is the whole reason: production must never see the real %TEMP%.
+    assert Path(tempfile.gettempdir()) == isolated_probe_tempdir
+    assert Path(tempfile.gettempdir()) != real_system_tempdir()
+
+
+def test_pin_probe_temp_root_refuses_any_root_outside_the_sandbox(
+    isolated_probe_tempdir: Path, probe_temp_sandbox: Path
+) -> None:
+    """The pin is fail-closed: it names the real temp dir and never falls back."""
+    # The real system temp dir, refused by name — not merely as "outside".
+    with pytest.raises(AssertionError, match="real system temp dir"):
+        pin_probe_temp_root(real_system_tempdir())
+
+    # Anything else outside the session sandbox is refused too. tmp_path is the
+    # sandbox's own child, so its grandparent is one level above the sandbox.
+    outside = isolated_probe_tempdir.parents[1]
+    with pytest.raises(AssertionError, match="outside the session temp sandbox"):
+        pin_probe_temp_root(outside)
+
+    # The root this test is pinned at is accepted (it was, to run the above).
+    pinned = pin_probe_temp_root(isolated_probe_tempdir)
+    assert pinned() == str(isolated_probe_tempdir)
+
+
+def test_probe_temp_root_is_isolated_session_wide(
+    isolated_probe_tempdir: Path, probe_temp_sandbox: Path
+) -> None:
+    """The root production code is handed is inside a sandbox that is not %TEMP%.
+
+    This is the chain the no-real-sweep guarantee rests on. A higher-scoped
+    fixture (the module-scoped end-to-end pipeline run) is instantiated before
+    any function-scoped one, so the session pin is what protects it — and a
+    per-test root only counts because it sits under the session's sandbox.
+    """
+    assert probe_temp_sandbox.is_dir()
+    assert probe_temp_sandbox != real_system_tempdir()
+    assert isolated_probe_tempdir.is_relative_to(probe_temp_sandbox)
+    assert Path(tempfile.gettempdir()) == isolated_probe_tempdir
+
+
+async def test_probe_temp_root_is_isolated_without_asking_for_the_fixture(
+    tmp_path: Path, probe_temp_sandbox: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The per-test pin is autouse: a test that asks for nothing is still safe.
+
+    Every other isolation test here *requests* ``isolated_probe_tempdir``, so
+    none of them would notice if the fixture lost ``autouse=True`` — the state
+    this suite was actually in, where a ``validate_configs_*`` test that did not
+    happen to name the fixture enumerated and swept the developer's real
+    ``%TEMP%``. This one names nothing.
+
+    The sentinel is planted in the session sandbox instead of the real
+    ``%TEMP%``: same role (the root a higher-scoped fixture is pinned at, and a
+    stand-in for the machine's temp dir), but nothing outside the test session's
+    own temp tree is ever written to or deleted from.
+    """
+    stale = time.time() - 3600
+    sentinel = probe_temp_sandbox / "vpnparser-xray-autouse-sentinel"
+
+    def _plant() -> None:
+        sentinel.mkdir(exist_ok=True)
+        (sentinel / "config.json").write_text("{}", encoding="utf-8")
+        os.utime(sentinel, (stale, stale))
+
+    # A genuine victim first: pinned at the sandbox, the sweep reclaims it, so
+    # the survival assertion below is not vacuous. The count is not asserted —
+    # the sandbox is shared with the higher-scoped fixtures, so other leftovers
+    # are not this test's business, only the sentinel's fate is.
+    try:
+        _plant()
+        with monkeypatch.context() as scoped:
+            scoped.setattr(
+                tempfile, "gettempdir", pin_probe_temp_root(probe_temp_sandbox)
+            )
+            xray_probe._sweep_stale_probe_dirs()
+        assert not sentinel.exists()
+
+        # Re-planted, it must now be invisible to the sweep the test actually
+        # gets, and to the representative stage entry point that runs it.
+        _plant()
+        assert Path(tempfile.gettempdir()) == tmp_path
+        assert Path(tempfile.gettempdir()) != real_system_tempdir()
+        cfg = _make_cfg(address="93.184.216.34", port=443)
+        assert await validate_configs_xray([cfg], xray_path="/x", deadline=0.0) == []
+        assert sentinel.exists(), "a test run swept outside its own temp root"
+    finally:
+        # Leaving a stale dir in the shared sandbox would hand the next test a
+        # wider enumeration set than it expects — the hazard this file is about.
+        shutil.rmtree(sentinel, ignore_errors=True)
+
+
+async def test_sweep_cannot_reach_a_sibling_tests_probe_temp_root(
+    tmp_path: Path, tmp_path_factory: pytest.TempPathFactory
+) -> None:
+    """A test's sweep reclaims its own leftovers and no other test's.
+
+    pytest hands every test a distinct ``tmp_path`` under the session sandbox,
+    and the autouse pin points the sweep at exactly that one directory, so the
+    enumeration set is this test's own. The neighbour root below is what another
+    test's temp dir looks like from here, with a stale probe dir planted in it —
+    the directory pair whose confusion started this: a shared root hands every
+    test the right to delete every other test's sentinel.
+    """
+    stale = time.time() - 3600
+    neighbour = tmp_path_factory.mktemp("neighbour_test")
+    foreign = neighbour / "vpnparser-singbox-foreign"
+    mine = tmp_path / "vpnparser-xray-mine"
+    for directory in (foreign, mine):
+        directory.mkdir(parents=True)
+        (directory / "config.json").write_text("{}", encoding="utf-8")
+        os.utime(directory, (stale, stale))
+
+    cfg = _make_cfg(address="93.184.216.34", port=443)
+    assert await validate_configs_xray([cfg], xray_path="/x", deadline=0.0) == []
+
+    # Not vacuous: the very same sweep did reclaim this test's own stale dir.
+    assert not mine.exists(), "a test's own leftover must still be reclaimed"
+    assert foreign.exists(), "a test removed a probe dir from another test's root"
+    assert neighbour.is_dir()
 
 
 # ===================== _is_local_outbound_ip ======================
@@ -2677,7 +3485,7 @@ async def test_https_probe_invalid_port_fails_closed() -> None:
 @pytest.mark.asyncio
 async def test_safe_probe_host_blocks_obfuscated_loopback_literals() -> None:
     """Non-canonical loopback spellings are IP literals, not hostnames."""
-    xray_probe._probe_host_blocked.cache_clear()
+    address_guard.clear_verdict_cache()
     assert await xray_probe._safe_probe_host("2130706433") is False
     assert await xray_probe._safe_probe_host("0x7f000001") is False
     assert await xray_probe._safe_probe_host("127.1") is False
@@ -2689,11 +3497,84 @@ async def test_safe_probe_host_blocks_obfuscated_loopback_literals() -> None:
 async def test_https_probe_refuses_non_public_host(monkeypatch, caplog) -> None:
     """The SSRF guard fail-closes the probe before any socket is opened."""
     caplog.set_level(logging.WARNING)
-    xray_probe._probe_host_blocked.cache_clear()
+    address_guard.clear_verdict_cache()
     assert await _https_probe_response(
         probe_url="https://2130706433/", timeout=1.0
     ) == (None, "")
     assert "SSRF guard" in caplog.text
+
+
+@pytest.mark.asyncio
+async def test_probe_hostname_must_resolve_only_to_public_addresses(
+    monkeypatch,
+) -> None:
+    async def _private(_host: str, *, timeout: float = 5.0) -> list[str]:
+        return ["10.0.0.1"]
+
+    monkeypatch.setattr(address_guard, "resolve_host_addresses", _private)
+    address_guard.clear_verdict_cache()
+    opener = AsyncMock()
+    monkeypatch.setattr(asyncio, "open_connection", opener)
+    assert await xray_probe._safe_probe_host("internal.example") is False
+    assert await _https_probe_response(
+        probe_url="https://internal.example/", timeout=1.0
+    ) == (None, "")
+    opener.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_probe_connects_to_validated_address_with_logical_host(
+    monkeypatch,
+) -> None:
+    async def _public(_host: str, *, timeout: float = 5.0) -> list[str]:
+        return ["93.184.216.34"]
+
+    monkeypatch.setattr(address_guard, "resolve_host_addresses", _public)
+    address_guard.clear_verdict_cache()
+    captured: dict[str, object] = {}
+    reader = AsyncMock()
+    reader.read = AsyncMock(return_value=b"HTTP/1.1 204 No Content\r\n\r\n")
+    writer = MagicMock()
+    writer.drain = AsyncMock()
+    writer.wait_closed = AsyncMock()
+
+    async def _open(host=None, port=None, ssl=None, server_hostname=None):
+        captured["host"] = host
+        captured["server_hostname"] = server_hostname
+        return reader, writer
+
+    monkeypatch.setattr(asyncio, "open_connection", _open)
+    await _https_probe_response(probe_url="https://example.com/", timeout=1.0)
+    assert captured == {"host": "93.184.216.34", "server_hostname": "example.com"}
+    assert b"Host: example.com\r\n" in writer.write.call_args.args[0]
+
+
+@pytest.mark.asyncio
+async def test_probe_tries_every_validated_address(monkeypatch) -> None:
+    async def _public(_host: str, *, timeout: float = 5.0) -> list[str]:
+        return ["8.8.8.8", "1.1.1.1"]
+
+    monkeypatch.setattr(address_guard, "resolve_host_addresses", _public)
+    address_guard.clear_verdict_cache()
+    attempts: list[str] = []
+
+    async def _open(*args, **_kwargs):
+        host = args[0] if args else _kwargs.get("host")
+        attempts.append(str(host))
+        if len(attempts) == 1:
+            raise OSError("first address unavailable")
+        reader = AsyncMock()
+        reader.read = AsyncMock(return_value=b"HTTP/1.1 204 No Content\r\n\r\n")
+        writer = MagicMock()
+        writer.drain = AsyncMock()
+        writer.wait_closed = AsyncMock()
+        return reader, writer
+
+    monkeypatch.setattr(asyncio, "open_connection", _open)
+    assert await _https_probe_response(
+        probe_url="https://dual.example/", timeout=1.0
+    ) == (204, "")
+    assert attempts == ["8.8.8.8", "1.1.1.1"]
 
 
 # ===================== build_xray_config pinned_address ======================
@@ -2736,6 +3617,40 @@ def test_build_xray_config_pinned_address_trojan() -> None:
 
 
 @pytest.mark.asyncio
+async def test_probe_check_tries_every_pinned_address(monkeypatch) -> None:
+    cfg = _make_cfg(address="dual.example", port=443)
+    monkeypatch.setattr(
+        xray_probe,
+        "resolve_pinned_addresses",
+        AsyncMock(return_value=["192.0.2.1", "192.0.2.2"]),
+    )
+    monkeypatch.setattr(xray_probe, "_free_local_port", lambda: 12345)
+    captured: list[str | None] = []
+
+    def _build(_cfg, _port, *, pinned_address=None, **_kwargs):
+        captured.append(pinned_address)
+        return {"outbounds": []}
+
+    monkeypatch.setattr(xray_probe, "build_xray_config", _build)
+    monkeypatch.setattr(xray_probe, "_wait_for_port", AsyncMock(return_value=True))
+    monkeypatch.setattr(
+        asyncio,
+        "create_subprocess_exec",
+        AsyncMock(side_effect=lambda *_args, **_kwargs: _fake_xray_proc()),
+    )
+    probe = AsyncMock(side_effect=[(503, ""), (204, "")])
+    monkeypatch.setattr(xray_probe, "_https_probe_response", probe)
+    result = await xray_probe_check(
+        cfg,
+        xray_path="/x",
+        per_config_timeout=1.0,
+    )
+    assert result is not None
+    assert captured == ["192.0.2.1", "192.0.2.2"]
+    assert probe.await_count == 2
+
+
+@pytest.mark.asyncio
 async def test_probe_check_skipped_when_dns_pin_fails(
     monkeypatch,
     caplog,
@@ -2744,9 +3659,9 @@ async def test_probe_check_skipped_when_dns_pin_fails(
     caplog.set_level(logging.WARNING)
 
     async def _no_pin(host, *, timeout=5.0):
-        return None
+        return []
 
-    monkeypatch.setattr(xray_probe, "resolve_pinned_address", _no_pin)
+    monkeypatch.setattr(xray_probe, "resolve_pinned_addresses", _no_pin)
     monkeypatch.setattr(xray_probe, "_reserved_ports", set())
     cfg = _make_cfg(address="server.example.com", port=443)
     with patch("asyncio.create_subprocess_exec", new_callable=AsyncMock) as mock_sub:
@@ -2923,3 +3838,674 @@ async def test_https_probe_breaks_when_deadline_already_passed(monkeypatch) -> N
     )
     assert (code, body) == (None, "")
     reader.read.assert_not_awaited()
+
+
+def test_stream_settings_rejects_tls_options_on_non_tls_security() -> None:
+    pin = "aabbccddeeff00112233445566778899aabbccddeeff00112233445566778899"
+    assert _stream_settings(_make_cfg(security="none", tls_insecure=True)) is None
+    assert _stream_settings(_make_cfg(security="none", certificate_pin=pin)) is None
+    assert _stream_settings(_make_cfg(security="tls", tls_insecure="false")) is None
+
+
+@pytest.mark.asyncio
+async def test_https_probe_wrapper_timeout_returns_empty_result(monkeypatch) -> None:
+    async def _slow_body(**_kwargs: object) -> tuple[int, str]:
+        await asyncio.sleep(1)
+        return 200, "late"
+
+    monkeypatch.setattr(xray_probe, "_https_probe_response_body", _slow_body)
+    assert await _https_probe_response(
+        probe_url="https://example.com", timeout=0.001
+    ) == (None, "")
+
+
+def test_log_probe_stderr_reports_xray_output(caplog) -> None:
+    class _File:
+        def seek(self, _offset: int) -> None:
+            return None
+
+        def read(self, _size: int) -> bytes:
+            return b"bad xray config\n"
+
+    with caplog.at_level(logging.WARNING):
+        xray_probe._log_probe_stderr(_File(), tool="Xray")
+    assert "bad xray config" in caplog.text
+
+
+@pytest.mark.asyncio
+async def test_xray_probe_retries_next_pinned_address(monkeypatch) -> None:
+    cfg = _make_cfg(address="dual.example", port=443)
+    pinned = AsyncMock(return_value=["192.0.2.1", "93.184.216.34"])
+    probe = AsyncMock(side_effect=[None, 0.25])
+    monkeypatch.setattr(xray_probe, "resolve_pinned_addresses", pinned)
+    monkeypatch.setattr(xray_probe, "_xray_probe_pinned", probe)
+    assert await xray_probe_check(cfg, xray_path="/x") == 0.25
+    assert [call.kwargs["pinned_address"] for call in probe.await_args_list] == [
+        "192.0.2.1",
+        "93.184.216.34",
+    ]
+
+
+@pytest.mark.asyncio
+async def test_xray_probe_pin_address_false_skips_dns(monkeypatch) -> None:
+    cfg = _make_cfg(address="host.example", port=443)
+    probe = AsyncMock(return_value=0.25)
+    monkeypatch.setattr(
+        xray_probe,
+        "resolve_pinned_addresses",
+        AsyncMock(side_effect=AssertionError("DNS must not run")),
+    )
+    monkeypatch.setattr(xray_probe, "_xray_probe_pinned", probe)
+    assert await xray_probe_check(cfg, xray_path="/x", pin_address=False) == 0.25
+    assert probe.await_args.kwargs["pinned_address"] is None
+
+
+@pytest.mark.asyncio
+async def test_xray_probe_detects_process_exit_during_probe(monkeypatch) -> None:
+    proc = _fake_xray_proc()
+    proc.returncode = 1
+    monkeypatch.setattr(
+        xray_probe,
+        "resolve_pinned_addresses",
+        AsyncMock(return_value=["93.184.216.34"]),
+    )
+    monkeypatch.setattr(xray_probe, "_free_local_port", lambda: 12345)
+    monkeypatch.setattr(xray_probe, "_wait_for_port", AsyncMock(return_value=True))
+    monkeypatch.setattr(asyncio, "create_subprocess_exec", AsyncMock(return_value=proc))
+    monkeypatch.setattr(
+        xray_probe, "_https_probe_response", AsyncMock(return_value=(204, ""))
+    )
+    cfg = _make_cfg(address="93.184.216.34", port=443)
+    with pytest.raises(xray_probe._NoVerdictError):
+        await xray_probe_check(cfg, xray_path="/x")
+
+
+@pytest.mark.asyncio
+async def test_xray_probe_per_config_timeout_is_no_verdict(monkeypatch) -> None:
+    async def _slow_body(*_args: object, **_kwargs: object) -> float:
+        await asyncio.sleep(1)
+        return 0.1
+
+    monkeypatch.setattr(xray_probe, "_xray_probe_check_body", _slow_body)
+    cfg = _make_cfg(address="93.184.216.34", port=443)
+    with pytest.raises(xray_probe._NoVerdictError):
+        await xray_probe_check(cfg, xray_path="/x", per_config_timeout=0.001)
+
+
+@pytest.mark.asyncio
+async def test_xray_host_header_omits_default_https_port(monkeypatch) -> None:
+    reader = AsyncMock()
+    reader.read = AsyncMock(return_value=b"HTTP/1.1 204 No Content\r\n\r\n")
+    writer = MagicMock()
+    writer.drain = AsyncMock()
+    writer.wait_closed = AsyncMock()
+
+    async def _open(*args: object, **kwargs: object):
+        return reader, writer
+
+    monkeypatch.setattr(asyncio, "open_connection", _open)
+    await _https_probe_response(probe_url="https://example.com/", timeout=1.0)
+    assert b"Host: example.com\r\n" in writer.write.call_args.args[0]
+    assert b"Host: example.com:443\r\n" not in writer.write.call_args.args[0]
+
+
+@pytest.mark.asyncio
+async def test_validate_xray_no_verdict_resets_primary_probe(monkeypatch) -> None:
+    cfg = _make_cfg(address="93.184.216.34", port=443)
+    probe = AsyncMock(side_effect=xray_probe._NoVerdictError("no verdict"))
+    monkeypatch.setattr(xray_probe, "xray_probe_check", probe)
+    assert await validate_configs_xray([cfg], xray_path="/x") == []
+    assert cfg.xray_was_checked is False
+    assert cfg.is_alive is None
+
+
+@pytest.mark.asyncio
+async def test_validate_xray_proxy_no_verdict_resets_primary_probe(monkeypatch) -> None:
+    cfg = _make_cfg(address="93.184.216.34", port=443)
+    probe = AsyncMock(side_effect=[0.5, xray_probe._NoVerdictError("proxy timeout")])
+    monkeypatch.setattr(xray_probe, "xray_probe_check", probe)
+    assert (
+        await validate_configs_xray(
+            [cfg],
+            xray_path="/x",
+            probe_proxy_urls=["socks5://p1:1080"],
+            min_proxy_successes=1,
+        )
+        == []
+    )
+    assert cfg.xray_was_checked is False
+    assert cfg.is_alive is None
+
+
+@pytest.mark.asyncio
+async def test_validate_xray_explicit_deadline_skips_candidate(
+    monkeypatch, isolated_probe_tempdir: Path
+) -> None:
+    cfg = _make_cfg(address="93.184.216.34", port=443)
+    probe = AsyncMock(return_value=0.5)
+    monkeypatch.setattr(xray_probe, "xray_probe_check", probe)
+    assert await validate_configs_xray([cfg], xray_path="/x", deadline=0.0) == []
+    probe.assert_not_awaited()
+    assert cfg.xray_was_checked is False
+    assert cfg.is_alive is None
+
+
+# ===========================================================================
+# Probe hardening regressions
+# ===========================================================================
+
+
+class _ZombieProc:
+    """A child that ignores terminate and never records an exit code.
+
+    Its ``wait()`` failure is what makes the termination ambiguous: nothing
+    proves the process is gone, so it may still hold the SOCKS port.
+    """
+
+    def __init__(self) -> None:
+        self.returncode: int | None = None
+        self.killed = False
+
+    def terminate(self) -> None:
+        pass
+
+    def kill(self) -> None:
+        self.killed = True
+
+    async def wait(self) -> None:
+        raise OSError("transport closed")
+
+
+class _ConfirmedDeadProc(_ZombieProc):
+    """A child that records its exit code when killed: termination is known."""
+
+    def kill(self) -> None:
+        self.killed = True
+        self.returncode = -9
+
+
+def _patch_probe_spawn(monkeypatch, proc: object) -> None:
+    """Wire a fake child, an instant SOCKS port and a fresh reservation set."""
+
+    def _reserve() -> int:
+        # Mirrors the real _free_local_port, which records the number it hands
+        # out so a second probe cannot pick the same one.
+        xray_probe._reserved_ports.add(12345)
+        return 12345
+
+    monkeypatch.setattr(xray_probe, "_reserved_ports", set())
+    monkeypatch.setattr(xray_probe, "_quarantined_ports", {})
+    monkeypatch.setattr(xray_probe, "_free_local_port", _reserve)
+    monkeypatch.setattr(xray_probe, "_wait_for_port", AsyncMock(return_value=True))
+    monkeypatch.setattr(asyncio, "create_subprocess_exec", AsyncMock(return_value=proc))
+
+
+@pytest.mark.asyncio
+async def test_probe_keeps_the_port_reserved_when_the_kill_is_unconfirmed(
+    monkeypatch,
+    caplog,
+) -> None:
+    """An unconfirmed exit must not hand the port number back.
+
+    Releasing it would let the next probe bind the same number and read the
+    still-listening child's answers as its own, so the reservation stays, the
+    number is quarantined for later reclaiming, and the verdict is discarded as
+    a no-verdict.
+    """
+    proc = _ZombieProc()
+    _patch_probe_spawn(monkeypatch, proc)
+    monkeypatch.setattr(
+        xray_probe, "_https_probe_response", AsyncMock(return_value=(204, ""))
+    )
+    cfg = _make_cfg(address="93.184.216.34", port=443)
+    with caplog.at_level(logging.WARNING):
+        with pytest.raises(xray_probe._NoVerdictError):
+            await xray_probe_check(cfg, xray_path="/x", timeout=1.0)
+    assert proc.killed is True
+    assert xray_probe._reserved_ports == {12345}
+    # Quarantined, not simply forgotten: a later reservation re-proves the
+    # number instead of handing it out blind (see the quarantine tests above).
+    assert xray_probe._quarantined_ports == {12345: None}
+    assert "could not be confirmed dead" in caplog.text
+
+
+@pytest.mark.asyncio
+async def test_probe_does_not_quarantine_a_confirmed_termination(
+    monkeypatch,
+) -> None:
+    """A recorded exit code is proof: nothing is quarantined."""
+    proc = _ConfirmedDeadProc()
+    _patch_probe_spawn(monkeypatch, proc)
+    monkeypatch.setattr(
+        xray_probe, "_https_probe_response", AsyncMock(return_value=(204, ""))
+    )
+    cfg = _make_cfg(address="93.184.216.34", port=443)
+    assert await xray_probe_check(cfg, xray_path="/x", timeout=1.0) is not None
+    assert xray_probe._reserved_ports == set()
+    assert xray_probe._quarantined_ports == {}
+
+
+@pytest.mark.asyncio
+async def test_probe_releases_the_port_once_the_child_is_confirmed_gone(
+    monkeypatch,
+) -> None:
+    """A kill that records the exit code keeps the verdict and frees the port."""
+    proc = _ConfirmedDeadProc()
+    _patch_probe_spawn(monkeypatch, proc)
+    monkeypatch.setattr(
+        xray_probe, "_https_probe_response", AsyncMock(return_value=(204, ""))
+    )
+    cfg = _make_cfg(address="93.184.216.34", port=443)
+    assert await xray_probe_check(cfg, xray_path="/x", timeout=1.0) is not None
+    assert xray_probe._reserved_ports == set()
+
+
+@pytest.mark.asyncio
+async def test_probe_startup_failure_logs_both_captured_streams(
+    monkeypatch,
+    caplog,
+) -> None:
+    """Xray reports config errors on stdout at loglevel warning."""
+    _patch_probe_spawn(monkeypatch, _fake_xray_proc())
+    stderr_spy = MagicMock()
+    stdout_spy = MagicMock()
+    monkeypatch.setattr(xray_probe, "_log_probe_stderr", stderr_spy)
+    monkeypatch.setattr(xray_probe, "_log_probe_stdout", stdout_spy)
+    monkeypatch.setattr(xray_probe, "_wait_for_port", AsyncMock(return_value=False))
+    cfg = _make_cfg(address="93.184.216.34", port=443)
+    with caplog.at_level(logging.WARNING):
+        with pytest.raises(xray_probe._NoVerdictError):
+            await xray_probe_check(cfg, xray_path="/x", startup_timeout=0.1)
+    assert stderr_spy.call_count == 1
+    assert stdout_spy.call_count == 1
+    assert xray_probe._reserved_ports == set()
+
+
+@pytest.mark.asyncio
+async def test_child_streams_are_captured_readable_files(monkeypatch) -> None:
+    """Both streams reach real read-back files instead of DEVNULL.
+
+    ``mode == "rb+"`` is the whole point: a write-only handle makes
+    ``read()`` raise ``io.UnsupportedOperation`` (an ``OSError``), which the
+    diagnostic reader used to swallow, losing every startup error.
+    """
+    _patch_probe_spawn(monkeypatch, _fake_xray_proc())
+    monkeypatch.setattr(
+        xray_probe, "_https_probe_response", AsyncMock(return_value=(204, ""))
+    )
+    cfg = _make_cfg(address="93.184.216.34", port=443)
+    assert await xray_probe_check(cfg, xray_path="/x", timeout=1.0) is not None
+    spawn = asyncio.create_subprocess_exec
+    assert isinstance(spawn, AsyncMock)
+    kwargs = spawn.await_args.kwargs
+    assert kwargs["stdout"] is not kwargs["stderr"]
+    for stream in ("stdout", "stderr"):
+        assert kwargs[stream].mode == "rb+"
+        assert kwargs[stream].name.endswith(".log")
+
+
+@pytest.mark.asyncio
+async def test_probe_logs_diagnostics_when_the_child_dies_mid_request(
+    monkeypatch,
+) -> None:
+    """A crash between two probe requests is logged before the temp dir goes."""
+    proc = _fake_xray_proc()
+    _patch_probe_spawn(monkeypatch, proc)
+    stderr_spy = MagicMock()
+    stdout_spy = MagicMock()
+    monkeypatch.setattr(xray_probe, "_log_probe_stderr", stderr_spy)
+    monkeypatch.setattr(xray_probe, "_log_probe_stdout", stdout_spy)
+
+    async def _crash(**_kwargs: object) -> tuple[int, str]:
+        proc.returncode = 1
+        return (204, "")
+
+    monkeypatch.setattr(xray_probe, "_https_probe_response", _crash)
+    cfg = _make_cfg(address="93.184.216.34", port=443)
+    with pytest.raises(xray_probe._NoVerdictError):
+        await xray_probe_check(cfg, xray_path="/x", timeout=1.0)
+    assert stderr_spy.call_count == 1
+    assert stdout_spy.call_count == 1
+    assert xray_probe._reserved_ports == set()
+
+
+def test_log_probe_output_reads_the_handle_back_and_redacts(caplog, tmp_path) -> None:
+    """The capture is read through the same handle, with credentials masked."""
+    handle = (tmp_path / "stderr.log").open("w+b")
+    handle.write(b"config rejected: socks5://user:sup3rsecret@1.2.3.4:1080\n")
+    with caplog.at_level(logging.WARNING):
+        xray_probe._log_probe_stderr(
+            handle, tool="Xray", secrets=["sup3rsecret", "vpn-password-9"]
+        )
+    handle.close()
+    assert "config rejected" in caplog.text
+    assert "sup3rsecret" not in caplog.text
+    assert "//***@1.2.3.4:1080" in caplog.text
+
+
+def test_log_probe_output_is_bounded_and_tolerates_a_broken_handle(
+    caplog,
+    tmp_path,
+) -> None:
+    """A chatty child is truncated; an unreadable handle is not an error."""
+
+    class _Broken:
+        def seek(self, _offset: int) -> None:
+            raise io.UnsupportedOperation("not seekable")
+
+    handle = (tmp_path / "stdout.log").open("w+b")
+    handle.write(b"Z" * 9000)
+    with caplog.at_level(logging.WARNING):
+        xray_probe._log_probe_stdout(handle, tool="Xray")
+    handle.close()
+    assert caplog.text.count("Z") == xray_probe._PROBE_LOG_TAIL_CHARS
+
+    caplog.clear()
+    with caplog.at_level(logging.WARNING):
+        xray_probe._log_probe_stdout(None, tool="Xray")
+        xray_probe._log_probe_stdout(_Broken(), tool="Xray")
+    assert caplog.text == ""
+
+
+@pytest.mark.asyncio
+async def test_probe_timeout_only_failure_is_no_verdict(monkeypatch) -> None:
+    """Stalled probe URLs prove nothing about the server, so nothing is recorded."""
+    monkeypatch.setattr(
+        xray_probe, "time", ScriptedClock(monotonic=[0.0, 100.0, 100.0, 200.0])
+    )
+    _patch_probe_spawn(monkeypatch, _fake_xray_proc())
+    monkeypatch.setattr(
+        xray_probe, "_https_probe_response", AsyncMock(return_value=(None, ""))
+    )
+    cfg = _make_cfg(address="93.184.216.34", port=443)
+    with pytest.raises(xray_probe._NoVerdictError):
+        await xray_probe_check(
+            cfg,
+            xray_path="/x",
+            probe_urls=["https://a.example/1", "https://b.example/2", "https://c/3"],
+        )
+    assert xray_probe._reserved_ports == set()
+
+
+@pytest.mark.asyncio
+async def test_probe_definitive_failure_stays_dead(monkeypatch) -> None:
+    """A refusal that arrives fast is real evidence: dead still means dead."""
+    # A fast 503 first, then two URLs that burn the whole budget.
+    monkeypatch.setattr(
+        xray_probe,
+        "time",
+        ScriptedClock(monotonic=[0.0, 0.1, 0.2, 100.0, 100.1, 200.1]),
+    )
+    _patch_probe_spawn(monkeypatch, _fake_xray_proc())
+    monkeypatch.setattr(
+        xray_probe,
+        "_https_probe_response",
+        AsyncMock(side_effect=[(503, ""), (None, ""), (None, "")]),
+    )
+    cfg = _make_cfg(address="93.184.216.34", port=443)
+    assert (
+        await xray_probe_check(
+            cfg,
+            xray_path="/x",
+            probe_urls=[
+                "https://a.example/1",
+                "https://b.example/2",
+                "https://c.example/3",
+            ],
+        )
+        is None
+    )
+    assert xray_probe._reserved_ports == set()
+
+
+@pytest.mark.asyncio
+async def test_validate_xray_skips_a_malformed_pool_entry(monkeypatch, caplog) -> None:
+    """One unusable pool entry must not cost the config its other proxies."""
+    bad = "socks5://1.2.3.4:notaport"
+    good = "socks5://5.6.7.8:1080"
+    cfg = _make_cfg(address="93.184.216.34", port=443)
+    used: list[str | None] = []
+
+    async def _probe(_cfg, **kwargs):
+        used.append(kwargs["dial_proxy_url"])
+        if kwargs["dial_proxy_url"] == bad:
+            raise xray_probe._MalformedDialProxyError(bad, "bad port")
+        return 0.25
+
+    monkeypatch.setattr(xray_probe, "xray_probe_check", _probe)
+    # Fixed order so the malformed entry is the one under test (the rotation
+    # itself has its own coverage).
+    monkeypatch.setattr(
+        xray_probe, "_rotated_proxy_urls_for_config", lambda _cfg, _urls: [bad, good]
+    )
+    xray_probe._malformed_proxies_reported.clear()
+    with caplog.at_level(logging.WARNING):
+        result = await validate_configs_xray(
+            [cfg],
+            xray_path="/x",
+            probe_proxy_urls=[bad, good],
+            probe_via_proxies=True,
+            attempts_per_config=2,
+        )
+    assert result == [cfg]
+    assert cfg.is_alive is True
+    assert used == [bad, good]
+    assert "Skipping unusable probe proxy" not in caplog.text
+    # Nothing was left unprobed, so the aggregate no-verdict line stays quiet.
+    assert "got no verdict because every probe proxy" not in caplog.text
+
+
+@pytest.mark.asyncio
+async def test_validate_xray_only_malformed_proxy_is_a_logged_no_verdict(
+    monkeypatch,
+    caplog,
+) -> None:
+    """A config whose only proxy is malformed is unjudged, not dead."""
+    bad = "socks5://1.2.3.4:notaport"
+    cfg = _make_cfg(address="93.184.216.34", port=443)
+
+    async def _probe(_cfg, **_kwargs):
+        raise xray_probe._MalformedDialProxyError(bad, "bad port")
+
+    monkeypatch.setattr(xray_probe, "xray_probe_check", _probe)
+    with caplog.at_level(logging.WARNING):
+        assert (
+            await validate_configs_xray(
+                [cfg],
+                xray_path="/x",
+                probe_proxy_urls=[bad],
+                probe_via_proxies=True,
+                attempts_per_config=2,
+            )
+            == []
+        )
+    assert cfg.xray_was_checked is False
+    assert cfg.is_alive is None
+    assert "got no verdict because every probe proxy" in caplog.text
+
+
+@pytest.mark.asyncio
+async def test_validate_xray_every_attempt_malformed_is_a_no_verdict(
+    monkeypatch,
+) -> None:
+    """As many malformed entries as attempts: still no verdict, never dead."""
+    bad = ["socks5://1.2.3.4:notaport", "socks5://5.6.7.8:badscheme"]
+    cfg = _make_cfg(address="93.184.216.34", port=443)
+    tried: list[str | None] = []
+
+    async def _probe(_cfg, **kwargs):
+        tried.append(kwargs["dial_proxy_url"])
+        raise xray_probe._MalformedDialProxyError(
+            str(kwargs["dial_proxy_url"]), "unusable"
+        )
+
+    monkeypatch.setattr(xray_probe, "xray_probe_check", _probe)
+    monkeypatch.setattr(
+        xray_probe, "_rotated_proxy_urls_for_config", lambda _cfg, _urls: list(bad)
+    )
+    assert (
+        await validate_configs_xray(
+            [cfg],
+            xray_path="/x",
+            probe_proxy_urls=bad,
+            probe_via_proxies=True,
+            attempts_per_config=2,
+        )
+        == []
+    )
+    assert tried == bad
+    assert cfg.xray_was_checked is False
+    assert cfg.is_alive is None
+
+
+@pytest.mark.asyncio
+async def test_validate_xray_direct_proxy_check_skips_malformed_entries(
+    monkeypatch,
+) -> None:
+    """The extra direct-mode proxy search also moves past a bad entry."""
+    bad = "socks5://1.2.3.4:notaport"
+    good = "socks5://5.6.7.8:1080"
+    cfg = _make_cfg(address="93.184.216.34", port=443)
+    used: list[str | None] = []
+
+    async def _probe(_cfg, **kwargs):
+        used.append(kwargs["dial_proxy_url"])
+        if kwargs["dial_proxy_url"] == bad:
+            raise xray_probe._MalformedDialProxyError(bad, "bad port")
+        return 0.25
+
+    monkeypatch.setattr(xray_probe, "xray_probe_check", _probe)
+    monkeypatch.setattr(
+        xray_probe, "_rotated_proxy_urls_for_config", lambda _cfg, _urls: [bad, good]
+    )
+    assert await validate_configs_xray(
+        [cfg],
+        xray_path="/x",
+        probe_proxy_urls=[bad, good],
+        min_proxy_successes=1,
+    ) == [cfg]
+    assert used == [None, bad, good]
+    assert cfg.is_alive is True
+
+
+@pytest.mark.asyncio
+async def test_validate_xray_direct_proxy_check_all_malformed_is_a_no_verdict(
+    monkeypatch,
+) -> None:
+    """A primary success plus an unusable pool is not a dead config."""
+    bad = "socks5://1.2.3.4:notaport"
+    cfg = _make_cfg(address="93.184.216.34", port=443)
+
+    async def _probe(_cfg, **kwargs):
+        if kwargs["dial_proxy_url"] is None:
+            return 0.25
+        raise xray_probe._MalformedDialProxyError(bad, "bad port")
+
+    monkeypatch.setattr(xray_probe, "xray_probe_check", _probe)
+    monkeypatch.setattr(
+        xray_probe, "_rotated_proxy_urls_for_config", lambda _cfg, _urls: [bad]
+    )
+    assert (
+        await validate_configs_xray(
+            [cfg],
+            xray_path="/x",
+            probe_proxy_urls=[bad],
+            min_proxy_successes=1,
+        )
+        == []
+    )
+    assert cfg.xray_was_checked is False
+    assert cfg.is_alive is None
+
+
+@pytest.mark.asyncio
+async def test_probe_rejects_a_malformed_dial_proxy_before_spawning(
+    monkeypatch,
+) -> None:
+    """A bad dial proxy costs no subprocess and no port reservation."""
+    spawn = AsyncMock()
+    monkeypatch.setattr(xray_probe, "_free_local_port", lambda: 12345)
+    monkeypatch.setattr(asyncio, "create_subprocess_exec", spawn)
+    monkeypatch.setattr(xray_probe, "_reserved_ports", set())
+    cfg = _make_cfg(address="93.184.216.34", port=443)
+    with pytest.raises(xray_probe._MalformedDialProxyError):
+        await xray_probe_check(
+            cfg, xray_path="/x", dial_proxy_url="socks5://1.2.3.4:notaport"
+        )
+    spawn.assert_not_awaited()
+    assert xray_probe._reserved_ports == set()
+
+
+def test_proxy_outbound_logs_an_unusable_scheme(caplog) -> None:
+    """An unsupported scheme is reported, not silently dropped."""
+    with caplog.at_level(logging.WARNING):
+        assert _proxy_outbound("ftp://1.2.3.4:21") is None
+    assert "Skipping unusable proxy url" in caplog.text
+
+
+def test_probe_output_secrets_cover_credentials_and_proxy_userinfo() -> None:
+    """Both credential halves and the dial-proxy userinfo are masked."""
+    cfg = _make_cfg(protocol="trojan", uuid_or_password="vpn-password-9")
+    secrets = xray_probe._probe_output_secrets(
+        cfg, "socks5://puser:ppass-7@1.2.3.4:1080"
+    )
+    assert "vpn-password-9" in secrets
+    assert "puser" in secrets
+    assert "ppass-7" in secrets
+    assert "puser:ppass-7" not in secrets
+    redacted = xray_probe._redact_probe_output(
+        "socks5://puser:ppass-7@1.2.3.4:1080 with vpn-password-9", secrets
+    )
+    assert "puser" not in redacted
+    assert "ppass-7" not in redacted
+    assert "vpn-password-9" not in redacted
+    # A very short secret is left alone: masking it would shred every word.
+    assert xray_probe._redact_probe_output("abc def", ["ab"]) == "abc def"
+    assert xray_probe._probe_output_secrets(cfg, None) == ("vpn-password-9",)
+    # An unparsable proxy URL contributes no secret and does not raise.
+    assert xray_probe._probe_output_secrets(cfg, "socks5://[bad:1080") == (
+        "vpn-password-9",
+    )
+
+
+def test_malformed_proxy_is_reported_once_per_url(caplog) -> None:
+    """One operator typo must not print the same WARNING per candidate."""
+    xray_probe._malformed_proxies_reported.clear()
+    with caplog.at_level(logging.DEBUG):
+        for _ in range(3):
+            xray_probe._note_malformed_dial_proxy(
+                "socks5://user:secret@1.2.3.4:notaport", "bad port"
+            )
+    warnings = [r for r in caplog.records if r.levelno == logging.WARNING]
+    assert sum("Skipping unusable probe proxy" in r.message for r in warnings) == 1
+    assert "secret" not in caplog.text
+    xray_probe._malformed_proxies_reported.clear()
+
+
+@pytest.mark.asyncio
+async def test_corrupt_proxy_baseline_does_not_crash_stage() -> None:
+    """A non-numeric proxy latency baseline must not abort the Xray stage.
+
+    Reproduction: proxy_latency_ms={"socks5://p1:1080": "bad"} raised
+    ValueError inside the success path, which the stage recorded as a
+    per-config exception (no verdict) instead of a 500 ms pass. Fail-closed
+    to zero so the raw measurement stands.
+    """
+    from src.validators.xray_probe import validate_configs_xray
+
+    cfg = _make_cfg()
+
+    async def fake_check(_cfg, **_kwargs):
+        return 0.5
+
+    with patch("src.validators.xray_probe.xray_probe_check", fake_check):
+        result = await validate_configs_xray(
+            [cfg],
+            xray_path="/usr/bin/xray",
+            timeout=5.0,
+            probe_proxy_urls=["socks5://p1:1080"],
+            probe_via_proxies=True,
+            proxy_latency_ms={"socks5://p1:1080": "bad"},  # type: ignore[dict-item]
+        )
+    assert len(result) == 1
+    assert cfg.latency_ms == 500.0

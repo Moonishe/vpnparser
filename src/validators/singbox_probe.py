@@ -1,10 +1,7 @@
-"""L3 validator for QUIC protocols (hysteria2/tuic) via sing-box.
+"""L3 validator for protocols supported by sing-box but not Xray.
 
-Xray-core cannot speak hysteria2/tuic, so those configs used to die in the
-Xray stage as "unsupported" no matter how alive the servers were. sing-box
-natively dials both; this module runs one sing-box instance per config with
-a local SOCKS inbound — the exact shape :mod:`src.validators.xray_probe`
-uses — and performs the same HTTPS probes through it.
+sing-box handles Hysteria2, TUIC, AnyTLS and ShadowTLS with the same
+one-process-per-config SOCKS probe used by :mod:`src.validators.xray_probe`.
 """
 
 from __future__ import annotations
@@ -13,42 +10,105 @@ import asyncio
 import contextlib
 import json
 import logging
+import math
 import os
 import shutil
-import subprocess
 import tempfile
 import time
+from collections.abc import Sequence
 from pathlib import Path
 from typing import Any, BinaryIO
 from urllib.parse import unquote, urlparse
 
-from src.parsers.base import Config
+from src.parsers.base import (
+    Config,
+    _coerce_port,
+    parse_tuic_credential,
+    resolve_verification,
+    transport_verdict,
+)
 from src.utils.net import redact_proxy_url
+from src.utils.paths import project_root
+from src.utils.win_job import ProcessJob
 from src.validators.address_guard import (
     filter_public_configs,
     is_blocked_literal,
-    resolve_pinned_address,
+    resolve_pinned_addresses,
 )
 from src.validators.xray_probe import (
     _DEFAULT_ACCEPTED_STATUS_CODES,
+    _PROBE_TIMEOUT_FRACTION,
+    _PROBE_TIMEOUTS_TO_BAIL,
+    _attach_probe_to_job,
+    _child_env,
+    _close_probe_logs,
     _free_local_port,
     _https_probe_response,
+    _is_rooted_path,
+    _log_probe_output,
+    _MalformedDialProxyError,
     _normalize_probe_urls,
     _NoVerdictError,
+    _probe_output_secrets,
+    _quarantine_local_port,
+    _raise_if_timeout_only,
+    _reject_malformed_dial_proxy,
     _release_local_port,
     _resolve_configured_path,
     _rotated_proxy_urls_for_config,
     _server_name,
     _sweep_stale_probe_dirs,
+    _terminate_probe_process,
     _wait_for_port,
     _which_in_path,
 )
 
 logger = logging.getLogger(__name__)
 
-_SUPPORTED_PROTOCOLS = {"hysteria2", "tuic"}
+_SUPPORTED_PROTOCOLS = {"hysteria2", "tuic", "anytls", "shadowtls"}
 
-_PROJECT_ROOT = Path(__file__).resolve().parents[2]
+
+def _hysteria_server_ports(spec: str) -> list[str] | None:
+    if not isinstance(spec, str):
+        return None
+    ports: list[str] = []
+    for entry in spec.split(","):
+        bounds = entry.split("-")
+        if len(bounds) > 2 or any(
+            not bound or len(bound) > 5 or not bound.isascii() or not bound.isdigit()
+            for bound in bounds
+        ):
+            return None
+        start = int(bounds[0])
+        end = int(bounds[-1])
+        if not (1 <= start <= end <= 65535):
+            return None
+        ports.append(f"{start}:{end}")
+    return ports or None
+
+
+def apply_singbox_location_asset(explicit_asset: str | None = None) -> str | None:
+    """Point the sing-box child process at the configured asset directory.
+
+    Counterpart of xray_probe.apply_xray_location_asset: the schema accepted
+    ``validator.singbox_location_asset`` but nothing read it, so the key was a
+    silent no-op while only the env var had any effect.
+    """
+    for candidate in (explicit_asset, os.environ.get("SINGBOX_LOCATION_ASSET")):
+        if not candidate:
+            continue
+        text = str(candidate).strip()
+        if not text:
+            continue
+        resolved = text if _is_rooted_path(text) else str(project_root() / text)
+        if Path(resolved).is_dir():
+            os.environ["SINGBOX_LOCATION_ASSET"] = resolved
+            return resolved
+        logger.warning("sing-box location asset %r is not a directory — ignored.", text)
+    # No candidate resolved. The environment value, if any, was evaluated above
+    # and rejected, so returning it would hand back a path that does not exist
+    # (see apply_xray_location_asset for the full reasoning).
+    return None
 
 
 def find_singbox_executable(explicit_path: str | None = None) -> str | None:
@@ -90,6 +150,10 @@ def _socks_dial_proxy(proxy_url: str) -> dict[str, Any] | None:
     # mixes both kinds, and rejecting http here silently failed every QUIC probe
     # behind an http proxy while the Xray stage dialled it fine.
     if scheme not in {"socks", "socks5", "http"} or not parsed.hostname:
+        logger.warning(
+            "Skipping unusable proxy url (unsupported scheme or no host): %r",
+            redact_proxy_url(proxy_url),
+        )
         return None
     outbound: dict[str, Any] = {
         "tag": "dial-proxy",
@@ -115,16 +179,66 @@ def build_singbox_config(
     *,
     dial_proxy_url: str | None = None,
     pinned_address: str | None = None,
+    allow_insecure_tls: bool = False,
 ) -> dict[str, Any] | None:
     """Build a minimal sing-box config with one outbound and a SOCKS inbound.
 
     ``pinned_address`` (a validated public IP literal) replaces the connect
     address while ``tls.server_name`` keeps the hostname — the same DNS
     rebinding guard as the Xray builder.
+
+    ``None`` means "not expressible / not trustworthy enough to probe" and the
+    caller reports the config as unsupported. Certificate verification is the
+    one thing this stage relaxes only on an explicit operator opt-in: see
+    :data:`~src.parsers.base.INSECURE_L3_POLICY` and
+    :data:`~src.parsers.base.ALLOW_INSECURE_TLS_SETTING`.
+
+    ``allow_insecure_tls`` is the operator's
+    ``validator.allow_insecure_tls`` value. It must be the same value the
+    output twins are given: a config probed with verification on and published
+    with it off (or the reverse) is not a config anybody verified.
     """
     connect_address = pinned_address or cfg.address
     protocol = str(cfg.protocol or "").lower()
     if protocol not in _SUPPORTED_PROTOCOLS:
+        return None
+    port = _coerce_port(cfg.port)
+    if port is None:
+        return None
+    if cfg.tls_insecure is not None and not isinstance(cfg.tls_insecure, bool):
+        return None
+    # sing-box has no certificate-pinning option, so it cannot enforce a pin:
+    # a pinned config is unsupported here (a capability gap that fails closed).
+    # An explicit bypass is refused by default and honoured only with the
+    # operator's setting — the same contract the Xray probe applies. See
+    # src.parsers.base.INSECURE_L3_POLICY.
+    verification = resolve_verification(
+        cfg,
+        supports_pin=False,
+        allow_insecure_tls=allow_insecure_tls,
+    )
+    if not verification.allowed:
+        logger.debug(
+            "Refusing sing-box probe of %s:%s: %s.",
+            cfg.address,
+            cfg.port,
+            verification.reason,
+        )
+        return None
+    # A TCP header obfuscation is meaningless for the four protocols this stage
+    # serves: hysteria2/tuic run over QUIC and anytls/shadowtls carry their own
+    # TLS framing, so there is no stream for a header to obfuscate. Probing the
+    # bare endpoint anyway would certify something a subscriber's client never
+    # dials, so an inexpressible header is refused here as well (the twins
+    # refuse it with the same reason).
+    transport = transport_verdict(cfg)
+    if not transport.allowed:
+        logger.debug(
+            "Refusing sing-box probe of %s:%s: %s.",
+            cfg.address,
+            cfg.port,
+            transport.reason,
+        )
         return None
 
     # Reuse xray's SNI validation so an attacker-controlled SNI cannot inject
@@ -132,9 +246,12 @@ def build_singbox_config(
     server_name = _server_name(cfg)
     tls: dict[str, Any] = {
         "enabled": True,
-        # Free-list QUIC servers overwhelmingly use self-signed certificates;
-        # the TLS stage of this pipeline is equally non-verifying.
-        "insecure": True,
+        # True ONLY with the operator's allow_insecure_tls, and then only for a
+        # link that asked for the bypass and carries no pin (a pin cannot be
+        # enforced here at all, so verification.bypass and a pin are mutually
+        # exclusive). The default keeps the shipped "never true" invariant: an
+        # explicit verification bypass was refused above.
+        "insecure": verification.bypass,
     }
     if server_name:
         tls["server_name"] = server_name
@@ -151,31 +268,59 @@ def build_singbox_config(
         "tag": "vpn",
         "type": protocol,
         "server": connect_address,
-        "server_port": int(cfg.port),
+        "server_port": port,
         "tls": tls,
     }
+    if protocol == "hysteria2" and cfg.hopping_port_range:
+        server_ports = _hysteria_server_ports(cfg.hopping_port_range)
+        if server_ports is None:
+            return None
+        outbound.pop("server_port")
+        outbound["server_ports"] = server_ports
     if protocol == "hysteria2":
         outbound["password"] = cfg.uuid_or_password
-        # Salamander obfuscation must be forwarded: probing an obfs-required
-        # server without it marks a working config dead.
-        obfs = getattr(cfg, "obfs", None)
-        if obfs:
-            outbound["obfs"] = str(obfs)
-            obfs_password = getattr(cfg, "obfs_password", None)
-            if obfs_password:
-                outbound["obfs_password"] = str(obfs_password)
-    else:  # tuic v5: "uuid:password"; the token-only v4 format has no colon
-        credential = str(cfg.uuid_or_password or "")
-        uuid_part, separator, password_part = credential.partition(":")
-        if not separator or not uuid_part.strip() or not password_part.strip():
+        obfs = str(getattr(cfg, "obfs", None) or "").strip().lower()
+        if obfs and obfs != "salamander":
             return None
-        outbound["uuid"] = uuid_part.strip()
-        outbound["password"] = password_part.strip()
-        # Honour the link's congestion control when the parser stored one;
-        # Mihomo/sing-box default to bbr, which the probe also used blindly —
-        # a server configured for cubic rejected the bbr handshake.
-        cc = getattr(cfg, "congestion_control", None)
-        outbound["congestion_control"] = str(cc) if cc else "bbr"
+        if obfs:
+            obfs_password = str(getattr(cfg, "obfs_password", None) or "").strip()
+            if not obfs_password:
+                return None
+            outbound["obfs"] = {"type": obfs, "password": obfs_password}
+    elif protocol == "anytls":
+        if not cfg.uuid_or_password:
+            return None
+        outbound["password"] = cfg.uuid_or_password
+    elif protocol == "shadowtls":
+        version = cfg.shadowtls_version
+        if version not in (1, 2, 3):
+            return None
+        outbound["version"] = version
+        if version in (2, 3):
+            if not cfg.uuid_or_password:
+                return None
+            outbound["password"] = cfg.uuid_or_password
+    else:
+        credential = parse_tuic_credential(cfg.uuid_or_password)
+        # A v4 opaque token (one credential that may contain ':') is not
+        # expressible as a sing-box v5 pair; the credential rule itself — the
+        # verbatim uuid/password split, shared with the Clash writer via
+        # src.parsers.base.parse_tuic_credential — decides that, so a password
+        # really ending in %20/%09 is dialled as stored instead of silently
+        # re-stripped into a different one.
+        if credential is None or not credential.is_v5:
+            return None
+        outbound["uuid"] = credential.uuid
+        outbound["password"] = credential.secret
+        cc = str(getattr(cfg, "congestion_control", None) or "cubic").strip().lower()
+        if cc not in ("bbr", "cubic", "new_reno"):
+            return None
+        outbound["congestion_control"] = cc
+        urm = str(getattr(cfg, "udp_relay_mode", None) or "").strip().lower()
+        if urm and urm not in ("native", "quic"):
+            return None
+        if urm:
+            outbound["udp_relay_mode"] = urm
 
     outbounds: list[dict[str, Any]] = [outbound]
     if dial_proxy_url:
@@ -201,25 +346,42 @@ def build_singbox_config(
     }
 
 
-def is_singbox_supported(cfg: Config) -> bool:
-    return build_singbox_config(cfg, 1) is not None
+def is_singbox_supported(cfg: Config, *, allow_insecure_tls: bool = False) -> bool:
+    """Whether *cfg* can be expressed as a sing-box outbound (and probed).
+
+    ``allow_insecure_tls`` is the operator's
+    :data:`~src.parsers.base.ALLOW_INSECURE_TLS_SETTING` value: without it a
+    link asking to skip certificate verification is unsupported here, exactly
+    as it is at publication.
+    """
+    return (
+        build_singbox_config(cfg, 1, allow_insecure_tls=allow_insecure_tls) is not None
+    )
 
 
-def _log_probe_stderr(fh: BinaryIO, *, tool: str) -> None:
-    """Log a bounded tail of a probe process's stderr temp file.
+def _log_probe_stderr(
+    fh: BinaryIO | None,
+    *,
+    tool: str,
+    secrets: Sequence[str] = (),
+) -> None:
+    """Log a bounded tail of a probe process's stderr capture.
 
     Mirrors xray_probe._log_probe_stderr: DEVNULL made a startup failure
     undiagnosable (the exit code was logged, but not WHY the generated
     config was rejected). A temp file cannot deadlock like an unread PIPE.
     """
-    try:
-        fh.seek(0)
-        data = fh.read(8192)
-    except OSError:
-        return
-    text = data.decode("utf-8", errors="replace").strip()
-    if text:
-        logger.warning("%s startup output: %s", tool, text[-2000:])
+    _log_probe_output(fh, tool=tool, stream="stderr", secrets=secrets)
+
+
+def _log_probe_stdout(
+    fh: BinaryIO | None,
+    *,
+    tool: str,
+    secrets: Sequence[str] = (),
+) -> None:
+    """Log a bounded tail of a probe process's stdout capture."""
+    _log_probe_output(fh, tool=tool, stream="stdout", secrets=secrets)
 
 
 async def singbox_probe_check(
@@ -236,8 +398,15 @@ async def singbox_probe_check(
     pin_address: bool = True,
     resolve_timeout: float = 5.0,
     per_config_timeout: float | None = None,
+    allow_insecure_tls: bool = False,
 ) -> float | None:
-    """Public wrapper: applies the optional per-config ceiling (see body)."""
+    """Public wrapper: applies the optional per-config ceiling (see body).
+
+    ``allow_insecure_tls`` is the operator's
+    ``validator.allow_insecure_tls`` value (see
+    :data:`~src.parsers.base.ALLOW_INSECURE_TLS_SETTING`); it must match what
+    the output twins are given.
+    """
     if per_config_timeout is None or per_config_timeout <= 0:
         return await _singbox_probe_check_body(
             cfg,
@@ -251,6 +420,7 @@ async def singbox_probe_check(
             startup_timeout=startup_timeout,
             pin_address=pin_address,
             resolve_timeout=resolve_timeout,
+            allow_insecure_tls=allow_insecure_tls,
         )
     try:
         async with asyncio.timeout(per_config_timeout):
@@ -266,6 +436,7 @@ async def singbox_probe_check(
                 startup_timeout=startup_timeout,
                 pin_address=pin_address,
                 resolve_timeout=resolve_timeout,
+                allow_insecure_tls=allow_insecure_tls,
             )
     except TimeoutError:
         logger.warning(
@@ -293,15 +464,9 @@ async def _singbox_probe_check_body(
     startup_timeout: float = 4.0,
     pin_address: bool = True,
     resolve_timeout: float = 5.0,
+    allow_insecure_tls: bool = False,
 ) -> float | None:
-    """Run real HTTPS probes through one sing-box outbound.
-
-    ``pin_address`` mirrors :func:`xray_probe.xray_probe_check`: resolve once,
-    connect to the validated literal, keep the hostname only in ``tls.server_name``.
-
-    Returns the successful probe's latency in seconds, or ``None`` on
-    failure — the same contract as :func:`xray_probe.xray_probe_check`.
-    """
+    """Run real HTTPS probes through one sing-box outbound."""
     if is_blocked_literal(cfg.address):
         logger.warning(
             "Refusing sing-box probe of non-public address %s:%s.",
@@ -310,13 +475,15 @@ async def _singbox_probe_check_body(
         )
         return None
 
-    pinned_address: str | None = None
+    pinned_addresses: list[str | None] = []
     if pin_address:
-        pinned_address = await resolve_pinned_address(
-            cfg.address,
-            timeout=resolve_timeout,
+        pinned_addresses.extend(
+            await resolve_pinned_addresses(
+                cfg.address,
+                timeout=resolve_timeout,
+            )
         )
-        if pinned_address is None:
+        if not pinned_addresses:
             logger.warning(
                 "sing-box probe of %s:%s skipped — no validated public "
                 "address (DNS pin failed).",
@@ -324,19 +491,62 @@ async def _singbox_probe_check_body(
                 cfg.port,
             )
             raise _NoVerdictError("DNS pin failed")
+    else:
+        pinned_addresses = [None]
 
+    for pinned_address in pinned_addresses:
+        result = await _singbox_probe_pinned(
+            cfg,
+            singbox_path=singbox_path,
+            probe_urls=probe_urls,
+            min_probe_successes=min_probe_successes,
+            accepted_status_codes=accepted_status_codes,
+            dial_proxy_url=dial_proxy_url,
+            verify_probe_tls=verify_probe_tls,
+            timeout=timeout,
+            startup_timeout=startup_timeout,
+            pinned_address=pinned_address,
+            allow_insecure_tls=allow_insecure_tls,
+        )
+        if result is not None:
+            return result
+    return None
+
+
+async def _singbox_probe_pinned(
+    cfg: Config,
+    *,
+    singbox_path: str,
+    probe_urls: list[str] | tuple[str, ...] | None,
+    min_probe_successes: int,
+    accepted_status_codes: set[int] | None,
+    dial_proxy_url: str | None,
+    verify_probe_tls: bool,
+    timeout: float,
+    startup_timeout: float,
+    pinned_address: str | None,
+    allow_insecure_tls: bool = False,
+) -> float | None:
+    # An unusable dial proxy says nothing about the config under test, so it is
+    # rejected before anything is reserved: the caller skips the entry and
+    # tries the next proxy instead of losing every remaining attempt.
+    _reject_malformed_dial_proxy(dial_proxy_url, check=_socks_dial_proxy)
     try:
         socks_port = _free_local_port()
     except OSError as exc:
         logger.warning("Cannot reserve a local SOCKS port for sing-box: %s", exc)
         raise _NoVerdictError("no free local port") from exc
 
+    # Set when the child could not be confirmed gone: the verdict is discarded
+    # and the port number stays reserved (see _terminate_probe_process).
+    exit_ambiguous = False
     try:
         sb_config = build_singbox_config(
             cfg,
             socks_port,
             dial_proxy_url=dial_proxy_url,
             pinned_address=pinned_address,
+            allow_insecure_tls=allow_insecure_tls,
         )
         if sb_config is None:
             raise _NoVerdictError("cannot build sing-box config")
@@ -344,6 +554,7 @@ async def _singbox_probe_check_body(
         urls = _normalize_probe_urls(None, probe_urls)
         required_successes = min(len(urls), max(1, min_probe_successes))
         accepted = accepted_status_codes or _DEFAULT_ACCEPTED_STATUS_CODES
+        secrets = _probe_output_secrets(cfg, dial_proxy_url)
 
         with tempfile.TemporaryDirectory(
             prefix="vpnparser-singbox-",
@@ -351,32 +562,54 @@ async def _singbox_probe_check_body(
         ) as tmpdir:
             config_path = Path(tmpdir) / "config.json"
             config_path.write_text(json.dumps(sb_config), encoding="utf-8")
-            # stderr to a temp file: see _log_probe_stderr. Not a pipe (a
-            # chatty process would deadlock an unread PIPE buffer) and not
-            # DEVNULL (a bare exit code does not diagnose a bad config).
-            err_fh = (Path(tmpdir) / "stderr.log").open("wb")
+            # "w+b", not "wb": the diagnostic readers below read these handles
+            # back and read() on a write-only BufferedWriter raises
+            # io.UnsupportedOperation (an OSError subclass), which its
+            # `except OSError` swallowed — so the startup diagnostics were
+            # never logged. Both streams are captured: a startup error lands in
+            # either of them depending on the build.
+            err_fh = (Path(tmpdir) / "stderr.log").open("w+b")
+            out_fh = (Path(tmpdir) / "stdout.log").open("w+b")
+            # Opened before the spawn so the child can be in it from the
+            # moment it exists. Inert (and free) off Windows.
+            job = ProcessJob()
             try:
                 proc = await asyncio.create_subprocess_exec(
                     singbox_path,
                     "run",
                     "-c",
                     str(config_path),
-                    stdout=subprocess.DEVNULL,
+                    stdout=out_fh,
                     stderr=err_fh,
+                    env=_child_env(),
+                    cwd=tmpdir,
                 )
             except OSError as exc:
-                err_fh.close()
+                job.close()
+                _close_probe_logs(err_fh, out_fh)
                 logger.warning("Cannot start sing-box from %s: %s", singbox_path, exc)
                 raise _NoVerdictError("cannot start sing-box") from exc
+            except BaseException:
+                # Cancellation / non-OSError leaked the handles (and the temp dir
+                # on Windows): the closing `finally` belongs to the next block.
+                job.close()
+                _close_probe_logs(err_fh, out_fh)
+                raise
+            _attach_probe_to_job(job, proc)
+            verdict: float | None = None
             try:
                 if not await _wait_for_port(socks_port, startup_timeout, proc=proc):
-                    _log_probe_stderr(err_fh, tool="sing-box")
-                    raise _NoVerdictError("sing-box startup timeout")
+                    _log_probe_stderr(err_fh, tool="sing-box", secrets=secrets)
+                    _log_probe_stdout(out_fh, tool="sing-box", secrets=secrets)
+                    raise _NoVerdictError("sing-box startup failed")
                 successes = 0
                 failures_allowed = len(urls) - required_successes
                 failures = 0
                 success_latency: float | None = None
                 consecutive_full_timeouts = 0
+                # Distinguishes "the tunnel never answered" from "the server
+                # answered and refused" — see _raise_if_timeout_only.
+                saw_definitive_failure = False
                 for url in urls:
                     probe_started = time.monotonic()
                     status_code, _body = await _https_probe_response(
@@ -385,51 +618,89 @@ async def _singbox_probe_check_body(
                         timeout=timeout,
                         verify_tls=verify_probe_tls,
                     )
+                    if proc.returncode is not None:
+                        # The child died mid-request: log what it said before
+                        # the temp dir and its output go away.
+                        _log_probe_stderr(err_fh, tool="sing-box", secrets=secrets)
+                        _log_probe_stdout(out_fh, tool="sing-box", secrets=secrets)
+                        raise _NoVerdictError("sing-box exited during probe")
                     elapsed = time.monotonic() - probe_started
                     if status_code in accepted:
                         consecutive_full_timeouts = 0
                         successes += 1
                         success_latency = time.monotonic() - probe_started
                         if successes >= required_successes:
-                            return success_latency
+                            verdict = success_latency
+                            break
                         continue
                     failures += 1
-                    if elapsed >= timeout * 0.9:
+                    if elapsed >= timeout * _PROBE_TIMEOUT_FRACTION:
                         consecutive_full_timeouts += 1
-                        if consecutive_full_timeouts >= 2:
-                            return None
+                        if consecutive_full_timeouts >= _PROBE_TIMEOUTS_TO_BAIL:
+                            _raise_if_timeout_only(
+                                failures=failures,
+                                saw_definitive_failure=saw_definitive_failure,
+                                tool="sing-box",
+                                url=url,
+                            )
+                            break
                     else:
                         consecutive_full_timeouts = 0
+                        saw_definitive_failure = True
                     if failures > failures_allowed:
-                        return None
-                return success_latency if successes >= required_successes else None
+                        _raise_if_timeout_only(
+                            failures=failures,
+                            saw_definitive_failure=saw_definitive_failure,
+                            tool="sing-box",
+                            url=url,
+                        )
+                        break
+                else:
+                    # The URLs ran out below the required successes (a success
+                    # that meets the bar breaks out of the loop above). An empty
+                    # list means there was nothing to probe at all.
+                    _raise_if_timeout_only(
+                        failures=failures,
+                        saw_definitive_failure=saw_definitive_failure,
+                        tool="sing-box",
+                        url=urls[-1] if urls else "<no probe url>",
+                    )
             finally:
-                with contextlib.suppress(Exception):
-                    err_fh.close()
-                if proc.returncode is None:
-                    proc.terminate()
-                    try:
-                        await asyncio.wait_for(proc.wait(), timeout=2.0)
-                    except TimeoutError:
-                        proc.kill()
-                        with contextlib.suppress(Exception):
-                            await proc.wait()
-                    except asyncio.CancelledError:
-                        # A second cancellation (stage shutdown) arriving
-                        # during the grace wait must not skip the kill.
-                        proc.kill()
-                        with contextlib.suppress(Exception):
-                            await proc.wait()
-                        raise
-                # Same credential-at-rest shrink as the Xray probe: wipe the
-                # cleartext config now instead of waiting for the context
-                # cleanup (which Windows may delay on open handles).
-                with contextlib.suppress(Exception):
-                    config_path.unlink()
-                with contextlib.suppress(Exception):
-                    shutil.rmtree(tmpdir, ignore_errors=True)
+                try:
+                    exited, cancelled = await _terminate_probe_process(proc)
+                    exit_ambiguous = not exited
+                    _close_probe_logs(err_fh, out_fh)
+                    with contextlib.suppress(Exception):
+                        config_path.unlink()
+                    with contextlib.suppress(Exception):
+                        shutil.rmtree(tmpdir, ignore_errors=True)
+                    if cancelled:
+                        raise asyncio.CancelledError
+                finally:
+                    # Last resort, and deliberately after everything above: see
+                    # the same block in xray_probe. Closing the job terminates
+                    # whatever it still holds, which is what keeps an
+                    # interrupted run from leaving sing-box children behind.
+                    job.close()
+        if exit_ambiguous:
+            logger.warning(
+                "sing-box probe of %s:%s could not be confirmed dead after "
+                "kill(); keeping the SOCKS port %d reserved and discarding the "
+                "verdict.",
+                cfg.address,
+                cfg.port,
+                socks_port,
+            )
+            raise _NoVerdictError("sing-box process did not confirm termination")
+        return verdict
     finally:
-        _release_local_port(socks_port)
+        # Never hand a number back that the child may still be listening on:
+        # quarantine it instead, so a later probe cannot read this child's
+        # answers as its own until a bind proves the listener gone.
+        if exit_ambiguous:
+            _quarantine_local_port(socks_port)
+        else:
+            _release_local_port(socks_port)
 
 
 async def validate_configs_singbox(
@@ -441,6 +712,7 @@ async def validate_configs_singbox(
     attempts_per_config: int = 1,
     min_attempt_successes: int = 1,
     probe_proxy_urls: list[str] | tuple[str, ...] | None = None,
+    probe_via_proxies: bool = True,
     proxy_latency_ms: dict[str, float] | None = None,
     verify_probe_tls: bool = True,
     check_hostnames: bool = True,
@@ -451,20 +723,30 @@ async def validate_configs_singbox(
     max_alive: int = 0,
     deadline: float | None = None,
     per_config_timeout: float | None = None,
+    per_config_deadlines: dict[int, float] | None = None,
+    allow_insecure_tls: bool = False,
 ) -> list[Config]:
     """Return QUIC configs that pass a real HTTPS probe through sing-box.
 
-    Probes always dial through the SOCKS pool when one is given — QUIC
-    endpoints face the same datacenter-egress filtering the Xray stage works
-    around — with the direct path as the empty-pool fallback. The Xray
-    bookkeeping fields (``xray_was_checked`` & co) are reused so health
-    history, run-summary and the Telegram reporter treat this as the same
-    L3 verdict.
+    Probes dial through the SOCKS pool when one is given — QUIC endpoints
+    face the same datacenter-egress filtering the Xray stage works around —
+    with the direct path as the empty-pool fallback. ``probe_via_proxies``
+    carries the caller's effective decision (the Xray stage resolves
+    ``xray_probe_via_proxies`` plus its per-list override before calling):
+    when it is false the pool is ignored and every probe is direct, so a
+    caller that still hands over pool URLs cannot force a foreign-SOCKS
+    probe on a list that opted out of it. The Xray bookkeeping fields
+    (``xray_was_checked`` & co) are reused so health history, run-summary
+    and the Telegram reporter treat this as the same L3 verdict.
 
     ``deadline`` (absolute ``time.monotonic()``) past which no NEW candidate
     starts: without it this stage was unbounded — ``xray_stage_budget_minutes``
     only reached the Xray pass, so the QUIC stage could outlive the whole
-    budget on its own.
+    budget on its own. ``per_config_deadlines`` can carry one absolute
+    per-config ceiling across repeated calls for the same config.
+
+    ``allow_insecure_tls`` is the operator's ``validator.allow_insecure_tls``
+    value; it must match what the output twins are given.
     """
     if not configs:
         return []
@@ -490,15 +772,25 @@ async def validate_configs_singbox(
     alive: list[Config] = []
     alive_lock = asyncio.Lock()
     done_event = asyncio.Event()
-    proxy_urls = [url for url in (probe_proxy_urls or []) if str(url).strip()]
+    # The caller's decision wins over the URLs it handed over: an opted-out
+    # list must be probed directly, never through the pool.
+    proxy_urls = (
+        [url for url in (probe_proxy_urls or []) if str(url).strip()]
+        if probe_via_proxies
+        else []
+    )
     probe_targets = _normalize_probe_urls(None, probe_urls)
     budget_skipped = 0
     done_count = 0
     no_verdict_count = 0
     total_count = len(configs)
+    # One aggregate line for the whole stage: the per-URL warning already says
+    # which pool entry is broken, this says how much of the run it cost.
+    unusable_proxy_no_verdict = 0
 
     async def _check_one(cfg: Config) -> None:
         nonlocal budget_skipped, done_count, no_verdict_count
+        nonlocal unusable_proxy_no_verdict
         if done_event.is_set():
             return
         async with semaphore:
@@ -508,11 +800,28 @@ async def validate_configs_singbox(
             # the deadline get no verdict (xray_was_checked stays False), so
             # the health history records nothing against them and the next
             # run probes them first.
-            if deadline is not None and time.monotonic() > deadline:
+            if deadline is not None and time.monotonic() >= deadline:
                 budget_skipped += 1
                 cfg.xray_was_checked = False
                 cfg.is_alive = None
                 return
+            config_deadline: float | None = None
+            if per_config_deadlines is not None:
+                config_deadline = per_config_deadlines.get(id(cfg))
+            if (
+                per_config_timeout is not None
+                and per_config_timeout > 0
+                and config_deadline is None
+            ):
+                config_deadline = time.monotonic() + per_config_timeout
+                if per_config_deadlines is not None:
+                    per_config_deadlines[id(cfg)] = config_deadline
+
+            def remaining_budget() -> float | None:
+                if config_deadline is None:
+                    return None
+                return config_deadline - time.monotonic()
+
             cfg.xray_was_checked = True
             attempts = max(1, attempts_per_config)
             required_attempts = min(attempts, max(1, min_attempt_successes))
@@ -523,16 +832,49 @@ async def validate_configs_singbox(
             attempt_proxies = (
                 _rotated_proxy_urls_for_config(cfg, proxy_urls) if proxy_urls else []
             )
+            # Pool entries no builder can use: collected so the attempt moves on
+            # to the next proxy instead of losing the whole attempt loop.
+            unusable_proxies: set[str] = set()
+            malformed_skips = 0
+
+            def _next_dial_proxy(attempt_index: int) -> str | None:
+                if not attempt_proxies:
+                    return None
+                for offset in range(len(attempt_proxies)):
+                    candidate = attempt_proxies[
+                        (attempt_index + offset) % len(attempt_proxies)
+                    ]
+                    if candidate not in unusable_proxies:
+                        return candidate
+                return None
+
             for attempt_index in range(attempts):
                 if done_event.is_set():
                     cfg.xray_was_checked = False
                     cfg.is_alive = None
                     return
-                dial_proxy_url = (
-                    attempt_proxies[attempt_index % len(attempt_proxies)]
-                    if attempt_proxies
-                    else None
-                )
+                remaining = remaining_budget()
+                if remaining is not None and remaining <= 0:
+                    cfg.xray_was_checked = False
+                    cfg.is_alive = None
+                    no_verdict_count += 1
+                    return
+                dial_proxy_url = _next_dial_proxy(attempt_index)
+                if attempt_proxies and dial_proxy_url is None:
+                    # Nothing left in the pool this config could use: a pool
+                    # problem, not a verdict about the config.
+                    logger.debug(
+                        "sing-box probe of %s:%s has no usable proxy left in the "
+                        "pool (%d malformed entr(y/ies) skipped).",
+                        cfg.address,
+                        cfg.port,
+                        len(unusable_proxies),
+                    )
+                    cfg.xray_was_checked = False
+                    cfg.is_alive = None
+                    no_verdict_count += 1
+                    unusable_proxy_no_verdict += 1
+                    return
                 try:
                     probe_latency = await singbox_probe_check(
                         cfg,
@@ -545,8 +887,14 @@ async def validate_configs_singbox(
                         startup_timeout=startup_timeout,
                         pin_address=check_hostnames,
                         resolve_timeout=resolve_timeout,
-                        per_config_timeout=per_config_timeout,
+                        per_config_timeout=remaining,
+                        allow_insecure_tls=allow_insecure_tls,
                     )
+                except _MalformedDialProxyError as exc:
+                    # The dial proxy itself is unusable: try the next one.
+                    unusable_proxies.add(exc.proxy_url)
+                    malformed_skips += 1
+                    continue
                 except _NoVerdictError:
                     cfg.xray_was_checked = False
                     cfg.is_alive = None
@@ -554,11 +902,16 @@ async def validate_configs_singbox(
                     return
                 if probe_latency is not None:
                     raw_ms = float(probe_latency) * 1000.0
-                    baseline = (
-                        float(proxy_latency_ms.get(str(dial_proxy_url), 0.0))
-                        if dial_proxy_url and proxy_latency_ms
-                        else 0.0
-                    )
+                    try:
+                        baseline = (
+                            float(proxy_latency_ms.get(str(dial_proxy_url), 0.0))
+                            if dial_proxy_url and proxy_latency_ms
+                            else 0.0
+                        )
+                    except (TypeError, ValueError, OverflowError):
+                        baseline = 0.0
+                    if not math.isfinite(baseline) or baseline < 0:
+                        baseline = 0.0
                     successful_latencies.append(max(raw_ms - baseline, 1.0))
                     attempt_successes += 1
                     if attempt_successes >= required_attempts:
@@ -568,6 +921,22 @@ async def validate_configs_singbox(
                 attempt_failures += 1
                 if attempt_failures > failures_allowed:
                     break
+
+            if malformed_skips >= attempts:
+                # Every attempt was skipped because the pool entries it could
+                # use are malformed: the config itself was never probed, so it
+                # gets no verdict instead of a failure.
+                logger.debug(
+                    "sing-box probe of %s:%s had no usable proxy among %d attempt(s).",
+                    cfg.address,
+                    cfg.port,
+                    attempts,
+                )
+                cfg.xray_was_checked = False
+                cfg.is_alive = None
+                no_verdict_count += 1
+                unusable_proxy_no_verdict += 1
+                return
 
             cfg.xray_attempt_successes = attempt_successes
             cfg.xray_attempts_per_config = attempts
@@ -639,7 +1008,7 @@ async def validate_configs_singbox(
         with contextlib.suppress(asyncio.CancelledError):
             await done_task
     for cfg, result in zip(configs, results, strict=False):
-        if isinstance(result, (asyncio.CancelledError, BaseException)):
+        if isinstance(result, BaseException):
             cfg.xray_was_checked = False
             cfg.is_alive = None
             if not isinstance(result, asyncio.CancelledError):
@@ -667,6 +1036,13 @@ async def validate_configs_singbox(
             "sing-box stage budget exceeded: %d candidate(s) not started "
             "(no verdict recorded, they retry first next run).",
             budget_skipped,
+        )
+    if unusable_proxy_no_verdict:
+        logger.warning(
+            "sing-box stage: %d candidate(s) got no verdict because every "
+            "probe proxy they could use was malformed — fix the proxy pool "
+            "(see the 'Skipping unusable probe proxy' warning).",
+            unusable_proxy_no_verdict,
         )
     if max_alive > 0 and len(alive) > max_alive:
         del alive[max_alive:]

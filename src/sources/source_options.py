@@ -9,6 +9,7 @@ to it without changing what its tests monkeypatch.
 
 from __future__ import annotations
 
+from collections.abc import Callable
 from pathlib import PurePosixPath
 from typing import Any
 
@@ -51,7 +52,9 @@ def _int_source_value(
         return default
     try:
         value = int(raw)
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
+        # OverflowError: int(float("inf")) and int() of a float beyond the
+        # integer range both raise it, and a source dict is external input.
         return default
     value = max(minimum, value)
     if maximum is not None:
@@ -111,7 +114,7 @@ def _float_source_value(
         return default
     try:
         value = float(raw)
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         return default
     if not math.isfinite(value):
         return default
@@ -120,6 +123,40 @@ def _float_source_value(
     if maximum is not None:
         value = min(maximum, value)
     return value
+
+
+def _file_filter_predicate(source: dict[str, Any]) -> Callable[[str], bool] | None:
+    """Return a path predicate for include_files/exclude_files, or ``None``.
+
+    Same matching rules as :func:`_filter_files` (a path matches on its
+    normalized full path or on its basename), exposed as a predicate so a
+    directory crawl can skip excluded entries BEFORE spending a request and a
+    ``max_files`` slot on them. Filtering the finished list instead let the
+    excluded files consume the budget and starve the wanted ones.
+    """
+
+    def _norm(value: object) -> str:
+        return str(value).strip().replace("\\", "/").strip("/").lower()
+
+    def _to_filter_set(key: str) -> set[str]:
+        raw = source.get(key)
+        if not isinstance(raw, list):
+            return set()
+        return {_norm(item) for item in raw if item is not None and str(item).strip()}
+
+    include = _to_filter_set("include_files")
+    exclude = _to_filter_set("exclude_files")
+    if not include and not exclude:
+        return None
+
+    def _keep(filename: str) -> bool:
+        key = _norm(filename)
+        match_keys = {key, PurePosixPath(key).name}
+        if include and not (include & match_keys):
+            return False
+        return not (exclude & match_keys)
+
+    return _keep
 
 
 def _filter_files(

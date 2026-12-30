@@ -10,8 +10,11 @@ from __future__ import annotations
 
 import sys
 
+import pytest
+
 import src.main as main_module
 from src.main import EXIT_PUBLISH_FAILED, _build_parser, main
+from src.publisher.github import PublishOutcome
 
 
 def _parse(argv: list[str]):
@@ -29,7 +32,7 @@ def test_build_parser_defaults() -> None:
     assert args.verbose is False
     assert args.settings == "config/settings.yaml"
     assert args.sources == "config/sources.json"
-    assert args.output == "output/subscription.txt"
+    assert args.output is None
 
 
 def test_build_parser_all_flags() -> None:
@@ -63,6 +66,8 @@ class _FakeRunner:
         self.run_exc: BaseException | None = None
         # Mirrors PipelineRunner: False until a publish actually succeeds.
         self._publish_ok: bool = False
+        # Mirrors PipelineRunner: a PublishOutcome once the publish ran.
+        self._publish_outcome: object = None
 
     async def run(self, output_file, publish) -> int:
         self.run_calls.append((output_file, publish))
@@ -192,7 +197,32 @@ def test_main_publish_with_zero_configs_logs_publish_note(monkeypatch, caplog) -
     runner.run_return = 0
     runner._publish_ok = True
     assert main() == 0
-    assert "handed to the publisher" in caplog.text
+    assert "no subscription artifact was published" in caplog.text
+
+
+def test_main_publish_with_zero_configs_reports_the_withheld_artifacts(
+    monkeypatch, caplog
+) -> None:
+    """The note names what was withheld instead of claiming the run published.
+
+    An empty run's placeholders are withheld unconditionally, so telling the
+    operator the "artifacts were handed to the publisher" was untrue: the
+    publish carries metadata only.
+    """
+    caplog.set_level("INFO")
+    monkeypatch.setenv("GITHUB_TOKEN", "ghp_valid")
+    runner = _stub_main(monkeypatch, ["--run", "--publish"], _FakeRunner())
+    runner.run_return = 0
+    runner._publish_ok = True
+    runner._publish_outcome = PublishOutcome(
+        requested=True,
+        succeeded=True,
+        withheld=["output/subscription.txt", "output/subscription-mix.txt"],
+        metadata_only=True,
+    )
+    assert main() == 0
+    assert "2 subscription artifact(s) withheld" in caplog.text
+    assert "handed to the publisher" not in caplog.text
 
 
 def test_main_success_without_publish_ignores_publish_flag_state(monkeypatch) -> None:
@@ -208,7 +238,7 @@ def test_main_notify_calls_send_notification(monkeypatch) -> None:
     runner.run_return = 9
     captured: dict[str, object] = {}
 
-    def fake_send(*, configs_count, subscription_file, status_file) -> bool:
+    def fake_send(*, configs_count, subscription_file, status_file, **_kwargs) -> bool:
         captured["count"] = configs_count
         captured["sub"] = subscription_file
         captured["status"] = status_file
@@ -234,7 +264,7 @@ def test_main_notify_runs_on_empty_pipeline(monkeypatch) -> None:
     runner.run_return = 0
     captured: dict[str, object] = {}
 
-    def fake_send(*, configs_count, subscription_file, status_file) -> bool:
+    def fake_send(*, configs_count, subscription_file, status_file, **_kwargs) -> bool:
         captured["count"] = configs_count
         return True
 
@@ -254,7 +284,7 @@ def test_main_notify_without_status_setting_sends_no_status_file(monkeypatch) ->
     runner.settings = {"publisher": {"output_file": "output/subscription.txt"}}
     captured: dict[str, object] = {}
 
-    def fake_send(*, configs_count, subscription_file, status_file) -> bool:
+    def fake_send(*, configs_count, subscription_file, status_file, **_kwargs) -> bool:
         captured["status"] = status_file
         return True
 
@@ -270,7 +300,7 @@ def test_main_notify_survives_settings_without_publisher_section(monkeypatch) ->
     runner.settings = {"publisher": None}
     captured: dict[str, object] = {}
 
-    def fake_send(*, configs_count, subscription_file, status_file) -> bool:
+    def fake_send(*, configs_count, subscription_file, status_file, **_kwargs) -> bool:
         captured["status"] = status_file
         return True
 
@@ -297,7 +327,7 @@ def test_main_notify_status_file_from_settings(monkeypatch) -> None:
     runner.settings = {"publisher": {"status_output_file": "output/custom.json"}}
     captured: dict[str, object] = {}
 
-    def fake_send(*, configs_count, subscription_file, status_file) -> bool:
+    def fake_send(*, configs_count, subscription_file, status_file, **_kwargs) -> bool:
         captured["status"] = status_file
         return True
 
@@ -325,7 +355,7 @@ def test_main_crash_with_notify_sends_crash_notification(monkeypatch) -> None:
     monkeypatch.setattr(main_module, "_run_once", crashing_run_once)
     captured: dict[str, object] = {}
 
-    def fake_crash(message: str) -> bool:
+    def fake_crash(message: str, **_kwargs) -> bool:
         captured["message"] = message
         return True
 
@@ -507,7 +537,235 @@ def test_main_runner_import_error_returns_1(monkeypatch) -> None:
     monkeypatch.setattr(sys, "argv", ["main.py", "--run"])
     monkeypatch.setattr(main_module, "load_dotenv_if_available", lambda: True)
     monkeypatch.setattr(main_module, "_setup_logging", lambda verbose: None)
-    # Removing the attribute makes `from src.scheduler.runner import
-    # PipelineRunner` raise ImportError, which main() must turn into exit 1.
     monkeypatch.delattr("src.scheduler.runner.PipelineRunner", raising=False)
     assert main() == 1
+
+
+def test_run_modes_are_mutually_exclusive() -> None:
+    with pytest.raises(SystemExit) as exc:
+        _parse(["--run", "--revalidate-published"])
+    assert exc.value.code == 2
+
+
+def test_default_output_comes_from_publisher_settings(monkeypatch) -> None:
+    runner = _stub_main(monkeypatch, ["--run"], _FakeRunner())
+    runner.settings = {"publisher": {"output_file": "custom/subscription.txt"}}
+    assert main() == 0
+    assert runner.run_calls == [("custom/subscription.txt", False)]
+
+
+def test_explicit_output_overrides_publisher_default(monkeypatch) -> None:
+    runner = _stub_main(
+        monkeypatch,
+        ["--run", "--output", "explicit.txt"],
+        _FakeRunner(),
+    )
+    runner.settings = {"publisher": {"output_file": "custom/subscription.txt"}}
+    assert main() == 0
+    assert runner.run_calls == [("explicit.txt", False)]
+
+
+@pytest.mark.parametrize("blank", ["", " ", "\t", "\n  "])
+def test_blank_output_is_rejected_before_the_pipeline_runs(
+    monkeypatch, caplog, blank: str
+) -> None:
+    """``--output ""`` is a usage error, not a two-hour run ending in OSError.
+
+    A shell variable that expanded to nothing (or a blank CI matrix value) used
+    to travel the whole pipeline and only surfaced at the very end, as an
+    OSError from the final file replace, after every source was fetched and
+    probed.
+    """
+    caplog.set_level("ERROR")
+    runner = _stub_main(monkeypatch, ["--run", "--output", blank], _FakeRunner())
+    assert main() == 64
+    assert runner.run_calls == []
+    assert "--output requires a non-empty path" in caplog.text
+
+
+def test_blank_output_is_rejected_for_the_fast_track_run(monkeypatch) -> None:
+    """The same guard covers --revalidate-published, which shares the entry."""
+
+    class _RevalRunner(_FakeRunner):
+        def __init__(self, *args: object, **kwargs: object) -> None:
+            super().__init__(*args, **kwargs)  # type: ignore[arg-type]
+            self.rerun_calls: list[tuple[str, bool]] = []
+
+        async def rerun_published(self, output_file, publish) -> int:
+            self.rerun_calls.append((output_file, publish))
+            return 0
+
+    runner = _stub_main(
+        monkeypatch, ["--revalidate-published", "--output", ""], _RevalRunner()
+    )
+    assert main() == 64
+    assert runner.rerun_calls == []
+
+
+def test_runner_rejects_a_blank_output_path(tmp_path) -> None:
+    """The runner itself refuses it too, so no entry point can run on one."""
+    from src.scheduler.runner import PipelineRunner
+
+    runner = PipelineRunner.__new__(PipelineRunner)
+    with pytest.raises(ValueError, match="output file path is empty"):
+        PipelineRunner._select_output_file(runner, "   ")  # type: ignore[arg-type]
+
+
+def test_main_logs_all_publish_states(monkeypatch) -> None:
+    for state in ("unchanged", "metadata_only", "no_publish"):
+        runner = _stub_main(monkeypatch, ["--run", "--publish"], _FakeRunner())
+        runner.run_return = 1
+        runner._publish_ok = True
+        runner._publish_outcome = PublishOutcome(
+            requested=True,
+            succeeded=True,
+            changed=["x"] if state == "published" else [],
+            metadata_only=state == "metadata_only",
+            no_publish=state == "no_publish",
+        )
+        if state == "unchanged":
+            runner._publish_outcome = PublishOutcome(
+                requested=True,
+                succeeded=True,
+                unchanged=["x"],
+            )
+        assert main() == 0
+
+
+def test_main_parser_usage_and_verbose_crash_branches(monkeypatch) -> None:
+    class _UsageParser:
+        def parse_args(self):
+            raise SystemExit(2)
+
+    monkeypatch.setattr(main_module, "_build_parser", lambda: _UsageParser())
+    monkeypatch.setattr(main_module, "load_dotenv_if_available", lambda: True)
+    monkeypatch.setattr(main_module, "_setup_logging", lambda verbose: None)
+    assert main() == 64
+
+    monkeypatch.setattr(main_module, "_build_parser", _build_parser)
+    runner = _stub_main(monkeypatch, ["--run", "-v"], _FakeRunner())
+    runner.run_exc = RuntimeError("boom")
+    assert main() == 1
+
+
+def test_continuous_publish_failure_exits(monkeypatch) -> None:
+    _calls, slept = _stub_continuous(monkeypatch, [(0, False)])
+    assert main() == EXIT_PUBLISH_FAILED
+    assert slept == []
+
+
+def test_parser_accepts_fast_track_and_continuous_options() -> None:
+    args = _parse(
+        [
+            "--revalidate-published",
+            "--continuous",
+            "--settings",
+            "custom.yaml",
+            "--sources",
+            "custom.json",
+        ]
+    )
+    assert args.revalidate_published is True
+    assert args.continuous is True
+    assert args.settings == "custom.yaml"
+    assert args.sources == "custom.json"
+    assert args.output_explicit is False
+
+
+def test_help_exits_successfully_through_main(monkeypatch) -> None:
+    monkeypatch.setattr(sys, "argv", ["main.py", "--help"])
+    monkeypatch.setattr(main_module, "load_dotenv_if_available", lambda: True)
+    with pytest.raises(SystemExit) as exc:
+        main()
+    assert exc.value.code == 0
+
+
+def test_main_backfills_output_explicit_for_legacy_parser(monkeypatch) -> None:
+    namespace = main_module.argparse.Namespace(
+        run=True,
+        revalidate_published=False,
+        publish=False,
+        notify=False,
+        verbose=False,
+        continuous=False,
+        settings="config/settings.yaml",
+        sources="config/sources.json",
+        output=None,
+    )
+
+    class LegacyParser:
+        def parse_args(self) -> object:
+            return namespace
+
+    monkeypatch.setattr(main_module, "_build_parser", lambda: LegacyParser())
+    monkeypatch.setattr(main_module, "load_dotenv_if_available", lambda: True)
+    monkeypatch.setattr(main_module, "_setup_logging", lambda _verbose: None)
+    captured: dict[str, object] = {}
+
+    def run_once(
+        args: main_module.argparse.Namespace,
+        _token: str | None,
+        _logger: object,
+    ) -> tuple[int, bool]:
+        captured["output_explicit"] = args.output_explicit
+        return 4, True
+
+    monkeypatch.setattr(main_module, "_run_once", run_once)
+    assert main() == 0
+    assert captured == {"output_explicit": False}
+
+
+def test_notify_passes_actual_summary_and_publish_state(monkeypatch) -> None:
+    args = main_module.argparse.Namespace(output=None)
+    runner = type(
+        "Runner",
+        (),
+        {
+            "_last_summary_path": "output/current-summary.json",
+            "settings": {},
+        },
+    )()
+    captured: dict[str, object] = {}
+
+    def send(**kwargs: object) -> bool:
+        captured.update(kwargs)
+        return True
+
+    monkeypatch.setattr("src.notify.telegram.send_notification", send)
+    main_module._notify(
+        args,
+        runner,
+        7,
+        main_module.logging.getLogger("test"),
+        output_file="output/custom.txt",
+        publish_state="metadata_only",
+    )
+
+    assert captured == {
+        "configs_count": 7,
+        "subscription_file": "output/custom.txt",
+        "status_file": "output/current-summary.json",
+        "publish_state": "metadata_only",
+        # The notifier reads telegram.enabled / alert_min_alive from THIS file.
+        # Passing None here (no --settings on the namespace) means "use the
+        # project default", which is what this test asserts.
+        "settings_path": None,
+    }
+
+
+def test_status_summary_file_supports_legacy_runner(monkeypatch) -> None:
+    legacy = type(
+        "LegacyRunner",
+        (),
+        {"settings": {"publisher": {"status_output_file": "output/legacy.json"}}},
+    )()
+    current = type(
+        "CurrentRunner",
+        (),
+        {
+            "settings": {"publisher": {"status_output_file": "output/stale.json"}},
+            "_last_summary_path": None,
+        },
+    )()
+    assert main_module._status_summary_file(legacy) == "output/legacy.json"
+    assert main_module._status_summary_file(current) == ""

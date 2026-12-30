@@ -19,6 +19,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 from src.parsers.base import Config
 from src.scheduler.runner import PipelineRunner
+from src.utils.paths import resolve_safe_output_path
 
 
 def _mk(addr: str, country: str = "DE") -> Config:
@@ -136,9 +137,10 @@ def test_bug4_early_exit_writes_empty_splits(tmp_path) -> None:
     """Empty sources → early exit writes empty combined + empty splits."""
     sources = tmp_path / "sources.json"
     sources.write_text('{"sources": []}', encoding="utf-8")
-    bl = str(tmp_path / "bl.txt")
-    wl = str(tmp_path / "wl.txt")
-    combined = str(tmp_path / "sub.txt")
+    root = Path(resolve_safe_output_path("."))
+    bl = str(root / "bl.txt")
+    wl = str(root / "wl.txt")
+    combined = str(root / "sub.txt")
     settings = tmp_path / "settings.yaml"
     settings.write_text(
         f"publisher:\n  output_file: {combined}\n  split_output_files:\n    blacklist: {bl}\n    whitelist: {wl}\n",

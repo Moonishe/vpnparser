@@ -31,6 +31,8 @@ from pathlib import Path, PurePosixPath
 from typing import Any
 from urllib.parse import quote
 
+import yaml
+
 from src.notify import report as _report
 from src.notify.html_limits import (  # noqa: F401  (re-exports: tests reach these via telegram_module)
     _ELLIPSIS,
@@ -51,15 +53,18 @@ from src.notify.report import (
     _format_country_codes,
     _format_country_counts,
     _format_delta_section,
+    _format_publish_headline,
     _format_source_alerts,
     _format_trend_alert,
     _format_validation_section,
+    _list_liveness_counts,
     _mix_label,
+    _publish_state,
     _subscription_urls,
 )
 from src.parsers.base import split_host_port
 from src.repo_info import github_branch, github_repo_slug
-from src.utils.paths import resolve_safe_output_path, write_text_atomic
+from src.utils.paths import project_root, resolve_safe_output_path, write_text_atomic
 
 # Re-exports: tests reach these privates via `telegram_module.<name>`, and
 # the patch surface (monkeypatch.setattr(telegram_module, ...)) must keep
@@ -231,7 +236,10 @@ def _format_subscriptions_section(
             )
             try:
                 count = int(item.get("count") or 0)
-            except (TypeError, ValueError):
+            except (TypeError, ValueError, OverflowError):
+                # OverflowError: a corrupted summary can hold `inf` (JSON
+                # "1e999" parses to infinity), which int() refuses. Without it
+                # the whole notification died and nothing was sent at all.
                 count = 0
             countries = item.get("countries")
             country_text = _format_country_counts(
@@ -249,7 +257,7 @@ def _format_subscriptions_section(
                 max_count = max(
                     int(item.get("count") or 0) for item in location_outputs
                 )
-            except (TypeError, ValueError):
+            except (TypeError, ValueError, OverflowError):
                 max_count = 0
             lines.append(
                 f"  {_b('Локации')}: {total_locations} файлов, до {max_count} серверов",
@@ -337,18 +345,28 @@ def _count_countries_from_file(filepath: str) -> dict[str, int]:
 
 
 def _load_facts_history() -> list[str]:
-    """Load previously generated facts from cache file."""
+    """Load previously generated facts from cache file.
+
+    The file is written by :func:`_save_fact`, but it is also a tracked
+    repository artifact, so it can hold anything a hand edit (or an older
+    format) left there.  Only a list of *strings* is usable: the rotation
+    calls ``.lower()`` on every entry, so a stray number or object used to
+    abort the whole notification with an ``AttributeError`` several frames
+    away from the actual cause.  Such a file is treated as empty.
+    """
     try:
         with resolve_safe_output_path(_FACT_HISTORY_FILE).open(
             "r",
             encoding="utf-8",
         ) as f:
             data = json.load(f)
-            return data if isinstance(data, list) else []
     except (FileNotFoundError, json.JSONDecodeError):
         return []
     except Exception:
         return []
+    if not isinstance(data, list):
+        return []
+    return [entry for entry in data if isinstance(entry, str)]
 
 
 def _save_fact(fact: str) -> None:
@@ -406,31 +424,201 @@ def _generate_fun_fact(*, save: bool = True) -> str:
     return fact
 
 
-def _alert_min_alive() -> int:
-    """Per-list Xray-alive floor from settings; 10 when unreadable."""
+def _redact_token(text: str, token: str) -> str:
+    """Mask the bot token (raw and percent-encoded) in *text*."""
+    if not text or not token:
+        return text
+    masked = text.replace(token, "<redacted>")
+    encoded = quote(token, safe="")
+    if encoded != token:
+        masked = masked.replace(encoded, "<redacted>")
+    return masked
+
+
+def _retry_after_header_seconds(headers: Any) -> float | None:
+    """Read a numeric ``Retry-After`` (delta-seconds) from a response."""
+    if headers is None:
+        return None
+    try:
+        raw = headers.get("Retry-After")
+    except Exception:
+        return None
+    if raw is None:
+        return None
+    try:
+        seconds = float(str(raw).strip())
+    except (TypeError, ValueError):
+        return None
+    return seconds if 0.0 <= seconds <= 300.0 else None
+
+
+class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
+    """Refuse redirects instead of following them to an arbitrary host.
+
+    The send URL embeds the bot token, so a followed 3xx would hand the token
+    to whatever host the response names. Refusing turns it into an HTTPError
+    the caller already handles.
+    """
+
+    def redirect_request(self, *args: object, **kwargs: object) -> None:
+        return None
+
+
+def _open_url(req: Any, timeout: float) -> Any:
+    """Open *req* with redirects disabled.
+
+    Module-level indirection so the send path has a single patchable seam
+    (tests patch ``_open_url``); ``urllib.request.urlopen`` cannot be used
+    directly because its global opener always follows redirects.
+    """
+    return urllib.request.build_opener(_NoRedirectHandler).open(req, timeout=timeout)
+
+
+def _telegram_enabled(
+    summary: dict[str, Any] | None = None,
+    settings_path: str | None = None,
+) -> bool:
+    """Whether ``telegram.enabled`` allows sending. Absent key means enabled.
+
+    Read from the run summary (the runner copies the ``telegram`` section
+    there), then from the settings file, so it works both for a pipeline run
+    and for a standalone ``--notify`` invocation. Only an explicit ``False``
+    disables notifications.
+
+    Args:
+        summary: Parsed run summary, when there is one.
+        settings_path: The ``--settings`` file the run used. Without it the
+            project's default file was read even when the operator pointed the
+            run somewhere else, so the on/off switch came from a different
+            configuration than the pipeline.
+    """
+    if isinstance(summary, dict):
+        section = summary.get("telegram")
+        if isinstance(section, dict) and section.get("enabled") is not None:
+            return bool(section["enabled"])
+    # Anchored at the PROJECT ROOT, not the CWD. A CWD-relative open() made
+    # `telegram.enabled: false` silently ineffective whenever the notifier ran
+    # from a subdirectory — while its sibling _alert_min_alive resolved the
+    # same file correctly, so the two disagreed.
+    for candidate in _settings_path_candidates(settings_path):
+        try:
+            with open(candidate, encoding="utf-8-sig") as fh:
+                loaded = yaml.safe_load(fh)
+        except OSError:
+            continue
+        except Exception:
+            logger.warning(
+                "settings at %s are unreadable; telegram stays enabled",
+                candidate,
+            )
+            return True
+        section = loaded.get("telegram") if isinstance(loaded, dict) else None
+        if isinstance(section, dict) and section.get("enabled") is not None:
+            return bool(section["enabled"])
+        return True
+    return True
+
+
+def _settings_path_candidates(settings_path: str | None = None) -> list[str]:
+    """Settings paths to try, most specific first.
+
+    An explicit ``--settings`` file wins over everything: it is the file the
+    run itself used, so it is the only one whose ``telegram`` section describes
+    this run.
+    """
+    candidates: list[str] = []
+    if settings_path:
+        candidates.append(str(settings_path))
+    env_value = os.environ.get("VPNPARSER_SETTINGS")
+    if env_value:
+        candidates.append(env_value)
+    try:
+        root = Path(project_root())
+    except Exception:  # pragma: no cover - defensive
+        return candidates
+    candidates.append(str(root / "config" / "settings.yaml"))
+    return candidates
+
+
+#: Upper bound for the configured alive floor. A corrupted value (an int of
+#: 10**400, which int() converts happily) turned the threshold astronomical,
+#: so every list with any checked config produced a false "alive collapsed"
+#: alert. No subscription has this many servers.
+_MAX_ALERT_FLOOR = 1_000_000
+
+
+def _bounded_alert_floor(value: Any) -> int:
+    """The configured floor as a sane non-negative int."""
+    return min(max(0, int(value)), _MAX_ALERT_FLOOR)
+
+
+def _alert_min_alive(
+    summary: dict[str, Any] | None = None,
+    settings_path: str | None = None,
+) -> int:
+    """Return the active Telegram floor from summary or settings."""
+    data = summary if isinstance(summary, dict) else {}
+    telegram = data.get("telegram")
+    if not isinstance(telegram, dict):
+        telegram = data.get("telegram_settings")
+    if not isinstance(telegram, dict):
+        settings_data = data.get("settings")
+        if isinstance(settings_data, dict):
+            telegram = settings_data.get("telegram")
+    if not isinstance(telegram, dict) and data.get("alert_min_alive") is not None:
+        telegram = {"alert_min_alive": data.get("alert_min_alive")}
+    if isinstance(telegram, dict) and telegram.get("alert_min_alive") is not None:
+        try:
+            return _bounded_alert_floor(telegram["alert_min_alive"])
+        except (TypeError, ValueError, OverflowError):
+            # ``int(float("inf"))`` raises OverflowError (a JSON "1e999" in a
+            # summary decodes to inf); uncaught it aborted the whole notify
+            # step, so no message was sent at all.
+            pass
+    candidates: list[str] = []
+    if settings_path:
+        candidates.append(settings_path)
+    active_file = data.get("settings_file")
+    if isinstance(active_file, str) and active_file:
+        candidates.append(active_file)
+    for key in ("VPNPARSER_SETTINGS", "VPNPARSER_SETTINGS_PATH"):
+        value = os.environ.get(key)
+        if value:
+            candidates.append(value)
+    candidates.append("config/settings.yaml")
     try:
         import yaml
 
-        settings_path = (
-            resolve_safe_output_path(".", strict=True) / "config" / "settings.yaml"
-        )
-        with settings_path.open("r", encoding="utf-8") as fh:
-            data = yaml.safe_load(fh) or {}
-        section = data.get("telegram")
-        if isinstance(section, dict):
-            value = section.get("alert_min_alive")
-            if value is not None:
-                return max(0, int(value))
+        for candidate in candidates:
+            path = Path(candidate)
+            if not path.is_absolute():
+                path = resolve_safe_output_path(".", strict=True) / path
+            with path.open("r", encoding="utf-8") as fh:
+                loaded = yaml.safe_load(fh) or {}
+            section = loaded.get("telegram") if isinstance(loaded, dict) else None
+            if isinstance(section, dict) and section.get("alert_min_alive") is not None:
+                try:
+                    return _bounded_alert_floor(section["alert_min_alive"])
+                except (TypeError, ValueError, OverflowError):
+                    continue
     except Exception:
-        logger.debug("settings.yaml unreadable; using default alert floor")
+        logger.debug("active settings unreadable; using default alert floor")
     return 10
 
 
-def _format_low_alive_alert(summary: dict[str, Any]) -> str:
+def _format_low_alive_alert(
+    summary: dict[str, Any],
+    settings_path: str | None = None,
+) -> str:
     """One warning line per list whose verified-alive count collapsed."""
-    lists = (summary.get("validation") or {}).get("lists")
-    if not isinstance(lists, dict):
-        return ""
+    # ``degraded_reasons`` is written by the runner even when the validation
+    # block never got filled (a skipped fast-track revalidation, for instance),
+    # so the banner must not sit behind a guard on ``validation.lists``: the
+    # exact runs that most need the warning were the ones that returned early.
+    validation = summary.get("validation")
+    validation_map = validation if isinstance(validation, dict) else {}
+    lists = validation_map.get("lists")
+    lists_map = lists if isinstance(lists, dict) else {}
     alerts: list[str] = []
     # Infra-collapse banner: the runner computed explicit degradation reasons
     # (a full Xray sweep with zero survivors is a dead-proxy spiral, not 100%
@@ -442,20 +630,27 @@ def _format_low_alive_alert(summary: dict[str, Any]) -> str:
             + "; ".join(_h(str(reason)) for reason in reasons)
             + " — похоже, умер пул прокси, а не все конфиги разом"
         )
-    min_alive = _alert_min_alive()
+    min_alive = _alert_min_alive(summary, settings_path)
     if min_alive <= 0:
         return "\n".join(alerts)
-    for key in ("blacklist", "whitelist"):
-        item = lists.get(key)
-        if not isinstance(item, dict):
-            continue
-        checked = _report._safe_int(item.get("xray_checked"))
-        alive = _report._safe_int(item.get("xray_alive"))
-        if checked > 0 and alive < min_alive:
-            alerts.append(
-                f"⚠️ {_b(key)}: живых {_b(alive)}/{_h(checked)} "
-                f"(порог {_h(min_alive)}) — проверьте пул прокси и источники"
+    validation_status = str(validation_map.get("status") or "").lower()
+    if validation_status not in {"disabled", "validation_disabled"}:
+        for key in ("blacklist", "whitelist"):
+            item = lists_map.get(key)
+            if not isinstance(item, dict):
+                continue
+            alive, checked = _list_liveness_counts(
+                item,
+                tcp_enabled=bool(validation_map.get("tcp_enabled")),
+                tls_enabled=bool(validation_map.get("tls_enabled")),
+                xray_enabled=bool(validation_map.get("xray_enabled")),
+                singbox_enabled=bool(validation_map.get("singbox_enabled")),
             )
+            if checked > 0 and alive < min_alive:
+                alerts.append(
+                    f"⚠️ {_b(key)}: живых {_b(alive)}/{_h(checked)} "
+                    f"(порог {_h(min_alive)}) — проверьте пул прокси и источники"
+                )
     return "\n".join(alerts)
 
 
@@ -491,7 +686,9 @@ def _previous_published_lines(subscription_file: str) -> set[str]:
         )
         return set()
     path = (
-        PurePosixPath(subscription_file or "output/subscription.txt")
+        PurePosixPath(
+            str(subscription_file or "output/subscription.txt").replace("\\", "/")
+        )
         .as_posix()
         .lstrip("/")
     )
@@ -507,7 +704,20 @@ def _previous_published_lines(subscription_file: str) -> set[str]:
             timeout=15,
             check=True,
         )
-    except Exception:
+    except Exception as exc:
+        # An empty baseline is indistinguishable from "everything is new" at
+        # the call site, so the delta line is simply omitted — but a silent
+        # swallow also hid a broken git (missing binary, shallow clone, the
+        # file not existing at that SHA) from the operator who would have to
+        # debug it. Report the failure; never the repository content.
+        logger.warning(
+            "Could not read %s at %s via git show (%s: %s) — "
+            "omitting the publish delta.",
+            path,
+            sha,
+            type(exc).__name__,
+            str(exc)[:200],
+        )
         return set()
     return _decode_subscription_lines(result.stdout)
 
@@ -516,9 +726,12 @@ def _send_telegram(token: str, chat_id: str, text: str) -> bool:
     """Send a message to Telegram via Bot API.
 
     A flood limit (HTTP 429) is retried once after the ``retry_after`` delay
-    Telegram sends with it; 5xx and transport errors (URLError) get 2 retries
-    with backoff — Telegram flakes with 502s often enough that giving up
-    immediately lost notifications. Other 4xx give up immediately.
+    Telegram sends with it; 5xx and transport errors (URLError) get one retry
+    with backoff (``_SEND_ATTEMPTS`` total attempts) — Telegram flakes with
+    502s often enough that giving up immediately lost notifications. Other
+    4xx give up immediately, and so does a connection the peer already
+    dropped (reset/aborted/broken pipe): retrying a socket the remote closed
+    cannot succeed and only delays the failure.
 
     Returns True on success, False on failure.
     """
@@ -576,18 +789,34 @@ def _send_telegram(token: str, chat_id: str, text: str) -> bool:
                 method="POST",
             )
 
-            with urllib.request.urlopen(req, timeout=10) as resp:
+            # No redirect handler installed on purpose: urlopen's default
+            # follows 301/302/303 to ANY host, so a 3xx (or an intercepting
+            # proxy) could steer the request — with the bot token in the URL —
+            # at an arbitrary endpoint, and a crafted body containing
+            # {"ok": true} would count as a delivered notification.
+            with _open_url(req, timeout=10) as resp:
                 result = json.loads(resp.read().decode("utf-8"))
                 return bool(result.get("ok", False))
         except urllib.error.HTTPError as exc:
-            # HTTPError is file-like — read Telegram's error description.
+            # HTTPError is file-like — read Telegram's error description. The
+            # body is redacted before it reaches the log: it echoes the request
+            # URL, and that URL carries the bot token.
             try:
                 body = exc.read().decode("utf-8", errors="replace")
             except Exception:
                 body = ""
-            logger.warning("Telegram API returned HTTP %d: %s", exc.code, body[:200])
+            logger.warning(
+                "Telegram API returned HTTP %d: %s",
+                exc.code,
+                _redact_token(body[:200], token),
+            )
             if exc.code == 429 and attempt < _SEND_ATTEMPTS:
-                wait = _flood_wait_seconds(body)
+                # The header is authoritative when present; the JSON body's
+                # retry_after was the only source consulted, so a header-only
+                # 429 fell back to a 3s wait and burned every attempt.
+                wait = _retry_after_header_seconds(exc.headers) or _flood_wait_seconds(
+                    body
+                )
                 logger.warning(
                     "Telegram flood limit — retrying once in %.0fs.",
                     wait,
@@ -606,10 +835,34 @@ def _send_telegram(token: str, chat_id: str, text: str) -> bool:
                 continue
             return False
         except urllib.error.URLError as exc:
+            # URLError wraps everything from "could not connect" to "the peer
+            # reset the connection after the body was on the wire". Only the
+            # former is safe to retry: sendMessage has no idempotency key, so
+            # retrying a reset-after-delivery posts the same message twice.
+            # This is the same rule the read-phase timeout below already
+            # follows.
             if isinstance(exc.reason, (socket.timeout, TimeoutError)):
-                logger.warning("Telegram send timed out after 10s — API unreachable")
+                logger.warning(
+                    "Telegram send read-timed out — not retrying "
+                    "(the message may have been delivered)"
+                )
+                return False
+            elif isinstance(
+                exc.reason,
+                (ConnectionResetError, ConnectionAbortedError, BrokenPipeError),
+            ):
+                logger.warning(
+                    "Telegram send connection dropped mid-request — not retrying "
+                    "(the message may have been delivered): %s",
+                    _redact_token(str(exc.reason), token),
+                )
+                return False
             else:
-                logger.warning("Telegram send network error: %s", exc.reason)
+                # exc.reason can quote the request URL, token included.
+                logger.warning(
+                    "Telegram send network error: %s",
+                    _redact_token(str(exc.reason), token),
+                )
             if attempt < _SEND_ATTEMPTS:
                 wait = 2.0 * attempt
                 logger.warning(
@@ -624,21 +877,34 @@ def _send_telegram(token: str, chat_id: str, text: str) -> bool:
         except TimeoutError as exc:
             # A READ-phase timeout (connect succeeded, response never came):
             # the request may still have been delivered, so retrying could
-            # double-send — fail the attempt without a retry.
+            # double-send — fail the attempt without a retry. The message goes
+            # through the same redaction as every other branch: it is the last
+            # place in _send_telegram that formatted an exception by hand.
             logger.warning(
                 "Telegram send read-timed out — not retrying (the message "
                 "may have been delivered): %s",
-                exc,
+                _redact_token(str(exc), token),
+            )
+            return False
+        except (ConnectionResetError, ConnectionAbortedError, BrokenPipeError) as exc:
+            # The same drop as the URLError branch above, arriving bare: urllib
+            # wraps only ``h.request`` in URLError, so a reset during
+            # ``getresponse()`` (http.client.RemoteDisconnected IS a
+            # ConnectionResetError) reached the generic handler and was
+            # reported as an unexplained failure.
+            logger.warning(
+                "Telegram send connection dropped while reading the response — "
+                "not retrying (the message may have been delivered): %s",
+                _redact_token(str(exc), token),
             )
             return False
         except Exception as exc:
             # Unexpected errors from urllib quote the request URL, which carries
-            # the bot token in BOTH raw and percent-encoded form — mask both.
-            message = str(exc).replace(token, "<redacted>")
-            encoded = quote(token, safe="")
-            if encoded != token:
-                message = message.replace(encoded, "<redacted>")
-            logger.warning("Telegram send failed unexpectedly: %s", message)
+            # the bot token in BOTH raw and percent-encoded form.
+            logger.warning(
+                "Telegram send failed unexpectedly: %s",
+                _redact_token(str(exc), token),
+            )
             return False
     return False  # pragma: no cover - the last attempt always returns above
 
@@ -648,19 +914,56 @@ def send_notification(
     countries: str = "DE FI NL US GB FR JP SG CA",
     subscription_file: str = "",
     status_file: str = "",
+    *,
+    publish_state: str | None = None,
+    settings_path: str | None = None,
 ) -> bool:
-    """Send a Telegram notification with config count + fun fact.
+    """Return whether the Telegram notification was sent."""
+    return (
+        _send_notification(
+            configs_count=configs_count,
+            countries=countries,
+            subscription_file=subscription_file,
+            status_file=status_file,
+            publish_state=publish_state,
+            settings_path=settings_path,
+        )
+        is True
+    )
 
-    Reads TELEGRAM_BOT_TOKEN, TELEGRAM_CHAT_ID from env.
-    If status_file is provided, uses exact per-output pipeline metadata.
-    Returns True if sent, False if skipped or failed.
-    """
+
+def _send_notification(
+    configs_count: int,
+    countries: str,
+    subscription_file: str,
+    status_file: str,
+    *,
+    publish_state: str | None,
+    settings_path: str | None,
+    github_verification_failed: bool = False,
+) -> bool | None:
+    """Return True on delivery, False on failure and None on a configured skip."""
     token = (os.environ.get("TELEGRAM_BOT_TOKEN") or "").strip()
     chat_id = (os.environ.get("TELEGRAM_CHAT_ID") or "").strip()
 
     if not token or not chat_id:
         logger.info("Telegram credentials not set — skipping notification")
-        return False
+        return None
+
+    summary = _load_run_summary(status_file)
+    # The runner does not know its own summary path inside the payload; the
+    # helper needs it only to locate sibling artifacts (health history).
+    if isinstance(summary, dict) and status_file:
+        summary["_status_file"] = status_file
+
+    # `telegram.enabled` is a schema-valid setting, but the send path used to
+    # gate on the credentials alone: an operator who wrote
+    # `telegram: {enabled: false}` still got every notification. The setting
+    # now actually disables sending, and stays absent-by-default (no key = send,
+    # preserving the credential-driven behaviour).
+    if not _telegram_enabled(summary, settings_path):
+        logger.info("telegram.enabled is false in settings — skipping notification")
+        return None
 
     # Normalise inputs.
     if not isinstance(configs_count, int):
@@ -669,12 +972,6 @@ def send_notification(
         except (TypeError, ValueError):
             configs_count = 0
     configs_count = max(configs_count, 0)
-
-    summary = _load_run_summary(status_file)
-    # The runner does not know its own summary path inside the payload; the
-    # helper needs it only to locate sibling artifacts (health history).
-    if isinstance(summary, dict) and status_file:
-        summary["_status_file"] = status_file
 
     # Generate fun fact without recording yet — saved only after a
     # successful send (see below), so failures don't burn the rotation.
@@ -690,7 +987,7 @@ def send_notification(
     )
 
     validation_section = _format_validation_section(summary)
-    low_alive_alert = _format_low_alive_alert(summary)
+    low_alive_alert = _format_low_alive_alert(summary, settings_path)
     if low_alive_alert:
         validation_section = f"{validation_section}\n{low_alive_alert}"
     trend_alert = _format_trend_alert(status_file)
@@ -706,18 +1003,39 @@ def send_notification(
         fallback_countries=countries,
     )
 
-    # Build message.
+    state = _publish_state(summary, publish_state)
+    headline = _format_publish_headline(state)
+    publish = summary.get("publish")
+    if state == "failed" and isinstance(publish, dict) and publish.get("published"):
+        headline = "Публикация завершилась с ошибкой, часть файлов уже опубликована"
+    message_headline = _b(headline)
+    if github_verification_failed:
+        message_headline = (
+            f"{_b('⚠️ Не удалось подтвердить результат на GitHub')}\n"
+            f"Результат пайплайна: {message_headline}"
+        )
+    elif state == "published":
+        message_headline += ", обновите конфигурацию."
     repo_slug = _repo_slug()
     repo_url = f"https://github.com/{repo_slug}"
     # The message is sent seconds after publish, so send time == data
     # freshness; subscribers decide by the clock whether to re-import.
     updated_at = datetime.now(UTC).strftime("%d.%m %H:%M UTC")
     mix_label = _mix_label(summary)
-    delta_section = _format_delta_section(
-        _current_subscription_lines(subscription_file),
-        _previous_published_lines(subscription_file),
+    delta_section = (
+        ""
+        if github_verification_failed
+        else _format_delta_section(
+            _current_subscription_lines(subscription_file),
+            _previous_published_lines(subscription_file),
+        )
     )
     delta_line = f"{delta_section}\n" if delta_section else ""
+    timestamp_label = (
+        "Обновлено"
+        if state == "published" and not github_verification_failed
+        else "Время отчёта"
+    )
     # The subscription links are the single actionable block of this message
     # and truncation cuts from the tail — so the fun fact goes LAST, after
     # the links. The previous order (fact then links) made an over-limit
@@ -725,8 +1043,8 @@ def send_notification(
     message = (
         f"{_bot_intro()}\n"
         f"\n"
-        f"{_b('Конфиг обновился')}, обновите конфигурацию.\n"
-        f"🕒 {_b('Обновлено')}: {_h(updated_at)}\n"
+        f"{message_headline}\n"
+        f"🕒 {_b(timestamp_label)}: {_h(updated_at)}\n"
         f"{delta_line}"
         f"{validation_section}\n"
         f"\n"
@@ -749,18 +1067,32 @@ def send_notification(
     return ok
 
 
-def send_crash_notification(error_message: str = "") -> bool:
+def send_crash_notification(
+    error_message: str = "",
+    *,
+    settings_path: str | None = None,
+) -> bool:
     """Send a compact pipeline-crash alert.
 
     :func:`send_notification` reports a *finished* run; a crashed pipeline
     produces no summary to report, and in ``--continuous`` mode that made
     every crash invisible in the chat — the loop just logged and retried.
     Returns True if sent, False if skipped or failed.
+
+    ``telegram.enabled: false`` is honoured here too. It only gated the
+    regular report, so an operator who turned notifications off still got
+    crash alerts — the same setting meaning two different things on two send
+    paths.
     """
     token = (os.environ.get("TELEGRAM_BOT_TOKEN") or "").strip()
     chat_id = (os.environ.get("TELEGRAM_CHAT_ID") or "").strip()
     if not token or not chat_id:
         logger.info("Telegram credentials not set — skipping crash notification")
+        return False
+    if not _telegram_enabled(None, settings_path):
+        logger.info(
+            "telegram.enabled is false in settings — skipping crash notification"
+        )
         return False
 
     repo_slug = _repo_slug()
@@ -789,6 +1121,33 @@ def main() -> int:
         default="output/run-summary.json",
         help="Path to run-summary.json for validation and per-output stats",
     )
+    parser.add_argument(
+        "--publish-state",
+        choices=(
+            "published",
+            "changed",
+            "published_changed",
+            "metadata_only",
+            "unchanged",
+            "no-op",
+            "failed",
+            "no_publish",
+            "not_published",
+        ),
+        default=None,
+        help="Publish state override; otherwise read it from the run summary",
+    )
+    parser.add_argument(
+        "--settings",
+        type=str,
+        default=None,
+        help="Settings file used for notification thresholds",
+    )
+    parser.add_argument(
+        "--github-verification-failed",
+        action="store_true",
+        help="Warn that the GitHub branch could not be verified after publishing",
+    )
     args = parser.parse_args()
 
     if args.configs < 0:
@@ -796,12 +1155,31 @@ def main() -> int:
 
     logging.basicConfig(level=logging.INFO, format="%(levelname)s %(message)s")
 
-    ok = send_notification(
-        configs_count=args.configs,
-        countries=args.countries,
-        subscription_file=args.file,
-        status_file=args.status_file,
-    )
+    # The standalone CLI is a pipeline step: an unhandled exception here
+    # surfaces as a traceback and a red job instead of the documented
+    # "notification failed" exit code, and it hides which artefact was
+    # unreadable.  The message still names the type so a genuine bug stays
+    # debuggable.
+    try:
+        ok = _send_notification(
+            configs_count=args.configs,
+            countries=args.countries,
+            subscription_file=args.file,
+            status_file=args.status_file,
+            publish_state=args.publish_state,
+            settings_path=args.settings,
+            github_verification_failed=args.github_verification_failed,
+        )
+    except Exception as exc:
+        logger.error(
+            "Notification aborted by %s: %s",
+            type(exc).__name__,
+            exc,
+        )
+        logger.debug("Notification traceback", exc_info=True)
+        return 1
+    if ok is None:
+        return 0
     if ok:
         logger.info("Notification sent")
         return 0

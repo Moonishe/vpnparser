@@ -2,10 +2,11 @@
 
 from __future__ import annotations
 
+import asyncio
 import hashlib
-import ipaddress
 import json
 import logging
+import math
 import time
 from typing import Any
 
@@ -44,6 +45,29 @@ _INT_RECORD_FIELDS = frozenset(
 _FLOAT_RECORD_FIELDS = frozenset({"last_alive_rate"})
 
 
+def _safe_int(value: Any) -> int | None:
+    """Return *value* as a usable int, or ``None`` when it is not one.
+
+    ``int()`` alone is not enough: Python's json decoder happily produces
+    ``inf``/``nan`` from the literals ``Infinity``/``NaN``, and
+    ``int(float("inf"))`` raises ``OverflowError`` rather than TypeError or
+    ValueError. One such value in the history file aborted the whole run, and
+    because ``save()`` re-reads the raw file the failure repeated on every
+    later pass until the file was deleted by hand.
+    """
+    if isinstance(value, bool) or value is None:
+        return None
+    try:
+        result = int(value)
+    except (TypeError, ValueError, OverflowError):
+        # OverflowError covers float("inf")/float("nan"), which json decodes
+        # from the bare literals Infinity/NaN: int() raises OverflowError for
+        # the first and ValueError for the second, so neither needs a separate
+        # isfinite() pre-check.
+        return None
+    return result
+
+
 def _sanitize_numeric_fields(record: dict[str, Any]) -> int:
     """Coerce a record's numeric fields in place, zeroing unusable values.
 
@@ -60,23 +84,35 @@ def _sanitize_numeric_fields(record: dict[str, Any]) -> int:
     """
     replaced = 0
     for field in _INT_RECORD_FIELDS & record.keys():
-        value = record[field]
-        if value is None:
+        # ``null`` stays ``null``: every reader already treats it as zero, and
+        # rewriting it would make an intentionally absent value look like a
+        # measured zero.
+        if record[field] is None:
             continue
-        try:
-            record[field] = int(value)
-        except (TypeError, ValueError):
+        coerced = _safe_int(record[field])
+        if coerced is None:
             record[field] = 0
             replaced += 1
+        else:
+            record[field] = coerced
     for field in _FLOAT_RECORD_FIELDS & record.keys():
         value = record[field]
         if value is None:
             continue
         try:
-            record[field] = float(value)
-        except (TypeError, ValueError):
+            number = float(value)
+        except (TypeError, ValueError, OverflowError):
             record[field] = 0.0
             replaced += 1
+            continue
+        # inf/nan pass float() but poison every comparison that follows
+        # (a NaN rate silently loses every >= threshold, an inf rate wins
+        # every one), so they are zeroed like any other unusable value.
+        if not math.isfinite(number):
+            record[field] = 0.0
+            replaced += 1
+            continue
+        record[field] = number
     recent = record.get("recent")
     if isinstance(recent, list):
         # Only strict booleans are verdicts; a hand-edited "false" string is
@@ -102,10 +138,23 @@ class HealthHistory:
         # file written AFTER our snapshot was taken is the later observation
         # of any record, so it wins recency ties over our (older-view) copy.
         self._cache_loaded_at: int = 0
-        # Keys dropped by prune()/cap eviction during the CURRENT save cycle:
-        # the disk merge must not resurrect them from a concurrently written
-        # (or previous) file.
+        # Nanosecond companion: two overlapping runs can load/save within one
+        # wall-clock second. _cache_loaded_at alone cannot tell "our own last
+        # write" from "another observer wrote after our snapshot", so an equal
+        # second is resolved by this strictly increasing stamp.
+        self._cache_loaded_ns: int = 0
+        # Keys dropped by AGE pruning (configs and sources) during the CURRENT
+        # save cycle: the disk merge must not resurrect them from a
+        # concurrently written (or previous) file — unless that copy is fresher
+        # than the retention cutoff, i.e. a concurrent run saw a live record
+        # our stale snapshot judged stale.
         self._pruned_keys: set[str] = set()
+        # Keys dropped to stay under ``health_history_max_records``. Tracked
+        # apart from _pruned_keys because the two prunes have different merge
+        # rules: the cap is a hard bound on the file, not a staleness
+        # judgement, so a record evicted for being over the cap must be
+        # dropped from the merged result even when the disk copy looks fresh.
+        self._cap_evicted_keys: set[str] = set()
 
     def _cfg(self) -> dict[str, Any]:
         raw = self.settings.section("quality")
@@ -162,7 +211,13 @@ class HealthHistory:
         data["sources"] = self._sanitized_records(data.get("sources"), "sources")
         self._cache = data
         self._cache_loaded_at = int(time.time())
+        self._cache_loaded_ns = time.time_ns()
         return data
+
+    async def load_async(self) -> dict[str, Any]:
+        if self._cache is not None:
+            return self._cache
+        return await asyncio.to_thread(self.load)
 
     @staticmethod
     def _sanitized_records(raw: Any, section: str) -> dict[str, dict[str, Any]]:
@@ -225,21 +280,21 @@ class HealthHistory:
             minimum=0,
         )
 
-    def _prune_over_cap(self, *, now: int) -> int:
-        """Drop the oldest config records beyond the hard cap.
+    def _evict_over_cap(self, configs: dict[str, Any], *, now: int) -> int:
+        """Evict the least-recently-seen entries of *configs* down to the cap.
 
-        Age-based pruning alone could not bound the file: a source that keeps
-        rotating configs (short-lived TLS endpoints behind one IP) streams in
-        new records faster than 30-day retention removes them — the shipped
-        history passed 69k records / 25 MB this way. The cap evicts the
-        least-recently-seen records; still-banned ones are exempt, mirroring
-        the age rule (the ban is the reason the config is skipped).
+        Args:
+            configs: Config records to compact, mutated in place.
+            now: Unix timestamp deciding which records are still banned (and
+                therefore exempt).
+
+        Returns:
+            Number of records dropped.
         """
         max_records = self._max_records()
         if max_records <= 0:
             return 0
-        configs = self._cache.get("configs") if self._cache else None
-        if not isinstance(configs, dict) or len(configs) <= max_records:
+        if len(configs) <= max_records:
             return 0
         evictable = [
             (int(record.get("last_seen") or 0), key)
@@ -256,7 +311,7 @@ class HealthHistory:
         drop = min(overflow, len(evictable))
         for _last_seen, key in evictable[:drop]:
             del configs[key]
-            self._pruned_keys.add(key)
+            self._cap_evicted_keys.add(key)
         logger.info(
             "Health history: dropped %d oldest config record(s) over the "
             "%d-record cap.",
@@ -265,15 +320,35 @@ class HealthHistory:
         )
         return drop
 
+    def _prune_over_cap(self, *, now: int) -> int:
+        """Drop the oldest config records beyond the hard cap.
+
+        Age-based pruning alone could not bound the file: a source that keeps
+        rotating configs (short-lived TLS endpoints behind one IP) streams in
+        new records faster than 30-day retention removes them — the shipped
+        history passed 69k records / 25 MB this way. The cap evicts the
+        least-recently-seen records; still-banned ones are exempt, mirroring
+        the age rule (the ban is the reason the config is skipped).
+        """
+        configs = self._cache.get("configs") if self._cache else None
+        if not isinstance(configs, dict):
+            return 0
+        return self._evict_over_cap(configs, now=now)
+
     def prune(self, *, now: int | None = None) -> int:
-        """Drop config records not seen within the retention window.
+        """Drop config/source records not seen within the retention window.
 
         Nothing ever removed a record, so the file grew with every config the
-        sources ever served — and it is published to the repository on each
-        run. A record is kept while it is still banned (the ban is the reason
-        the config is skipped) or while it was seen recently. A hard record
-        cap (``health_history_max_records``) additionally bounds the file
-        against sources that rotate configs faster than age prunes them.
+        sources ever served — and it is rewritten on every run and handed to
+        the next one through the Actions cache. A record is kept while it is
+        still banned (the ban is the reason the config is skipped) or while it
+        was seen recently. A hard record cap (``health_history_max_records``)
+        additionally bounds the file against sources that rotate configs
+        faster than age prunes them.
+
+        Both sections are compacted independently: an empty ``configs`` map
+        used to return early, so a history that held only source records (or
+        whose configs were all pruned away) never aged its sources out.
 
         Args:
             now: Unix timestamp to measure ages against; defaults to the
@@ -284,34 +359,38 @@ class HealthHistory:
         """
         if self._cache is None:
             return 0
-        configs = self._cache.get("configs")
-        if not isinstance(configs, dict) or not configs:
-            return 0
         now = now if now is not None else int(time.time())
         cutoff = now - self._retention_seconds()
-        stale = [
-            key
-            for key, record in configs.items()
-            if isinstance(record, dict)
-            and int(record.get("last_seen") or 0) < cutoff
-            and int(record.get("banned_until") or 0) <= now
-        ]
-        for key in stale:
-            del configs[key]
-            self._pruned_keys.add(key)
-        over_cap = self._prune_over_cap(now=now)
-        if stale or over_cap:
-            logger.info(
-                "Health history: dropped %d stale + %d over-cap config "
-                "record(s) (retention %d day(s)).",
-                len(stale),
-                over_cap,
-                self._retention_seconds() // 86400,
-            )
+        configs = self._cache.get("configs")
+        stale: list[str] = []
+        if isinstance(configs, dict) and configs:
+            stale = [
+                key
+                for key, record in configs.items()
+                if isinstance(record, dict)
+                and int(record.get("last_seen") or 0) < cutoff
+                and int(record.get("banned_until") or 0) <= now
+            ]
+            for key in stale:
+                del configs[key]
+                self._pruned_keys.add(key)
+            over_cap = self._prune_over_cap(now=now)
+            if stale or over_cap:
+                logger.info(
+                    "Health history: dropped %d stale + %d over-cap config "
+                    "record(s) (retention %d day(s)).",
+                    len(stale),
+                    over_cap,
+                    self._retention_seconds() // 86400,
+                )
+            # Return counts only age-based prunes (cap eviction is observable
+            # through the cache); over_cap is already logged above.
+            _ = over_cap
         # Source records age out exactly like config records; nothing ever used
         # to remove them, so the `sources` section kept growing even after the
-        # config pruning was added (the file is committed on every run). A
-        # still-banned source is always kept, mirroring the config rule.
+        # config pruning was added (the file is rewritten on every run and
+        # restored from the Actions cache by the next one). A still-banned
+        # source is always kept, mirroring the config rule.
         sources = self._cache.get("sources")
         stale_sources: list[str] = []
         if isinstance(sources, dict) and sources:
@@ -331,9 +410,6 @@ class HealthHistory:
                 len(stale_sources),
                 self._retention_seconds() // 86400,
             )
-        # Return counts only age-based prunes (cap eviction is observable
-        # through the cache); over_cap is already logged above.
-        _ = over_cap
         return len(stale) + len(stale_sources)
 
     def save(self) -> str | None:
@@ -349,9 +425,11 @@ class HealthHistory:
         # may legitimately exist on disk again (a concurrent run refreshed
         # them); only THIS prune's removals must win over the disk merge.
         self._pruned_keys = set()
+        self._cap_evicted_keys = set()
         self.prune()
         payload = dict(self._cache)
         payload["updated_at"] = int(time.time())
+        payload["updated_at_ns"] = time.time_ns()
         try:
             target = resolve_safe_output_path(path)
             # A full run and an hourly fast-track overlap and both hold their
@@ -366,6 +444,7 @@ class HealthHistory:
                 # state that was merged in — it drives the recency tie-break
                 # of the next concurrent save.
                 merged["updated_at"] = payload["updated_at"]
+                merged["updated_at_ns"] = payload["updated_at_ns"]
                 # Atomic write - write to temp file then rename. An in-place
                 # write can leave a truncated history on a crash mid-write,
                 # wiping the whole accumulated state. Compact (no indent):
@@ -380,10 +459,38 @@ class HealthHistory:
             # the next save) see what the file actually holds.
             self._cache = merged
             self._cache_loaded_at = payload["updated_at"]
+            self._cache_loaded_ns = payload["updated_at_ns"]
         except Exception as exc:
             logger.warning("Could not write health history %s: %s", path, exc)
             return None
         return path
+
+    @staticmethod
+    def _summarize_payload(payload: dict[str, Any]) -> dict[str, Any]:
+        """*payload* with every non-dict record dropped from configs/sources.
+
+        Used when there is no usable disk copy to merge with: the in-memory
+        section can carry the same junk a hand-edited file does, and readers
+        call ``record.get(...)`` unconditionally.
+        """
+        cleaned: dict[str, Any] = {}
+        changed = False
+        for section in ("configs", "sources"):
+            records = payload.get(section)
+            if isinstance(records, dict) and any(
+                not isinstance(record, dict) for record in records.values()
+            ):
+                cleaned[section] = {
+                    key: record
+                    for key, record in records.items()
+                    if isinstance(record, dict)
+                }
+                changed = True
+        if not changed:
+            return payload
+        result = dict(payload)
+        result.update(cleaned)
+        return result
 
     def _merged_with_disk(self, target: Any, payload: dict[str, Any]) -> dict[str, Any]:
         """Re-read the on-disk history and merge it with *payload*.
@@ -395,21 +502,43 @@ class HealthHistory:
         disk file written after this cache was loaded (or last adopted) was
         written by a later observer, so the disk copy wins the tie; a file
         our snapshot already reflects loses to the in-memory record, which
-        is the only state newer than it. Keys this instance just pruned are
-        not resurrected from disk — unless the disk copy is fresher than the
-        retention cutoff, i.e. a concurrent run refreshed what our stale
-        cache had judged stale.
+        is the only state newer than it. Keys this instance just pruned by
+        age are not resurrected from disk — unless the disk copy is fresher
+        than the retention cutoff, i.e. a concurrent run refreshed what our
+        stale cache had judged stale. Keys evicted by the record cap get no
+        such exemption: the cap is a hard bound on the file, and the merged
+        result is re-capped below so the bound holds in the file that is
+        actually written.
         """
         try:
             disk = json.loads(target.read_text(encoding="utf-8"))
         except (OSError, ValueError):
-            return payload
+            return self._summarize_payload(payload)
         if not isinstance(disk, dict):
-            return payload
+            return self._summarize_payload(payload)
         merged = dict(disk)
-        # > (not >=): a file our snapshot already reflects must not outrank
-        # our own in-memory records on ties.
-        ties_go_to_disk = int(disk.get("updated_at") or 0) > self._cache_loaded_at
+        # Disk records are merged field-by-field below, and their recency
+        # fields are read here, so they get the same sanitization the loaded
+        # snapshot received. Without it a single hand-edited value poisoned
+        # every subsequent save() as well as load().
+        for section in ("configs", "sources"):
+            section_records = merged.get(section)
+            if isinstance(section_records, dict):
+                for record in section_records.values():
+                    if isinstance(record, dict):
+                        _sanitize_numeric_fields(record)
+        # A file our snapshot already reflects must not outrank our own
+        # in-memory records on ties — but a concurrent run that wrote AFTER
+        # our snapshot within the SAME second is a later observer and must
+        # win. The nanosecond stamp separates those two cases.
+        disk_updated_at = _safe_int(disk.get("updated_at")) or 0
+        disk_updated_ns = _safe_int(disk.get("updated_at_ns")) or 0
+        ties_go_to_disk = disk_updated_at > self._cache_loaded_at or (
+            disk_updated_at == self._cache_loaded_at
+            and disk_updated_ns > self._cache_loaded_ns
+        )
+        now = int(time.time())
+        retention_cutoff = now - self._retention_seconds()
         for section, recency_field in (
             ("configs", "last_seen"),
             ("sources", "updated_at"),
@@ -419,108 +548,115 @@ class HealthHistory:
             if not isinstance(memory_section, dict) or not isinstance(
                 disk_section, dict
             ):
-                merged[section] = (
+                # Whichever side survives is filtered the same way: a non-dict
+                # record must never reach the file through this early branch
+                # either, and readers assume every record is a mapping.
+                chosen = (
                     memory_section if isinstance(memory_section, dict) else disk_section
                 )
+                merged[section] = (
+                    {
+                        key: record
+                        for key, record in chosen.items()
+                        if isinstance(record, dict)
+                    }
+                    if isinstance(chosen, dict)
+                    else chosen
+                )
                 continue
-            combined = dict(disk_section)
+            # A non-dict value in the disk copy is a malformed record that
+            # load() drops. Copying it through the merge put it straight back
+            # into the file AND into self._cache, where readers such as
+            # is_config_banned() call record.get(...) and raise AttributeError
+            # inside a list comprehension — one hand-edited value aborted the
+            # liveness stage on every later run. It also dodged the record cap,
+            # since _evict_over_cap only counts dicts it can evict.
+            # Count junk BEFORE filtering: combined is built only from dicts,
+            # so counting non-dicts in it afterwards was always zero and the
+            # warning below never fired.
+            dropped_here = sum(
+                1 for record in disk_section.values() if not isinstance(record, dict)
+            ) + sum(
+                1 for record in memory_section.values() if not isinstance(record, dict)
+            )
+            combined = {
+                key: record
+                for key, record in disk_section.items()
+                if isinstance(record, dict)
+            }
             for key, memory_record in memory_section.items():
-                if key in self._pruned_keys:
+                if key in self._pruned_keys or key in self._cap_evicted_keys:
                     # This save cycle deliberately dropped the record; a disk
                     # copy must not resurrect it.
                     continue
                 disk_record = combined.get(key)
-                if not isinstance(disk_record, dict) or not isinstance(
-                    memory_record, dict
-                ):
+                if not isinstance(memory_record, dict):
+                    # A malformed in-memory record must never displace a valid
+                    # disk one: it is dropped by the filter below anyway, and
+                    # assigning it here lost the disk copy (a ban vanished)
+                    # instead of merely skipping the junk.
+                    continue
+                if not isinstance(disk_record, dict):
                     combined[key] = memory_record
                     continue
-                memory_recency = int(memory_record.get(recency_field) or 0)
-                disk_recency = int(disk_record.get(recency_field) or 0)
+                memory_recency = _safe_int(memory_record.get(recency_field)) or 0
+                disk_recency = _safe_int(disk_record.get(recency_field)) or 0
                 memory_wins = memory_recency > disk_recency or (
                     memory_recency == disk_recency and not ties_go_to_disk
                 )
                 if memory_wins:
                     combined[key] = memory_record
-            # Pruned keys are dropped — unless the disk copy was concurrently
-            # refreshed within the retention window (our prune judged a stale
-            # snapshot; the concurrent writer saw a live record).
-            retention_cutoff = int(time.time()) - self._retention_seconds()
+            # The same guard for anything the cache itself carries: readers
+            # assume every record is a mapping, and the cap can only evict
+            # mapping entries.
+            if dropped_here:
+                # load() warns when it drops junk; dropping it silently on the
+                # way OUT left a record lost with no trace in the log.
+                logger.warning(
+                    "Dropped %d malformed record(s) while merging health "
+                    "history section %r.",
+                    dropped_here,
+                    section,
+                )
+            combined = {
+                key: record
+                for key, record in combined.items()
+                if isinstance(record, dict)
+            }
+            # Cap eviction is a hard bound, not a staleness judgement: an
+            # over-cap config must not come back from the disk copy however
+            # recently it was seen. Sharing the retention exemption here let
+            # the merge resurrect every evicted key, so a cap=5 history of 10
+            # fresh records stayed at 10 across every save. The cap bounds the
+            # config section only, hence the guard.
+            if section == "configs":
+                for key in self._cap_evicted_keys:
+                    combined.pop(key, None)
+            # Age-pruned keys are dropped — unless the disk copy was
+            # concurrently refreshed within the retention window (our prune
+            # judged a stale snapshot; the concurrent writer saw a live
+            # record).
             for key in self._pruned_keys:
                 disk_record = combined.get(key)
-                if isinstance(disk_record, dict):
-                    recency_field = (
-                        "last_seen" if section == "configs" else "updated_at"
-                    )
-                    if int(disk_record.get(recency_field) or 0) >= retention_cutoff:
-                        continue
+                if isinstance(disk_record, dict) and (
+                    (_safe_int(disk_record.get(recency_field)) or 0) >= retention_cutoff
+                ):
+                    continue
                 combined.pop(key, None)
             merged[section] = combined
+        # The cap must hold in the file that is written, not only in this
+        # cache: a concurrent run can have added records since our snapshot,
+        # and disk records this cache never knew about are merged in above.
+        merged_configs = merged.get("configs")
+        if isinstance(merged_configs, dict):
+            self._evict_over_cap(merged_configs, now=now)
         return merged
 
     @staticmethod
     def config_key(cfg: Config) -> str:
-        """Remark-independent identity of a config.
-
-        The key used to be ``sha256(raw_link)`` — the full link *including*
-        the remark.  Free-list sources rotate remarks every run ("US-01" one
-        run, "5777" the next), which rotated the key with them: dead servers
-        were never banned (each failure landed on a fresh record) and the
-        stability streak could never build for exactly the sources this
-        pipeline exists for.
-
-        The structural identity below covers everything that changes how the
-        server is reached — protocol, endpoint, credential, transport,
-        security and the parameters that select among configs sharing one
-        address:port (ws path/host, SNI, ALPN, REALITY keys, flow, cipher).
-        vmess remarks ride inside the base64 JSON body, so stripping the URL
-        fragment alone would not be enough; no link text is hashed at all.
-        """
-        address = str(cfg.address or "")
-        try:
-            address = str(ipaddress.ip_address(address.strip().strip("[]")))
-        except ValueError:
-            address = address.strip().lower()
-
-        # Length-prefixed fields instead of a plain separator join: a "\x00"
-        # cannot occur inside a field value, but a raw credential containing
-        # "%7C" ("|") made "a|b"+"c" and "a"+"b|c" collide into one record.
-        def _part(value: Any) -> str:
-            part = str(value or "")
-            return f"{len(part)}\x00{part}" if part else ""
-
-        # Same granularity as Config.dedup_key: bare vs obfs / different aid
-        # or TUIC cc/urm are different servers and must not share one ban
-        # record. UUID hex is case-insensitive (passwords are not).
-        # NOTE: adding fields resets existing bans once (old keys miss).
-        protocol_lc = str(cfg.protocol or "").lower()
-        uuid_part = str(cfg.uuid_or_password or "")
-        if protocol_lc in ("vless", "vmess"):
-            uuid_part = uuid_part.strip().lower()
-        parts = [
-            protocol_lc,
-            address,
-            str(cfg.port),
-            _part(uuid_part),
-            _part(str(cfg.network or "").strip().lower()),
-            _part(str(cfg.security or "").strip().lower()),
-            _part(cfg.path),
-            _part(str(cfg.host or "").strip().lower()),
-            _part(str(cfg.sni or "").strip().lower()),
-            _part(cfg.alpn),
-            _part(cfg.fp),
-            _part(cfg.pbk),
-            _part(str(cfg.sid or "").strip().lower()),
-            _part(cfg.flow),
-            _part(str(cfg.ss_method or "").strip().lower()),
-            _part(cfg.alter_id),
-            _part(cfg.obfs),
-            _part(cfg.obfs_password),
-            _part(str(cfg.congestion_control or "").strip().lower()),
-            _part(str(cfg.udp_relay_mode or "").strip().lower()),
-        ]
+        """Return the persisted form of the canonical structural identity."""
         return hashlib.sha256(
-            "".join(parts).encode("utf-8", errors="ignore"),
+            repr(cfg.dedup_key).encode("utf-8", errors="ignore"),
         ).hexdigest()
 
     def is_config_banned(self, cfg: Config, *, now: int | None = None) -> bool:
@@ -566,7 +702,7 @@ class HealthHistory:
 
         ``update()`` has already recorded the current run by the time the
         quality stage asks, so this counts the passes ending with *this*
-        run в?" 1 for a config that just passed for the first time.
+        run and returns 1 for a config that just passed for the first time.
         """
         recent = list(self._config_record(cfg).get("recent") or [])
         streak = 0
@@ -679,6 +815,9 @@ class HealthHistory:
             # must not register stats: accumulated bad runs source-banned
             # them, and every fast-track run then wiped the whole list.
             if source.startswith("published-"):
+                continue
+            if getattr(cfg, "is_alive", None) is None:
+                # No verdict (budget-skip/cancel/infra): not a source sample.
                 continue
             item = stats.setdefault(source, {"checked": 0, "alive": 0})
             item["checked"] += 1
@@ -796,8 +935,16 @@ class HealthHistory:
                 10000.0,
                 minimum=1.0,
             )
-            if cfg.latency_ms <= max_latency:
-                score += max(0.0, 10.0 * (1.0 - (float(cfg.latency_ms) / max_latency)))
+            try:
+                latency_value = float(cfg.latency_ms)
+            except (TypeError, ValueError, OverflowError):
+                latency_value = None
+            if (
+                latency_value is not None
+                and math.isfinite(latency_value)
+                and latency_value <= max_latency
+            ):
+                score += max(0.0, 10.0 * (1.0 - (latency_value / max_latency)))
         if getattr(cfg, "country", None):
             score += 5.0
         source = str(getattr(cfg, "source_name", "?") or "?")

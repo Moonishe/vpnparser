@@ -12,6 +12,8 @@ import contextlib
 import html
 import json
 import logging
+import math
+import os
 import time
 from pathlib import Path, PurePosixPath
 from typing import Any
@@ -47,6 +49,61 @@ def _safe_int(value: Any, default: int = 0) -> int:
             return int(float(value))
         except (TypeError, ValueError, OverflowError):
             return default
+
+
+def _list_liveness_counts(
+    item: dict[str, Any],
+    *,
+    tcp_enabled: bool = False,
+    tls_enabled: bool = False,
+    xray_enabled: bool = False,
+    singbox_enabled: bool = False,
+) -> tuple[int, int]:
+    """Return canonical list counts, falling back to backend counters."""
+    # ``_safe_int(None)`` is 0, so an explicit JSON null ("this run took no
+    # measurement") used to read as a measured zero: the fallback to the
+    # backend counters never ran and the alert said "0/80 alive" while the
+    # same summary printed "checked 50, working 41" from the xray counters.
+    alive = _safe_int(item["alive"]) if item.get("alive") is not None else None
+    checked = _safe_int(item["checked"]) if item.get("checked") is not None else None
+    if alive is not None and checked is not None:
+        return alive, checked
+
+    modes = [
+        (xray_enabled, "xray_alive", "xray_checked"),
+        (singbox_enabled, "singbox_alive", "singbox_checked"),
+        (tls_enabled, "tls_alive", "tls_checked"),
+        (tcp_enabled, "tcp_alive", "tcp_checked"),
+    ]
+    if not any(enabled for enabled, _alive, _checked in modes):
+        modes = [
+            (True, "xray_alive", "xray_checked"),
+            (True, "singbox_alive", "singbox_checked"),
+            (True, "tls_alive", "tls_checked"),
+            (True, "tcp_alive", "tcp_checked"),
+        ]
+    candidates: list[tuple[int, int]] = []
+    for enabled, alive_key, checked_key in modes:
+        if not enabled or (alive_key not in item and checked_key not in item):
+            continue
+        candidates.append(
+            (
+                _safe_int(item.get(alive_key)),
+                _safe_int(item.get(checked_key)),
+            )
+        )
+    if candidates:
+        preferred = next(
+            (candidate for candidate in candidates if candidate[1] > 0),
+            candidates[0],
+        )
+        # A HALF-null pair (alive=null with a numeric checked, or the reverse)
+        # takes BOTH halves from the backend: filling them independently
+        # paired the backend's 41 alive with the canonical 30 checked, and the
+        # alert read "41/30".
+        if alive is None or checked is None:
+            alive, checked = preferred
+    return (0 if alive is None else alive, 0 if checked is None else checked)
 
 
 # Country flag emojis + Russian names for output.
@@ -101,10 +158,81 @@ SUBSCRIPTION_LABELS = {
     "combined": "Общая",
     "blacklist": "Blacklist",
     "whitelist": "Whitelist",
-    # Fallback when the run summary carries no per-list counts; the dynamic
-    # variant comes from _mix_label().
     "mix": "Mix",
 }
+
+_PUBLISH_STATES = {
+    "published",
+    "metadata_only",
+    "unchanged",
+    "failed",
+    "no_publish",
+}
+_PUBLISH_STATE_ALIASES = {
+    "changed": "published",
+    "published_changed": "published",
+    "no-op": "unchanged",
+    "not_published": "no_publish",
+}
+
+
+def _publish_state(
+    summary: dict[str, Any] | None,
+    explicit: str | None = None,
+) -> str:
+    if explicit in _PUBLISH_STATES:
+        return str(explicit)
+    if explicit in _PUBLISH_STATE_ALIASES:
+        return _PUBLISH_STATE_ALIASES[explicit]
+    env_state = os.environ.get("VPNPARSER_PUBLISH_STATE") or os.environ.get(
+        "PUBLISH_STATE",
+    )
+    if env_state in _PUBLISH_STATES:
+        return env_state
+    if env_state in _PUBLISH_STATE_ALIASES:
+        return _PUBLISH_STATE_ALIASES[env_state]
+    data = summary if isinstance(summary, dict) else {}
+    if data.get("status") == "publish_failed":
+        return "failed"
+    publish = data.get("publish")
+    if isinstance(publish, str) and publish in _PUBLISH_STATES:
+        return publish
+    if not isinstance(publish, dict):
+        publish = data.get("publish_outcome")
+    if isinstance(data.get("publish_state"), str):
+        state = str(data["publish_state"])
+        if state in _PUBLISH_STATES:
+            return state
+        if state in _PUBLISH_STATE_ALIASES:
+            return _PUBLISH_STATE_ALIASES[state]
+    if not isinstance(publish, dict):
+        return "no_publish"
+    if publish.get("no_publish") is True or publish.get("requested") is not True:
+        return "no_publish"
+    if publish.get("failed") is True or publish.get("failed_paths"):
+        return "failed"
+    if publish.get("succeeded") is False:
+        return "failed"
+    if publish.get("metadata_only") is True:
+        return "metadata_only"
+    if publish.get("changed") or publish.get("published"):
+        return "published"
+    if publish.get("unchanged") is True or publish.get("unchanged"):
+        return "unchanged"
+    if publish.get("succeeded") is True:
+        return "unchanged"
+    return "no_publish"
+
+
+def _format_publish_headline(state: str) -> str:
+    headlines = {
+        "published": "Конфиг опубликован",
+        "metadata_only": "Метаданные опубликованы, подписка не изменилась",
+        "unchanged": "Конфиги не изменились",
+        "failed": "Публикация не удалась",
+        "no_publish": "Пайплайн завершён без публикации",
+    }
+    return headlines.get(state, headlines["no_publish"])
 
 
 def _repo_relative_output(summary: dict[str, Any], key: str) -> str | None:
@@ -216,23 +344,63 @@ def _country_name(code: str) -> str:
     return f"{flag} {_h(name)}"
 
 
+#: Rendered in place of a count the summary does not carry a number for. A
+#: country row is a measurement, so a null/garbage count is "unknown" — never a
+#: silently dropped row (the counts above the line would then no longer add up
+#: to the total printed next to them) and never a rendered 0 (which reads as a
+#: country that produced nothing).
+_UNKNOWN_COUNT = "? "
+
+
+def _country_count(value: Any) -> int | None:
+    """Return the integer count of a country row, or ``None`` if unknown.
+
+    ``bool`` is an ``int`` subclass, so a boolean count is a shape mistake, not
+    one server.
+    """
+    if isinstance(value, bool):
+        return None
+    try:
+        return int(value)
+    except (TypeError, ValueError, OverflowError):
+        return None
+
+
 def _format_country_counts(countries: dict[str, Any], *, max_items: int = 6) -> str:
-    """Format country counts as a compact Telegram line."""
-    parsed: list[tuple[str, int]] = []
+    """Format country counts as a compact Telegram line.
+
+    A row whose count is missing or unparseable is rendered as "?" instead of
+    being dropped: dropping it made the line disagree with the total printed
+    next to it, and the operator could not tell "no servers in that country"
+    from "the summary lost the number". Unknown counts sort last, behind every
+    real measurement.
+    """
+    known: list[tuple[str, int]] = []
+    unknown: list[str] = []
     for code, count in countries.items():
         try:
-            parsed.append((str(code).upper(), _safe_int(count, default=-1)))
-            if parsed[-1][1] < 0:
-                parsed.pop()
+            key = str(code).upper()
         except (TypeError, ValueError, OverflowError):
+            # A key that cannot even be rendered names no row: it is skipped
+            # entirely (there is nothing to show for it).
             continue
-    if not parsed:
+        number = _country_count(count)
+        if number is None:
+            unknown.append(key)
+        else:
+            known.append((key, number))
+    if not known and not unknown:
         return "страны не определены"
 
-    parsed.sort(key=lambda item: item[1], reverse=True)
-    shown = parsed[:max_items]
+    known.sort(key=lambda item: item[1], reverse=True)
+    # Unknown counts sort last, behind every real measurement; they are kept in
+    # code order so the line is stable across runs.
+    rows: list[tuple[str, str]] = [(code, str(count)) for code, count in known] + [
+        (code, _UNKNOWN_COUNT) for code in sorted(unknown)
+    ]
+    shown = rows[:max_items]
     parts = [f"{_country_name(code)} {count}" for code, count in shown]
-    remaining = len(parsed) - len(shown)
+    remaining = len(rows) - len(shown)
     if remaining > 0:
         parts.append(f"+{remaining} стран")
     return ", ".join(parts)
@@ -270,6 +438,15 @@ def _sibling_path(status_file: str, name: str) -> Path:
     CWD), so a relative ``status_file`` must resolve the same way — otherwise
     a different CWD silently reads an unrelated history file (or none).
     Absolute paths are used as-is.
+
+    A relative *rejected* path (a ``..`` component, or a relative path that
+    escapes the project root) is not silently re-read through the raw
+    candidate: that fallback handed the traversal straight back, undoing the
+    guard for the one caller that is supposed to be safe.  The notifier fails
+    closed instead and reads the project's own ``output/`` directory — the
+    same place the empty-``status_file`` branch resolves — so a hostile
+    ``--status-file`` can at worst produce no alert, never a read outside the
+    project.
     """
     from src.utils.paths import resolve_safe_output_path
 
@@ -279,8 +456,14 @@ def _sibling_path(status_file: str, name: str) -> Path:
             return candidate.parent / name
         try:
             return resolve_safe_output_path(status_file).parent / name
-        except ValueError:
-            return candidate.parent / name
+        except ValueError as exc:
+            logger.warning(
+                "Rejecting unsafe status file %r (%s); reading %s from the "
+                "project output directory instead.",
+                status_file,
+                exc,
+                name,
+            )
     try:
         return resolve_safe_output_path("output/run-summary.json").parent / name
     except ValueError:
@@ -319,25 +502,27 @@ def _format_trend_alert(status_file: str = "") -> str:
     prev, current = entries[-2], entries[-1]
     lines: list[str] = []
 
-    def _alive(entry: dict[str, Any], key: str) -> int:
+    def _alive(entry: dict[str, Any], key: str) -> int | None:
+        """Alive count for *key*, or ``None`` when this run did not measure it.
+
+        A missing list is not a measured zero: a run that had no configs of
+        one list type writes no entry for it at all, and reading that as 0
+        sent a false "whitelist: 0 против 52 (−100%)" alert about a list that
+        simply was not in that run.
+        """
         lists = entry.get("lists")
         if not isinstance(lists, dict):
-            return 0
+            return None
         item = lists.get(key)
         if not isinstance(item, dict):
-            return 0
-        # Prefer the canonical xray count, but TCP/TLS-only runs never set
-        # it — fall back to the richest available stage so the alert does
-        # not cry collapse on healthy non-Xray runs (see run_stats_entry).
-        for field in ("alive", "tcp_alive", "tls_alive"):
-            value = _safe_int(item.get(field))
-            if value:
-                return value
-        return 0
+            return None
+        return _list_liveness_counts(item)[0]
 
     for key in ("blacklist", "whitelist"):
         prev_alive = _alive(prev, key)
         cur_alive = _alive(current, key)
+        if prev_alive is None or cur_alive is None:
+            continue
         # Small numbers wobble run to run; only meaningful drops alert.
         if prev_alive >= 5 and cur_alive < prev_alive * 0.6:
             drop = round(100 * (1 - cur_alive / prev_alive))
@@ -355,11 +540,45 @@ def _format_trend_alert(status_file: str = "") -> str:
 def _format_validation_section(summary: dict[str, Any]) -> str:
     validation = summary.get("validation")
     if not isinstance(validation, dict) or not validation:
+        # An empty block means the liveness stage never ran (no sources, nothing
+        # parsed, no allowed country, a crash before validation) — not that the
+        # operator turned validation off. The runner therefore adds the run-level
+        # `alive_total`/`checked_total`/`alive_pct` keys only when the stage
+        # produced something, which is what keeps this branch reachable: filling
+        # the block unconditionally made every early-exit run report
+        # "проверка выключена".
         return f"{_b('🧪 Проверка')}: нет данных по этому прогону"
 
-    tcp_enabled = bool(validation.get("tcp_enabled"))
-    tls_enabled = bool(validation.get("tls_enabled"))
-    xray_enabled = bool(validation.get("xray_enabled"))
+    lists = validation.get("lists")
+    list_items = list(lists.values()) if isinstance(lists, dict) else []
+    status = str(validation.get("status") or "").lower()
+    status_disabled = status in {"disabled", "validation_disabled"}
+    mode_keys = {"tcp_enabled", "tls_enabled", "xray_enabled", "singbox_enabled"}
+    has_explicit_modes = any(key in validation for key in mode_keys)
+    has_canonical_checks = any(
+        isinstance(item, dict) and _safe_int(item.get("checked") or 0) > 0
+        for item in list_items
+    )
+    mode_unknown = (
+        not status_disabled
+        and not has_explicit_modes
+        and (status in {"enabled", "ok"} or has_canonical_checks)
+    )
+
+    def _mode_enabled(key: str, backend_key: str) -> bool:
+        if status_disabled:
+            return False
+        if key in validation:
+            return bool(validation[key])
+        return any(
+            isinstance(item, dict) and _safe_int(item.get(backend_key) or 0) > 0
+            for item in list_items
+        )
+
+    tcp_enabled = _mode_enabled("tcp_enabled", "tcp_checked")
+    tls_enabled = _mode_enabled("tls_enabled", "tls_checked")
+    xray_enabled = _mode_enabled("xray_enabled", "xray_checked")
+    singbox_enabled = _mode_enabled("singbox_enabled", "singbox_checked")
     proxy_pool_enabled = bool(validation.get("proxy_pool_enabled"))
     proxy_pool_required = bool(validation.get("proxy_pool_required"))
     proxy_count = _safe_int(validation.get("proxy_count") or 0)
@@ -373,27 +592,38 @@ def _format_validation_section(summary: dict[str, Any]) -> str:
         proxy_search_text = f", поиск {proxy_rounds}/{proxy_round_limit}"
     strict_text = ", strict" if strict_liveness else ""
     unchecked_text = ", без TCP-only" if drop_unchecked else ""
-    lists = validation.get("lists")
-    xray_ran_without_proxies = (
-        xray_enabled
-        and isinstance(lists, dict)
-        and any(
-            isinstance(item, dict) and _safe_int(item.get("xray_checked") or 0) > 0
-            for item in lists.values()
-        )
+    xray_ran_without_proxies = xray_enabled and any(
+        isinstance(item, dict) and _safe_int(item.get("xray_checked") or 0) > 0
+        for item in list_items
+    )
+    singbox_ran_without_proxies = singbox_enabled and any(
+        isinstance(item, dict) and _safe_int(item.get("singbox_checked") or 0) > 0
+        for item in list_items
     )
 
-    if not tcp_enabled and not tls_enabled and not xray_enabled:
+    if (
+        not tcp_enabled
+        and not tls_enabled
+        and not xray_enabled
+        and not singbox_enabled
+        and not mode_unknown
+    ):
         first = f"{_b('🧪 Проверка')}: выключена"
     elif (
         proxy_pool_enabled
         and proxy_pool_required
         and proxy_count <= 0
-        and xray_ran_without_proxies
+        and (xray_ran_without_proxies or singbox_ran_without_proxies)
     ):
+        direct_modes = []
+        if xray_ran_without_proxies:
+            direct_modes.append("Xray")
+        if singbox_ran_without_proxies:
+            direct_modes.append("sing-box")
+        direct_label = "/".join(direct_modes)
         first = (
             f"{_b('🧪 Проверка')}: включена, без рабочих SOCKS5 прокси, "
-            f"Xray напрямую{strict_text}{unchecked_text}"
+            f"{direct_label} напрямую{strict_text}{unchecked_text}"
         )
         if proxy_round_limit > 0:
             first += f", поиск прокси {proxy_round_limit} раундов"
@@ -427,6 +657,8 @@ def _format_validation_section(summary: dict[str, Any]) -> str:
             tls_unchecked = _safe_int(item.get("tls_unchecked_passthrough") or 0)
             xray_checked = _safe_int(item.get("xray_checked") or 0)
             xray_alive = _safe_int(item.get("xray_alive") or 0)
+            singbox_checked = _safe_int(item.get("singbox_checked") or 0)
+            singbox_alive = _safe_int(item.get("singbox_alive") or 0)
             xray_unsupported = _safe_int(item.get("xray_unsupported") or 0)
             xray_probe_count = _safe_int(item.get("xray_probe_count") or 0)
             xray_min_probe_successes = _safe_int(
@@ -446,11 +678,29 @@ def _format_validation_section(summary: dict[str, Any]) -> str:
             skipped = _safe_int(item.get("tcp_skipped_protocol") or 0)
             rounds = _safe_int(item.get("tcp_search_rounds") or 0)
             round_limit = _safe_int(item.get("tcp_search_round_limit") or 0)
+            canonical_alive, canonical_checked = _list_liveness_counts(
+                item,
+                tcp_enabled=tcp_enabled,
+                tls_enabled=tls_enabled,
+                xray_enabled=xray_enabled,
+                singbox_enabled=singbox_enabled,
+            )
+            if (
+                singbox_enabled
+                and singbox_checked <= 0
+                and canonical_checked > 0
+                and tcp_checked <= 0
+                and tls_checked <= 0
+                and xray_checked <= 0
+            ):
+                singbox_checked = canonical_checked
+                singbox_alive = canonical_alive
             if (
                 item.get("reason") == "no_proxies"
                 and tcp_checked <= 0
                 and tls_checked <= 0
                 and xray_checked <= 0
+                and singbox_checked <= 0
             ):
                 lines.append(f"  {_b(label)}: не проверялся, нет рабочих прокси")
                 continue
@@ -458,6 +708,7 @@ def _format_validation_section(summary: dict[str, Any]) -> str:
                 tcp_checked <= 0
                 and tls_checked <= 0
                 and xray_checked <= 0
+                and singbox_checked <= 0
                 and not item.get("checked")
             ):
                 lines.append(f"  {_b(label)}: нет кандидатов для TCP/TLS проверки")
@@ -487,9 +738,14 @@ def _format_validation_section(summary: dict[str, Any]) -> str:
                     f"  {_b(f'{label} TLS/REALITY')}: проверено {tls_checked}, "
                     f"живых {tls_alive}{dropped_text}{suffix}",
                 )
+            if singbox_checked > 0:
+                lines.append(
+                    f"  {_b(f'{label} sing-box')}: проверено {singbox_checked}, "
+                    f"реально рабочих {singbox_alive}",
+                )
             if item.get("reason") == "xray_unavailable":
                 lines.append(f"  {_b(f'{label} Xray')}: пропущен, xray не установлен")
-            elif xray_checked > 0:
+            if xray_checked > 0:
                 unsupported_text = (
                     f", неподдержано {xray_unsupported}" if xray_unsupported > 0 else ""
                 )
@@ -525,7 +781,15 @@ def _format_validation_section(summary: dict[str, Any]) -> str:
             slow_dropped = _safe_int(item.get("slow_dropped") or 0)
             try:
                 avg_score = float(item.get("avg_score") or 0)
-            except (TypeError, ValueError):
+            except (TypeError, ValueError, OverflowError):
+                # An integer above 1e308 (a hand-edited or corrupt summary)
+                # raises OverflowError, which the old tuple did not catch: the
+                # whole report formatter died and no message was sent.
+                avg_score = 0.0
+            if not math.isfinite(avg_score):
+                # float() ACCEPTS inf, so catching OverflowError alone still
+                # let a JSON "1e999" (which decodes to infinity) print
+                # "score inf" instead of the intended sane value.
                 avg_score = 0.0
             lines.append(
                 f"  {_b(f'{label} quality')}: прошло {kept}, "
@@ -577,9 +841,13 @@ def _format_permanently_disabled_sources(summary: dict[str, Any]) -> str:
     health_file = _sibling_path(status_file, "health-history.json")
     try:
         data = json.loads(health_file.read_text(encoding="utf-8"))
+        # Inside the guard: a syntactically valid but wrongly-shaped file (a
+        # JSON list or scalar) used to reach .get() out here and raise
+        # AttributeError, suppressing the alert inside the notifier and
+        # crashing the standalone notifier with a traceback.
+        sources = data.get("sources") if isinstance(data, dict) else None
     except Exception:
         return ""
-    sources = data.get("sources")
     if not isinstance(sources, dict):
         return ""
     cutoff = time.time() + 365 * 24 * 3600
@@ -624,7 +892,16 @@ def _decode_subscription_lines(raw: str) -> set[str]:
     # falls back to the raw body.
     if "://" not in text:
         with contextlib.suppress(Exception):
-            text = base64.b64decode(text, validate=True).decode("utf-8")
+            # Tolerate the shapes a real subscription arrives in and the strict
+            # decoder rejected outright: MIME line wrapping, missing padding and
+            # the URL-safe alphabet. A failed decode still falls back to the raw
+            # body, so nothing is lost.
+            compact = "".join(text.split())
+            normalized = compact.replace("-", "+").replace("_", "/")
+            text = base64.b64decode(
+                normalized + "=" * (-len(normalized) % 4),
+                validate=True,
+            ).decode("utf-8")
     # Skip the watermark vmess line: it is regenerated every run and would
     # otherwise show up as a fake "+1/-1" delta.
     return {

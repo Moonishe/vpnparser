@@ -26,8 +26,16 @@ from src.repo_info import (
     github_branch,
     github_repo_slug,
 )
+from src.scheduler import settings as settings_module
 from src.scheduler.health_history import HealthHistory
 from src.scheduler.runner import PipelineRunner
+from src.scheduler.settings import (
+    SettingsParseError,
+    SettingsValidationError,
+    load_settings_strict,
+    validate_settings,
+    validate_settings_schema,
+)
 from src.scheduler.stages.filter import CountryFilter
 from src.scheduler.stages.liveness import LivenessValidator
 from src.sources.github import (
@@ -278,7 +286,7 @@ def test_send_telegram_uses_html_parse_mode(monkeypatch) -> None:
         captured["payload"] = json.loads(req.data.decode("utf-8"))  # type: ignore[attr-defined]
         return DummyResponse()
 
-    monkeypatch.setattr(telegram_module.urllib.request, "urlopen", fake_urlopen)
+    monkeypatch.setattr(telegram_module, "_open_url", fake_urlopen)
 
     assert telegram_module._send_telegram(
         "123456789:ABCDEFGHIJKLMNOPQRST", "-100123", "<b>hello</b>"
@@ -498,8 +506,8 @@ def test_source_manager_raw_source_filters_files_and_sets_list_type(
     tmp_path, monkeypatch
 ) -> None:
     manager = SourceManager(
-        sources_file=str(tmp_path / "missing-sources.json"),
-        settings_file=str(tmp_path / "missing-settings.yaml"),
+        sources_file="config/sources.json",
+        settings_file="config/settings.yaml",
     )
 
     async def fake_fetch_directory(*args, **kwargs):
@@ -534,8 +542,8 @@ def test_source_manager_raw_source_filters_files_and_sets_list_type(
 
 def test_source_manager_url_source_fetches_direct_url(tmp_path, monkeypatch) -> None:
     manager = SourceManager(
-        sources_file=str(tmp_path / "missing-sources.json"),
-        settings_file=str(tmp_path / "missing-settings.yaml"),
+        sources_file="config/sources.json",
+        settings_file="config/settings.yaml",
     )
 
     async def fake_fetch_direct_url(url: str) -> str:
@@ -651,7 +659,7 @@ def test_github_fetch_file_falls_back_to_raw_url_on_rate_limit(monkeypatch) -> N
     async def fake_request(*args, **kwargs):
         raise GitHubRateLimitError("limited")
 
-    async def fake_fetch_raw_file(url: str) -> str:
+    async def fake_fetch_raw_file(url: str, **_kwargs) -> str:
         raw_urls.append(url)
         return "raw-content"
 
@@ -677,8 +685,17 @@ def test_github_request_raises_rate_limit_after_retry(monkeypatch) -> None:
             raise AssertionError("rate limit should be raised before HTTPStatusError")
 
     class FakeClient:
-        async def request(self, *args, **kwargs):
-            return FakeResponse()
+        def stream(self, *args, **kwargs):
+            response = FakeResponse()
+
+            class _Context:
+                async def __aenter__(self):
+                    return response
+
+                async def __aexit__(self, *exc):
+                    return None
+
+            return _Context()
 
     async def fake_get_client():
         return FakeClient()
@@ -2005,7 +2022,7 @@ validator:
     assert result == []
 
 
-def test_runner_liveness_runs_required_xray_without_proxy_pool(
+def test_runner_liveness_skips_required_xray_without_proxy_pool(
     tmp_path, monkeypatch
 ) -> None:
     settings = tmp_path / "settings.yaml"
@@ -2050,7 +2067,9 @@ validator:
         "src.validators.xray_probe.find_xray_executable",
         lambda explicit_path=None: "/usr/bin/xray",
     )
-    monkeypatch.setattr("src.validators.xray_probe.is_xray_supported", lambda cfg: True)
+    monkeypatch.setattr(
+        "src.validators.xray_probe.is_xray_supported", lambda cfg, **_kwargs: True
+    )
     monkeypatch.setattr(
         "src.validators.xray_probe.validate_configs_xray",
         fake_validate_configs_xray,
@@ -2066,9 +2085,10 @@ validator:
         )
     )
 
-    assert result == [cfg]
+    assert result == []
     stats = runner._liveness.context.liveness_stats["lists"]["blacklist"]
-    assert stats["xray_checked"] == 1
+    assert stats["reason"] == "no_proxies"
+    assert stats["xray_checked"] == 0
 
 
 def test_runner_liveness_uses_proxy_pool_and_filters_when_enough_alive(
@@ -2400,7 +2420,7 @@ validator:
     )
     monkeypatch.setattr(
         "src.validators.xray_probe.is_xray_supported",
-        lambda cfg: True,
+        lambda cfg, **_kwargs: True,
     )
 
     async def fake_validate_configs_xray(configs, **kwargs):
@@ -2499,7 +2519,9 @@ validator:
         "src.validators.xray_probe.find_xray_executable",
         lambda explicit_path=None: "/usr/bin/xray",
     )
-    monkeypatch.setattr("src.validators.xray_probe.is_xray_supported", lambda cfg: True)
+    monkeypatch.setattr(
+        "src.validators.xray_probe.is_xray_supported", lambda cfg, **_kwargs: True
+    )
     monkeypatch.setattr(
         "src.validators.xray_probe.validate_configs_xray",
         fake_validate_configs_xray,
@@ -2645,7 +2667,9 @@ aggregator:
         "src.validators.xray_probe.find_xray_executable",
         lambda explicit_path=None: "/usr/bin/xray",
     )
-    monkeypatch.setattr("src.validators.xray_probe.is_xray_supported", lambda cfg: True)
+    monkeypatch.setattr(
+        "src.validators.xray_probe.is_xray_supported", lambda cfg, **_kwargs: True
+    )
 
     async def fake_validate_configs_xray(configs, **kwargs):
         captured["checked"] = len(configs)
@@ -2828,17 +2852,23 @@ class TestRepoInfoFullCoverage:
         assert _slug_from_remote_url("git@github.com:owner/repo.git") == "owner/repo"
 
     def test_slug_from_remote_url_query_params(self) -> None:
-        """URL with query params: .git suffix NOT removed (not at end)."""
+        """A query tail must not keep ".git" in the repository name.
+
+        The old contract returned "owner/repo.git" here ("the suffix is not at
+        the end of the string"), which produced raw URLs under a name no
+        repository has, and a watermark displaying "repo.git". The suffix is
+        stripped from the PATH SEGMENT now, so the query is irrelevant.
+        """
         assert (
             _slug_from_remote_url("https://github.com/owner/repo.git?param=value")
-            == "owner/repo.git"  # .git not at the end, query is stripped
+            == "owner/repo"
         )
 
     def test_slug_from_remote_url_fragment(self) -> None:
-        """URL with fragment: .git suffix NOT removed (not at end)."""
+        """A fragment tail must not keep ".git" in the repository name either."""
         assert (
             _slug_from_remote_url("https://github.com/owner/repo.git#readme")
-            == "owner/repo.git"  # .git not at the end, fragment is stripped
+            == "owner/repo"
         )
 
     def test_slug_from_remote_url_trailing_slash(self) -> None:
@@ -2884,3 +2914,121 @@ class TestRepoInfoFullCoverage:
         )
         result = github_repo_slug()
         assert result == "Moonishe/vpnparser"
+
+
+def test_settings_schema_accepts_nullable_path_and_alias() -> None:
+    data = {"validator": {"geoip_api_url": None}}
+    assert validate_settings(data) is data
+
+
+@pytest.mark.parametrize(
+    ("data", "message"),
+    [
+        # Optional path keys accept null (every reader falls back to a
+        # default), so an int is now rejected as "string or null" rather
+        # than as a non-empty string.
+        ({"validator": {"geoip_mmdb_file": 1}}, "string or null"),
+        ({"publisher": {"output_file": 1}}, "string or null"),
+        ({"validator": {"geoip_api_url": 1}}, "string or null"),
+        ({"validator": {"check_hostnames": "yes"}}, "expected boolean"),
+        ({"validator": {"allowed_countries": "DE"}}, "expected list"),
+        (
+            {"validator": {"allowed_countries_by_list": {1: ["DE"]}}},
+            "keys must be strings",
+        ),
+        (
+            {
+                "validator": {
+                    "allowed_countries_by_list": {
+                        "blacklist": ["DE"],
+                        "bl": ["FI"],
+                    }
+                }
+            },
+            "duplicate list_type",
+        ),
+        (
+            {"validator": {"proxy_pool": {"probe_extra_targets": ["example.com"]}}},
+            "two-item",
+        ),
+        (
+            {"publisher": {"split_output_files": {1: "output/a.txt"}}},
+            "keys must be strings",
+        ),
+        (
+            {
+                "publisher": {
+                    "split_output_files": {
+                        "blacklist": "output/a.txt",
+                        "bl": "output/b.txt",
+                    }
+                }
+            },
+            "duplicate list_type",
+        ),
+    ],
+)
+def test_settings_schema_rejects_malformed_values(
+    data: dict[str, object], message: str
+) -> None:
+    with pytest.raises(SettingsValidationError, match=message):
+        validate_settings_schema(data)
+
+
+def test_split_path_normalization_failure_is_schema_error(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(
+        settings_module,
+        "normalize_config_list_type",
+        lambda _key: (_ for _ in ()).throw(ValueError("bad list type")),
+    )
+    with pytest.raises(SettingsValidationError, match="bad list type"):
+        validate_settings_schema(
+            {"publisher": {"split_output_files": {"blacklist": "output/a.txt"}}}
+        )
+
+
+def test_settings_schema_rejects_non_string_section_name(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(
+        settings_module,
+        "_validate_keys",
+        lambda *_args, **_kwargs: None,
+    )
+    with pytest.raises(SettingsValidationError, match="section names must be strings"):
+        validate_settings_schema({1: {}})
+
+
+def test_load_settings_strict_delegates_and_wraps_unexpected_schema_error(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    settings = tmp_path / "settings.yaml"
+    settings.write_text("publisher:\n  min_publish_configs: 0\n", encoding="utf-8")
+    assert load_settings_strict(str(settings))["publisher"]["min_publish_configs"] == 0
+    assert settings_module.load_settings(str(settings), strict=True) == (
+        validate_settings_schema({"publisher": {"min_publish_configs": 0}})
+    )
+
+    def broken_schema(_data: object) -> dict[str, object]:
+        raise TypeError("schema internals failed")
+
+    monkeypatch.setattr(settings_module, "validate_settings_schema", broken_schema)
+    with pytest.raises(SettingsParseError, match="schema internals failed"):
+        load_settings_strict(str(settings))
+
+
+def test_load_settings_strict_propagates_file_race(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    settings = tmp_path / "settings.yaml"
+    settings.write_text("publisher: {}\n", encoding="utf-8")
+    monkeypatch.setattr(Path, "is_file", lambda _self: True)
+
+    def disappeared(*_args: object, **_kwargs: object) -> object:
+        raise FileNotFoundError
+
+    monkeypatch.setattr(builtins, "open", disappeared)
+    with pytest.raises(FileNotFoundError):
+        load_settings_strict(str(settings))

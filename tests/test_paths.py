@@ -10,6 +10,10 @@ import pytest
 from src.utils.paths import (
     _find_project_root,
     _walk_for_anchor,
+    project_root,
+    resolve_project_path,
+    resolve_project_root,
+    resolve_safe_config_path,
     resolve_safe_output_path,
     safe_open,
     validate_safe_output_path,
@@ -280,6 +284,37 @@ def test_safe_open_strict_passes_kwargs_through(tmp_path):
 # ---------------------------------------------------------------------------
 
 
+def test_history_lock_posix_timeout_proceeds_unlocked(tmp_path, monkeypatch, caplog):
+    import sys
+    import types
+
+    import src.utils.paths as paths_module
+
+    calls: list[int] = []
+
+    def _flock(_fd: int, operation: int) -> None:
+        calls.append(operation)
+        raise OSError("busy")
+
+    fake_fcntl = types.SimpleNamespace(
+        LOCK_EX=1,
+        LOCK_NB=2,
+        LOCK_UN=4,
+        flock=_flock,
+    )
+    monkeypatch.setattr(paths_module.sys, "platform", "linux")
+    monkeypatch.setitem(sys.modules, "fcntl", fake_fcntl)
+    monkeypatch.setattr(paths_module, "_HISTORY_LOCK_TIMEOUT_SECONDS", 0.01)
+    monkeypatch.setattr(paths_module, "_HISTORY_LOCK_POLL_SECONDS", 0.001)
+    target = tmp_path / "history.json"
+
+    with paths_module.history_file_lock(target):
+        pass
+
+    assert calls
+    assert "proceeding" in caplog.text
+
+
 def test_write_text_atomic_writes_and_replaces(tmp_path):
     """The target gets the content; a previous version is replaced."""
     target = tmp_path / "state.json"
@@ -306,6 +341,30 @@ def test_write_text_atomic_cleans_temp_on_failure(tmp_path, monkeypatch):
 
     monkeypatch.setattr("src.utils.paths.os.replace", _boom)
     with pytest.raises(OSError, match="disk full"):
+        write_text_atomic(target, "data")
+    assert [p.name for p in tmp_path.iterdir()] == []
+
+
+def test_write_text_atomic_cleans_temp_on_a_base_exception(tmp_path, monkeypatch):
+    """An interrupt between mkstemp and replace must not strand the temp file.
+
+    ``except Exception`` covered only the exception classes it was written
+    for: a Ctrl-C, a cancelled task or a plain ``BaseException`` from an
+    injected fault propagated past the cleanup and left the ``.tmp`` next to
+    the target.  The state files written here are read back by the next run
+    and by CI tooling, and a ``.tmp`` sibling is exactly what the next write
+    has to trip over.
+    """
+
+    class _Interrupt(BaseException):
+        """Not an ``Exception``: the branch ``except Exception`` never sees."""
+
+    def _boom(*args, **kwargs):
+        raise _Interrupt("interrupted mid-write")
+
+    monkeypatch.setattr("src.utils.paths.os.replace", _boom)
+    target = tmp_path / "state.json"
+    with pytest.raises(_Interrupt):
         write_text_atomic(target, "data")
     assert [p.name for p in tmp_path.iterdir()] == []
 
@@ -347,6 +406,59 @@ class TestProjectRootOverride:
             _walk_for_anchor.cache_clear()
 
 
+def test_project_root_env_override_drives_path_resolution(
+    tmp_path, monkeypatch
+) -> None:
+    root = tmp_path / "override"
+    root.mkdir()
+    (root / "pyproject.toml").write_text("", encoding="utf-8")
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("VPNPARSER_PROJECT_ROOT", str(root))
+    _walk_for_anchor.cache_clear()
+
+    assert project_root() == root.resolve()
+    assert resolve_project_root() == root.resolve()
+    assert (
+        resolve_project_path("config/settings.yaml")
+        == (root / "config" / "settings.yaml").resolve()
+    )
+
+    from src.env import _dotenv_path
+
+    assert _dotenv_path() == (root / ".env").resolve()
+
+
+def test_repo_info_uses_project_root_override(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+
+    from src import repo_info
+
+    root = tmp_path / "repo-root"
+    root.mkdir()
+    monkeypatch.setenv("VPNPARSER_PROJECT_ROOT", str(root))
+    repo_info._git_origin_slug.cache_clear()
+    seen: list[Path] = []
+
+    def _run(_args, **kwargs):
+        seen.append(kwargs["cwd"])
+        return SimpleNamespace(returncode=1, stdout="")
+
+    monkeypatch.setattr(repo_info.subprocess, "run", _run)
+    assert repo_info._git_origin_slug() is None
+    assert seen == [root.resolve()]
+
+
+def test_resolve_safe_config_path_rejects_external_absolute(tmp_path):
+    base = tmp_path / "base"
+    base.mkdir()
+    outside = tmp_path / "outside.txt"
+    outside.write_text("x", encoding="utf-8")
+
+    assert resolve_safe_output_path(outside, base_dir=base).is_absolute()
+    with pytest.raises(ValueError, match="path escapes base directory"):
+        resolve_safe_config_path(outside, base_dir=base)
+
+
 def test_find_project_root_rejects_non_directory_override(
     tmp_path, monkeypatch
 ) -> None:
@@ -382,3 +494,99 @@ def test_find_project_root_honours_late_env_change(tmp_path, monkeypatch) -> Non
         assert _find_project_root() == other
     finally:
         _walk_for_anchor.cache_clear()
+
+
+def test_resolve_project_path_rejects_invalid_inputs(tmp_path) -> None:
+    with pytest.raises(TypeError, match="string or pathlib"):
+        resolve_project_path(42)
+    with pytest.raises(ValueError, match="must not be empty"):
+        resolve_project_path("   ", base_dir=tmp_path)
+    with pytest.raises(ValueError, match=r"unsafe path contains"):
+        resolve_project_path("../escape", base_dir=tmp_path)
+
+
+def test_resolve_project_path_strict_rejects_external_absolute(tmp_path) -> None:
+    base = tmp_path / "base"
+    base.mkdir()
+    outside = tmp_path / "outside.txt"
+    outside.write_text("x", encoding="utf-8")
+    with pytest.raises(ValueError, match="path escapes base directory"):
+        resolve_project_path(outside, base_dir=base, strict=True)
+
+
+def test_resolve_project_path_requires_existing_file(tmp_path) -> None:
+    with pytest.raises(FileNotFoundError, match="required file does not exist"):
+        resolve_project_path(
+            tmp_path / "missing.txt",
+            base_dir=tmp_path,
+            must_exist=True,
+        )
+
+
+def test_resolve_project_path_uses_explicit_root_for_relative_file(tmp_path) -> None:
+    base = tmp_path / "base"
+    base.mkdir()
+    target = base / "config.yaml"
+    target.write_text("ok", encoding="utf-8")
+    assert resolve_project_path("config.yaml", base_dir=base) == target.resolve()
+
+
+@pytest.mark.real_project_root
+def test_resolve_project_path_follows_cwd_to_another_project(
+    tmp_path,
+    monkeypatch,
+) -> None:
+    root_a = tmp_path / "project-a"
+    root_b = tmp_path / "project-b"
+    root_a.mkdir()
+    root_b.mkdir()
+    (root_a / "pyproject.toml").write_text("", encoding="utf-8")
+    (root_b / "pyproject.toml").write_text("", encoding="utf-8")
+    (root_b / "settings.yaml").write_text("project-b", encoding="utf-8")
+    monkeypatch.delenv("VPNPARSER_PROJECT_ROOT", raising=False)
+
+    _walk_for_anchor.cache_clear()
+    try:
+        monkeypatch.chdir(root_a)
+        assert project_root() == root_a.resolve()
+        monkeypatch.chdir(root_b)
+        assert project_root() == root_b.resolve()
+        assert (
+            resolve_project_path("settings.yaml", must_exist=True)
+            == (root_b / "settings.yaml").resolve()
+        )
+    finally:
+        _walk_for_anchor.cache_clear()
+
+
+def test_resolve_project_path_rejects_cwd_file_outside_explicit_base(
+    tmp_path,
+    monkeypatch,
+) -> None:
+    base = tmp_path / "base"
+    base.mkdir()
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    (outside / "settings.yaml").write_text("outside", encoding="utf-8")
+    monkeypatch.chdir(outside)
+
+    with pytest.raises(FileNotFoundError, match="required path does not exist"):
+        resolve_project_path("settings.yaml", base_dir=base, must_exist=True)
+
+
+def test_validate_safe_output_path_rejects_non_pathlike() -> None:
+    assert validate_safe_output_path(42) is False  # type: ignore[arg-type]
+    assert validate_safe_output_path(None) is False  # type: ignore[arg-type]
+
+
+def test_resolve_project_path_warns_on_absolute_outside(tmp_path, caplog) -> None:
+    import logging
+
+    base = tmp_path / "base"
+    base.mkdir()
+    outside = tmp_path / "outside.txt"
+    outside.write_text("x", encoding="utf-8")
+    with caplog.at_level(logging.WARNING):
+        result = resolve_project_path(outside, base_dir=base)
+    assert result == outside.resolve()
+    assert "outside base directory" in caplog.text

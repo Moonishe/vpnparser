@@ -84,6 +84,75 @@ def sample_configs() -> list[Config]:
 
 
 # ---------------------------------------------------------------------------
+# The certificate-verification gate reaches every published artifact
+# ---------------------------------------------------------------------------
+
+
+def test_insecure_configs_are_absent_from_every_written_output(
+    runner: PipelineRunner, tmp_path: Path, monkeypatch
+) -> None:
+    """Withheld everywhere, and the reported counts match the files.
+
+    A link that asks to skip certificate verification is refused by both twins
+    (``INSECURE_L3_POLICY``). The per-country count in ``run-summary.json``
+    goes through the same predicate as the writer, so a config the file does
+    not hold can never be counted as published — and the degraded plain-text
+    fallback writer applies the same gate, so a crash in the normal writer is
+    not a way around it.
+    """
+    from src.aggregator.output import is_publishable
+    from src.parsers.vless import VlessParser
+
+    insecure = VlessParser().parse(
+        "vless://11111111-1111-4111-8111-111111111111@de.example.com:443"
+        "?security=tls&allowInsecure=1"
+    )
+    assert insecure is not None and insecure.tls_insecure is True
+    secure = Config(
+        "vless",
+        "de.example.com",
+        443,
+        "11111111-1111-4111-8111-111111111111",
+        raw_link="vless://11111111-1111-4111-8111-111111111111@de.example.com:443#DE",
+        remark="DE",
+        country="DE",
+    )
+    assert insecure.country is None
+    insecure.country = "DE"
+    # One shared predicate, no alias: is_publishable IS the rule the writer
+    # applies (it used to be re-spelled as a local `_is_countable`).
+    assert is_publishable(insecure) is False
+    assert is_publishable(secure) is True
+
+    out = tmp_path / "fallback.txt"
+    count = OutputWriter._write_plain_fallback([insecure, secure], str(out))
+    assert count == 1
+    assert insecure.raw_link not in out.read_text(encoding="utf-8")
+    assert secure.raw_link in out.read_text(encoding="utf-8")
+
+    writer = runner._writer
+    # The shared fixture leaves the Clash twin off; turn it on for this run.
+    monkeypatch.setattr(
+        writer,
+        "_clash_output_file",
+        lambda: "output/subscription-clash.yaml",
+    )
+    written = writer._write_output([insecure, secure], "output/subscription.txt")
+    assert written == 1
+    body = base64.b64decode(
+        resolve_safe_output_path("output/subscription.txt").read_bytes(),
+    ).decode("utf-8")
+    assert insecure.raw_link not in body
+
+    clash = writer._write_clash_output([insecure, secure])
+    assert clash is not None
+    proxies = yaml.safe_load(
+        resolve_safe_output_path(clash).read_text(encoding="utf-8"),
+    )["proxies"]
+    assert len(proxies) == 1
+
+
+# ---------------------------------------------------------------------------
 # _publisher_section
 # ---------------------------------------------------------------------------
 
@@ -513,7 +582,10 @@ def test_write_output_writes_plain_fallback_import_error(
     monkeypatch.setitem(__import__("sys").modules, "src.aggregator.output", None)
     count = runner._writer._write_output(configs, str(out))
     assert count == 1
-    assert out.read_text(encoding="utf-8").strip() == "vless://id@a.example:443"
+    # The fallback writes exactly the line the real writer would have written
+    # for this config — country-stamped, because it shares published_link and
+    # not merely the publish gate.
+    assert out.read_text(encoding="utf-8").strip() == "vless://id@a.example:443#DE"
 
 
 def test_write_output_skips_unsafe_path(runner: PipelineRunner) -> None:
@@ -524,6 +596,7 @@ def test_write_output_skips_unsafe_path(runner: PipelineRunner) -> None:
 def test_write_plain_fallback_creates_file(
     runner: PipelineRunner, tmp_path: Path
 ) -> None:
+    """The fallback writes the writer's own line, country stamp included."""
     out = tmp_path / "out" / "sub.txt"
     configs = [
         Config(
@@ -537,7 +610,7 @@ def test_write_plain_fallback_creates_file(
     ]
     count = runner._writer._write_plain_fallback(configs, str(out))
     assert count == 1
-    assert out.read_text(encoding="utf-8").strip() == "vless://id@a.example:443"
+    assert out.read_text(encoding="utf-8").strip() == "vless://id@a.example:443#DE"
 
 
 def test_write_plain_fallback_empty(runner: PipelineRunner, tmp_path: Path) -> None:
@@ -936,7 +1009,9 @@ def test_write_output_falls_to_plain_fallback_on_exception(
     )
     count = r._writer._write_output(configs, str(out))
     assert count == 1
-    assert out.read_text(encoding="utf-8").strip() == "vless://id@a.example:443"
+    # published_link stamps the country, so the degraded file is byte-identical
+    # to what write_subscription would have written for this config.
+    assert out.read_text(encoding="utf-8").strip() == "vless://id@a.example:443#DE"
 
 
 # ---------------------------------------------------------------------------
@@ -1186,6 +1261,93 @@ def test_reserved_output_paths_ignores_unsafe_entries(tmp_path: Path) -> None:
     )
     reserved = r._writer._reserved_output_paths()
     assert reserved == {resolve_safe_output_path("output/subscription-mix.txt")}
+
+
+def test_location_cleanup_keeps_a_custom_clash_twin(
+    tmp_path: Path,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """A ``subscription-*.txt`` Clash twin must survive the location cleanup.
+
+    End to end over the runner's own order: the combined file and the Clash
+    twin are written first (steps 4-5 of ``_run``), the location outputs are
+    written after them and clear stale ``subscription-*.txt`` files from
+    ``location_output_dir``.  A Clash path spelled ``.txt`` inside that
+    directory matched the cleanup mask, and since the path was not reserved it
+    was deleted a moment after being written — while the run summary, the
+    stats and the publish plan all still named it.  The publisher then
+    committed a file that no longer existed on disk, silently dropping
+    subscribers' Mihomo config.
+    """
+    settings = tmp_path / "settings.yaml"
+    settings.write_text(
+        """
+publisher:
+  output_file: output/subscription.txt
+  clash_output_file: output/locations/subscription-clash.txt
+  location_output_dir: output/locations
+  location_output_limit: 5
+  status_output_file: output/run-summary.json
+aggregator:
+  max_configs_in_output: 50
+  max_per_country: 20
+""",
+        encoding="utf-8",
+    )
+    r = PipelineRunner(
+        settings_path=str(settings),
+        sources_path=str(tmp_path / "missing.json"),
+    )
+    configs = [
+        Config(
+            "vless",
+            f"de-{i}.example",
+            443,
+            f"id{i}",
+            raw_link=f"vless://id{i}@de-{i}.example:443",
+            country="DE",
+            security="tls",
+        )
+        for i in range(12)
+    ]
+    clash = resolve_safe_output_path("output/locations/subscription-clash.txt")
+    clash.parent.mkdir(parents=True, exist_ok=True)
+
+    # Runner order: combined, then the Clash twin, then the location outputs.
+    r._writer._write_output(configs, "output/subscription.txt")
+    r._record_output_stats("combined", "output/subscription.txt", configs)
+    clash_file = r._writer._write_clash_output(configs)
+    assert clash_file == "output/locations/subscription-clash.txt"
+    assert clash.exists()
+
+    caplog.set_level(logging.WARNING)
+    written = r._writer._write_location_outputs(
+        configs,
+        r._configured_subscription_output_paths("output/subscription.txt"),
+    )
+
+    # Not reported as retired either: a retired file is rewritten as an EMPTY
+    # subscription, which voids the twin a second way, under a plausible name.
+    assert "output/locations/subscription-clash.txt" not in written
+    assert "output/locations/subscription-DE.txt" in written
+    # Kept, with its proxies still in it.
+    assert yaml.safe_load(clash.read_text(encoding="utf-8"))["proxies"]
+    assert "also holds the subscription output" in caplog.text
+
+    # The publish plan still names the twin, and every file it names is there.
+    plan = r._make_publish_plan(
+        ["output/subscription.txt", clash_file, *written],
+        "output/subscription.txt",
+        combined_count=len(configs),
+        extra_subscription_paths=written,
+    )
+    assert "output/locations/subscription-clash.txt" in {
+        str(path) for path in plan.paths
+    }
+    for path in plan.paths:
+        assert resolve_safe_output_path(str(path)).exists(), (
+            f"publish plan names a missing file: {path}"
+        )
 
 
 # ---------------------------------------------------------------------------

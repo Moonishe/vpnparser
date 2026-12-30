@@ -132,13 +132,18 @@ class TestDedupOnly:
 
 
 class TestSortAndLimit:
-    """Cover lines 53-55 (exception path) of aggregate.py."""
+    """Fail-closed sort/limit (see :meth:`Aggregator._sort_and_limit`)."""
 
     def test_sort_and_limit_exception(
         self,
         monkeypatch: pytest.MonkeyPatch,
     ) -> None:
-        """When _country_balanced_limit raises, fallback to simple slice."""
+        """A balancer crash publishes nothing, not an unfiltered list.
+
+        The fallback used to be ``configs[:max_configs]``: it kept the total cap
+        but dropped the country balance, the per-country quota and the sort
+        order, so a broken balancer still produced a plausible file.
+        """
         agg = Aggregator(
             _make_context(
                 {"aggregator": {"max_configs_in_output": 10}},
@@ -151,9 +156,7 @@ class TestSortAndLimit:
         monkeypatch.setattr(agg, "_country_balanced_limit", _raise)
 
         configs = [_make_config("a.com", 443), _make_config("b.com", 444)]
-        result = agg._sort_and_limit(configs)
-        # falls back to configs[:max_configs]
-        assert len(result) == 2
+        assert agg._sort_and_limit(configs) == []
 
     def test_sort_and_limit_ok(self) -> None:
         """Happy path with country=DE and sort_by=country."""
@@ -180,18 +183,24 @@ class TestCountryBalancedLimit:
     """Cover lines 63-64, 70-71, 75-77, 91-92, 96, 99-111."""
 
     def test_max_total_zero_is_unlimited(self) -> None:
-        """max_total <= 0 means unlimited — one semantic across the codebase.
+        """``0`` means unlimited — one semantic across the codebase.
 
         ``max_configs_to_validate: 0`` = "process all" and
         ``merge_and_filter(max_total=0)`` = "no limit"; the old stage
         behaviour ([] for 0) emptied every output for an operator who
         expected the documented "0 = unlimited".
+
+        A negative ``max_total`` is NOT the same thing and no longer shares the
+        branch: it fails closed. The old assertion here
+        (``_country_balanced_limit(configs, -1) == configs``) pinned a typo
+        into a feature — ``-1`` shipped the whole candidate set instead of the
+        capped, reviewed one.
         """
         agg = Aggregator(_make_context())
         configs = [_make_config(country="DE")]
         limited = agg._country_balanced_limit(configs, 0)
         assert len(limited) == 1
-        assert agg._country_balanced_limit(configs, -1) == configs
+        assert agg._country_balanced_limit(configs, -1) == []
 
     def test_empty_configs(self) -> None:
         """Empty configs returns []. (lines 63-64)"""
@@ -235,6 +244,25 @@ class TestCountryBalancedLimit:
         ]
         result = agg._country_balanced_limit(configs, 10)
         assert len(result) == 2
+
+    def test_max_per_country_infinite_value(self) -> None:
+        """max_per_country inf triggers OverflowError -> fallback to 0."""
+        context = _make_context(
+            {
+                "aggregator": {
+                    "max_configs_in_output": 10,
+                    "max_per_country": float("inf"),
+                    "sort_by": "country",
+                },
+            }
+        )
+        agg = Aggregator(context)
+        configs = [
+            _make_config("a.com", 443, country="DE"),
+            _make_config("b.com", 444, country="FI"),
+        ]
+        assert len(agg._country_balanced_limit(configs, 10)) == 2
+        assert len(agg._country_balanced_limit(configs, 0)) == 2
 
     def test_sort_configs_import_error(
         self,
@@ -964,3 +992,166 @@ class TestMixOutputCounts:
         )
         assert sum(1 for c in result if "bl-" in c.address) == 5
         assert sum(1 for c in result if "wl-" in c.address) == 5
+
+
+class TestAggregateEdgeCases:
+    def test_sort_failure_with_unlimited_output_publishes_nothing(
+        self,
+        monkeypatch,
+    ) -> None:
+        """Even with an unlimited output a balancer crash is fail-closed."""
+        agg = Aggregator(_make_context({"aggregator": {"max_configs_in_output": 0}}))
+
+        def fail(*_args, **_kwargs):
+            raise RuntimeError("sort failed")
+
+        monkeypatch.setattr(agg, "_country_balanced_limit", fail)
+        configs = [_make_config("a.com", 443), _make_config("b.com", 444)]
+        assert agg._sort_and_limit(configs) == []
+
+    def test_unlimited_limit_handles_invalid_country_quota(self, monkeypatch) -> None:
+        import src.aggregator.merger as merger_mod
+
+        monkeypatch.delattr(merger_mod, "sort_configs", raising=False)
+        agg = Aggregator(
+            _make_context(
+                {"aggregator": {"max_per_country": "bad", "sort_by": "country"}}
+            )
+        )
+        configs = [
+            _make_config("de-1.com", 443, country="DE"),
+            _make_config("de-2.com", 444, country="DE"),
+            _make_config("unknown-1.com", 445),
+            _make_config("unknown-2.com", 446),
+        ]
+        result = agg._country_balanced_limit(configs, 0)
+        assert {cfg.address for cfg in result} == {
+            "de-1.com",
+            "de-2.com",
+            "unknown-1.com",
+            "unknown-2.com",
+        }
+
+    def test_unlimited_limit_can_skip_per_country_quota(self) -> None:
+        agg = Aggregator(_make_context({"aggregator": {"max_per_country": 1}}))
+        configs = [
+            _make_config("de-1.com", 443, country="DE"),
+            _make_config("de-2.com", 444, country="DE"),
+        ]
+        result = agg._country_balanced_limit(
+            configs,
+            0,
+            apply_per_country_cap=False,
+        )
+        assert result == configs
+
+    def test_unlimited_limit_caps_unknown_bucket(self, monkeypatch) -> None:
+        import src.aggregator.merger as merger_mod
+
+        monkeypatch.delattr(merger_mod, "sort_configs", raising=False)
+        agg = Aggregator(
+            _make_context({"aggregator": {"max_per_country": 1, "sort_by": "country"}})
+        )
+        configs = [
+            _make_config("known-1.com", 443, country="DE", quality_score=0.5),
+            _make_config("known-2.com", 444, country="DE", quality_score=0.4),
+            _make_config("unknown-1.com", 445, quality_score=0.9),
+            _make_config("unknown-2.com", 446, quality_score=0.8),
+        ]
+        result = agg._country_balanced_limit(configs, 0)
+        assert len([cfg for cfg in result if cfg.country is None]) == 1
+        assert len([cfg for cfg in result if cfg.country == "DE"]) == 1
+
+
+class TestWhitelistRatioBoundaries:
+    def test_ratio_zero_excludes_ru(self) -> None:
+        agg = Aggregator(
+            _make_context(
+                {
+                    "validator": {
+                        "whitelist_ru_ratio": 0,
+                        "whitelist_eu_countries": ["DE"],
+                    }
+                }
+            )
+        )
+        configs = [
+            _make_config("ru.com", 443, country="RU"),
+            *[_make_config(f"de-{i}.com", 444 + i, country="DE") for i in range(4)],
+        ]
+        result = agg._whitelist_balance(configs, 4)
+        assert [cfg.country for cfg in result] == ["DE"] * 4
+
+    def test_ratio_one_keeps_shortfall_empty(self, caplog) -> None:
+        caplog.set_level("WARNING")
+        agg = Aggregator(
+            _make_context(
+                {
+                    "validator": {
+                        "whitelist_ru_ratio": 1,
+                        "whitelist_eu_countries": ["DE"],
+                    }
+                }
+            )
+        )
+        configs = [
+            _make_config("ru-1.com", 443, country="RU"),
+            _make_config("ru-2.com", 444, country="RU"),
+            _make_config("de.com", 445, country="DE"),
+        ]
+        result = agg._whitelist_balance(configs, 4)
+        assert [cfg.country for cfg in result] == ["RU", "RU"]
+        assert "shortfall" in caplog.text
+
+
+class TestWhitelistBalanceHardening:
+    """Fail-closed handling of corrupt whitelist settings (lenient Settings).
+
+    The strict schema rejects these, but tools/tests build Settings without
+    it — an explicit null/int then crashed the whole run with TypeError, and
+    a non-finite ratio poisoned the quota. Reproduction for each case below
+    raised before the fix; now the documented defaults apply.
+    """
+
+    def test_null_eu_countries_falls_back_to_default(self, caplog) -> None:
+        caplog.set_level("WARNING")
+        agg = Aggregator(
+            _make_context(
+                {"validator": {"whitelist_eu_countries": None}},
+            )
+        )
+        configs = [
+            _make_config("ru.com", 443, country="RU"),
+            _make_config("de.com", 444, country="DE"),
+        ]
+        # max_total=5 -> RU target 4, EU target 1, so both buckets contribute.
+        result = agg._whitelist_balance(configs, 5)
+        assert len(result) == 2
+        assert "whitelist_eu_countries" in caplog.text
+
+    def test_non_list_eu_countries_falls_back_to_default(self, caplog) -> None:
+        caplog.set_level("WARNING")
+        agg = Aggregator(_make_context({"validator": {"whitelist_eu_countries": 5}}))
+        configs = [_make_config("de.com", 443, country="DE")]
+        result = agg._whitelist_balance(configs, 5)
+        assert [cfg.country for cfg in result] == ["DE"]
+        assert "whitelist_eu_countries" in caplog.text
+
+    def test_non_finite_ratio_falls_back_to_default(self, caplog) -> None:
+        caplog.set_level("WARNING")
+        agg = Aggregator(
+            _make_context({"validator": {"whitelist_ru_ratio": float("inf")}})
+        )
+        configs = [
+            _make_config("ru.com", 443, country="RU"),
+            _make_config("de.com", 444, country="DE"),
+        ]
+        result = agg._whitelist_balance(configs, 5)
+        # Default 0.8 of 5 -> RU 4 / EU 1; both configs fit, shortfall stays.
+        assert len(result) == 2
+        assert "whitelist_ru_ratio" in caplog.text
+
+    def test_huge_int_ratio_does_not_crash(self) -> None:
+        agg = Aggregator(_make_context({"validator": {"whitelist_ru_ratio": 10**400}}))
+        configs = [_make_config("ru.com", 443, country="RU")]
+        assert agg._whitelist_balance(configs, 1) != []

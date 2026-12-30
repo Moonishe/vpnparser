@@ -19,6 +19,7 @@ from src.parsers.base import Config
 from src.scheduler.health_history import HealthHistory
 from src.scheduler.settings import Settings
 from src.sources.list_types import normalize_list_type
+from src.validators.tls_check import TLS_PASSTHROUGH_PROTOCOLS
 
 logger = logging.getLogger(__name__)
 
@@ -26,16 +27,17 @@ _TCP_SKIP_PROTOCOLS = {"tuic", "hysteria2"}
 
 
 def _by_list_setting(raw: Any) -> dict[str, Any]:
-    """Return a per-list override mapping with lowercased keys.
+    """Return a per-list override mapping with canonicalized keys.
 
     YAML keys are case-sensitive while the lookup key is the normalized
-    lowercase list name: an operator writing ``WHITELIST: false`` in
-    ``xray_probe_via_proxies_by_list`` (or any ``*_by_list`` block) silently
-    configured nothing.
+    lowercase list name, so an operator writing ``WHITELIST: false`` (or the
+    schema-accepted aliases ``WL:`` / ``white-list:``) in any ``*_by_list``
+    block silently configured nothing. Keys are folded through
+    ``normalize_list_type`` so every accepted spelling resolves.
     """
     if not isinstance(raw, dict):
         return {}
-    return {str(key).strip().lower(): value for key, value in raw.items()}
+    return {normalize_list_type(key): value for key, value in raw.items()}
 
 
 def _is_tls_checkable(cfg: Config) -> bool:
@@ -45,10 +47,21 @@ def _is_tls_checkable(cfg: Config) -> bool:
     TLS-over-TCP probe fails for every living server of theirs; their
     parsers still set ``security="tls"``, so they must be filtered out
     here and not just at the TCP stage.
+
+    ``shadowtls`` is excluded for the same reason one layer down: it does not
+    terminate TLS itself, it relays the handshake to a shadow host, so a plain
+    handshake proves nothing. The set lives in
+    :data:`src.validators.tls_check.TLS_PASSTHROUGH_PROTOCOLS` — the validator
+    owns the decision and this predicate imports it, because while the two
+    disagreed this stage counted the config as a TLS candidate, the validator
+    returned it untouched with its previous TCP verdict ``is_alive=True``, and
+    the run reported it as having passed TLS without a single handshake having
+    been attempted.
     """
     return (
         str(cfg.security or "").lower() in ("tls", "reality")
         and cfg.protocol not in _TCP_SKIP_PROTOCOLS
+        and cfg.protocol not in TLS_PASSTHROUGH_PROTOCOLS
     )
 
 
@@ -100,7 +113,9 @@ class LivenessStagesMixin:
     _update_health_callback: Any
     _update_source_health_callback: Any
     _health_update_seen: set[str]
+    _queue_source_health: Any
     _xray_stage_consumed_probe_log: bool
+    _pool_probe_health_trusted: bool
 
     def _as_bool(self, value: Any, default: bool = False) -> bool:
         raise NotImplementedError
@@ -123,6 +138,22 @@ class LivenessStagesMixin:
     def _proxy_pool_config(self) -> dict[str, Any]:
         raise NotImplementedError
 
+    def _probe_port(self, pool_cfg: dict[str, Any]) -> int:
+        """The self-check's dial port, clamped to a real TCP port.
+
+        The schema rejects an out-of-range value, but a Settings object built
+        around the loader (a test, an embedding caller) reaches the pool
+        anyway — and python-socks turns port 70000 into ``to_bytes(2)``,
+        which raises inside the dial and is caught as "this proxy is dead".
+        Every candidate then read as dead under a typo the schema would have
+        rejected.
+        """
+        port = self._as_int(pool_cfg.get("probe_port"), 443, minimum=1)
+        return port if port <= 65535 else 443
+
+    def _extra_probe_targets(self, pool_cfg: dict[str, Any]) -> list[tuple[str, int]]:
+        raise NotImplementedError
+
     def reset_proxy_cache(self) -> None:
         raise NotImplementedError
 
@@ -142,9 +173,18 @@ class LivenessStagesMixin:
     ) -> list[Config]:
         raise NotImplementedError
 
+    def _invalidate_pool_probe_health(
+        self,
+        probe_log: _ProbeLog,
+        reason: str,
+    ) -> None:
+        raise NotImplementedError
+
+    def _restore_pool_probe_health(self) -> None:
+        raise NotImplementedError
+
     async def _run_tcp_stage(
         self,
-        configs: list[Config],
         current: list[Config],
         *,
         label: str,
@@ -160,9 +200,9 @@ class LivenessStagesMixin:
         """TCP connect check: batched search rounds, caps and fail-open.
 
         Args:
-            configs: Original, unfiltered input list (the fail-open exit
-                returns it and reports its length).
-            current: Working list after the health-ban pre-filter.
+            current: Working list after the health-ban pre-filter. A
+                fail-open returns exactly this list: the fail-open relaxes the
+                alive floor, it must never undo the pre-filter.
             label: List label used for logging.
             vcfg: The ``validator`` settings section.
             proxy_urls: Validator proxy URLs for the TCP dial.
@@ -170,7 +210,7 @@ class LivenessStagesMixin:
             resolve_timeout: DNS timeout for the probe.
             xray_enabled: Whether an Xray stage follows; a fail-open without
                 Xray ends the whole validation here.
-            fail_open_on_low_alive: Keep the unfiltered list instead of
+            fail_open_on_low_alive: Keep the working list instead of
                 filtering when the alive floor is not reached.
             list_stats: Per-list statistics, mutated in place.
             probe_log: Verdict accumulator shared across stages.
@@ -178,9 +218,9 @@ class LivenessStagesMixin:
         Returns:
             Tuple of ``(current, fail_open_active, early_result)``:
             the working list for the next stage, whether a fail-open kept the
-            unfiltered list (the TLS stage consults it), and the fail-open
-            result the orchestrator must return immediately (``None`` to
-            continue with the stage sequence).
+            list unfiltered by the alive floor (the TLS stage consults it),
+            and the fail-open result the orchestrator must return immediately
+            (``None`` to continue with the stage sequence).
         """
         # Set when a fail-open kept the unfiltered list: the remaining optional
         # filters are skipped, but mandatory Xray validation still runs.
@@ -327,14 +367,18 @@ class LivenessStagesMixin:
                         len(checkable) - checked_total,
                     )
                     list_stats["fail_open"] = True
-                    # The stage output is the unfiltered input; record it so
-                    # run-summary never leaves the TCP step blank.
-                    list_stats["output_after_tcp"] = len(configs)
+                    # The stage output is the pre-filtered working list: the
+                    # fail-open relaxes the ALIVE FLOOR, it must not undo the
+                    # health-ban pre-filter. Returning the raw input here
+                    # republished every banned config on a no-verdict fail-open
+                    # (nothing was probed, so validate_configs skips the
+                    # post-run ban filter entirely).
+                    list_stats["output_after_tcp"] = len(current)
                     if not xray_enabled:
-                        # Fail-open kept the unfiltered input and no Xray
+                        # Fail-open kept the working list and no Xray
                         # stage follows: the orchestrator returns this marker
                         # as the final result (was: ``return configs``).
-                        return current, True, configs
+                        return current, True, current
                     logger.warning(
                         "%s TCP fail-open keeps unfiltered configs, but "
                         "Xray validation still applies to them.",
@@ -452,6 +496,13 @@ class LivenessStagesMixin:
                         cfg.is_alive = None
                         cfg.xray_was_checked = False
                     list_stats["tls_capped_skipped"] = len(tls_capped_skipped)
+                    # Recomputed AFTER the cap: the floor is a minimum number
+                    # of survivors, so it must be measured against the set that
+                    # is actually probed. With the floor taken from the
+                    # pre-cap count, a cap smaller than min_alive_to_filter
+                    # made a perfect capped pass look like a collapse and
+                    # triggered the fail-open / strict drop for nothing.
+                    tls_min_alive = self._liveness_min_alive(len(tls_checkable))
                 list_stats["min_alive_to_filter_tls"] = tls_min_alive
                 alive_tls = await validate_configs_tls(
                     tls_checkable,
@@ -481,6 +532,15 @@ class LivenessStagesMixin:
                         vcfg.get("tls_verify_certificates"),
                         False,
                     ),
+                    # Hard ceiling for one config's whole TLS check; 0 lets the
+                    # validator derive it from tls_timeout_seconds, so a config
+                    # can never hold a stage slot for minutes.
+                    per_config_timeout=self._as_float(
+                        vcfg.get("tls_per_config_timeout_seconds"),
+                        0.0,
+                        minimum=0.0,
+                    )
+                    or None,
                 )
                 probe_log.add(tls_checkable)
                 # tls_checked counts only configs that were actually probed:
@@ -488,6 +548,16 @@ class LivenessStagesMixin:
                 list_stats["tls_checked"] = sum(
                     1 for c in tls_checkable if c.is_alive is not None
                 )
+                # The generic flag means "this list produced at least one
+                # verdict". Only the no-candidate branch below set it, so a
+                # TLS-only run serialized "checked": false next to its own
+                # tls_checked: N — reading exactly like "nothing was checked" in
+                # run-summary. Derived from the judged count rather than set
+                # unconditionally: with every candidate refused by the address
+                # guard, tls_checked is 0 and the report's "no configs checked
+                # without TCP/TLS validation" warning (notify/report.py) must
+                # still fire.
+                list_stats["checked"] = list_stats["tls_checked"] > 0
                 list_stats["tls_alive"] = len(alive_tls)
                 if len(alive_tls) < tls_min_alive:
                     list_stats["reason"] = "below_min_alive_tls"
@@ -526,7 +596,27 @@ class LivenessStagesMixin:
                             tls_min_alive,
                         )
                 if not fail_open_active:
-                    current = alive_tls + tls_passthrough + tls_capped_skipped
+                    # The capped tail carries no verdict. It is kept only so a
+                    # following L3 stage can judge it; with no L3 stage left it
+                    # would reach the writer, which deliberately publishes
+                    # ``is_alive is None`` configs — so a TLS-only setup with a
+                    # candidate cap published its unchecked tail as if it had
+                    # been validated. `xray_enabled` is the orchestrator's
+                    # "an L3 stage follows" flag (xray OR sing-box).
+                    kept_tail: list[Config] = []
+                    if tls_capped_skipped:
+                        if xray_enabled:
+                            kept_tail = tls_capped_skipped
+                        else:
+                            logger.warning(
+                                "%s TLS candidate cap skipped %d configs and no "
+                                "L3 stage follows to check them; dropping them "
+                                "instead of publishing unverified entries.",
+                                label,
+                                len(tls_capped_skipped),
+                            )
+                            list_stats["tls_capped_dropped"] = len(tls_capped_skipped)
+                    current = alive_tls + tls_passthrough + kept_tail
                     list_stats["filtered"] = True
                     list_stats["output_after_tls"] = len(current)
                     logger.info(
@@ -563,6 +653,9 @@ class LivenessStagesMixin:
         check_hostnames: bool,
         resolve_timeout: float,
         list_stats: dict[str, Any],
+        xray_enabled: bool = True,
+        singbox_enabled: bool = False,
+        probe_log: _ProbeLog | None = None,
     ) -> list[Config]:
         """L3 Xray/sing-box probe: the last filter of the stage sequence.
 
@@ -585,69 +678,184 @@ class LivenessStagesMixin:
             returned its result directly, so this method returns it unchanged
             and the orchestrator forwards it as-is.
         """
+        if probe_log is None:
+            probe_log = _ProbeLog(stats=list_stats)
+
         from src.validators.singbox_probe import (
+            apply_singbox_location_asset,
             find_singbox_executable,
             is_singbox_supported,
             validate_configs_singbox,
         )
         from src.validators.xray_probe import (
+            apply_xray_location_asset,
             find_xray_executable,
             is_xray_supported,
             validate_configs_xray,
         )
 
-        xray_path = find_xray_executable(str(vcfg.get("xray_executable") or ""))
+        pool_cfg = self._proxy_pool_config()
+        # A list the operator opted OUT of the pool is probed directly by
+        # design, so an empty pool is not a reason to drop it. This gate runs
+        # before the per-list override is resolved further down (that
+        # resolution only happens when an executable is found), so the
+        # opt-out has to be read here too — otherwise the very lists the
+        # override exists for were dropped with reason=no_proxies and the
+        # override never took effect in Xray mode.
+        early_opt_out = False
+        early_by_list = _by_list_setting(vcfg.get("xray_probe_via_proxies_by_list"))
+        early_specific = early_by_list.get(list_key) if early_by_list else None
+        if early_specific is not None:
+            early_opt_out = not self._as_bool(
+                early_specific,
+                self._as_bool(vcfg.get("xray_probe_via_proxies"), True),
+            )
+        if (
+            self._as_bool(pool_cfg.get("enabled"), False)
+            and self._as_bool(pool_cfg.get("required"), False)
+            and not proxy_urls
+            and not early_opt_out
+        ):
+            list_stats["reason"] = "no_proxies"
+            list_stats["proxy_pool_empty"] = True
+            return []
+
         xray_required = self._as_bool(vcfg.get("xray_required"), False)
+        xray_path = (
+            find_xray_executable(str(vcfg.get("xray_executable") or ""))
+            if xray_enabled
+            else None
+        )
+        if xray_path:
+            # Honour validator.xray_location_asset (see the probe helper): the
+            # key was schema-valid but unread, so geoip.dat / geosite.dat were
+            # only found when the env var happened to be set.
+            apply_xray_location_asset(str(vcfg.get("xray_location_asset") or ""))
         list_stats["xray_required"] = xray_required
         list_stats["xray_available"] = bool(xray_path)
-        if not xray_path:
-            list_stats["xray_checked"] = 0
-            list_stats["xray_alive"] = 0
-            list_stats["reason"] = "xray_unavailable"
-            if xray_required:
-                logger.warning(
-                    "%s Xray validation required but xray executable "
-                    "is unavailable. Dropping configs.",
-                    label,
-                )
-                return []
+
+        # The operator's opt-in for links that ask to skip certificate
+        # verification (INSECURE_L3_POLICY). Default False: such a config is
+        # "unsupported" here and withheld from both output twins. With it on,
+        # such a config is published and — for the QUIC protocols, which are
+        # probed by sing-box — probed with the bypass. The Xray core cannot
+        # reproduce it (allowInsecure was removed), so an Xray-probed config
+        # of that kind gets no verdict rather than a false "dead".
+        allow_insecure_tls = self._as_bool(vcfg.get("allow_insecure_tls"), False)
+        list_stats["allow_insecure_tls"] = allow_insecure_tls
+        if allow_insecure_tls:
             logger.warning(
-                "%s Xray validation skipped: xray executable unavailable.",
+                "%s validator.allow_insecure_tls is ENABLED: links that ask to "
+                "skip certificate verification will be published, so every "
+                "subscriber inherits that trust downgrade. The Xray core "
+                "cannot honour the bypass, so those configs get no liveness "
+                "verdict. A certificate pin (pinSHA256) is the supported "
+                "alternative.",
                 label,
             )
-            return current
 
         before_xray = list(current)
-        supported = [cfg for cfg in current if is_xray_supported(cfg)]
-        unsupported_configs = [cfg for cfg in current if not is_xray_supported(cfg)]
+        supported: list[Config] = []
+        retained_xray: list[Config] = []
+        if xray_path:
+            supported = [
+                cfg
+                for cfg in current
+                if is_xray_supported(cfg, allow_insecure_tls=allow_insecure_tls)
+            ]
+            supported_ids = {id(cfg) for cfg in supported}
+            unsupported_configs = [
+                cfg for cfg in current if id(cfg) not in supported_ids
+            ]
+        elif xray_enabled:
+            retained_xray = [
+                cfg
+                for cfg in current
+                if is_xray_supported(cfg, allow_insecure_tls=allow_insecure_tls)
+            ]
+            retained_ids = {id(cfg) for cfg in retained_xray}
+            unsupported_configs = [
+                cfg for cfg in current if id(cfg) not in retained_ids
+            ]
+        else:
+            supported = []
+            unsupported_configs = list(current)
+
         drop_unsupported = self._as_bool(vcfg.get("xray_drop_unsupported"), True)
         list_stats["xray_candidates"] = len(supported)
+        list_stats["xray_unavailable_retained"] = len(retained_xray)
         list_stats["xray_unsupported"] = len(unsupported_configs)
         list_stats["xray_drop_unsupported"] = drop_unsupported
 
-        # QUIC protocols (hysteria2/tuic) get their L3 probe from
-        # sing-box instead of dying here as "unsupported".
         singbox_path = None
-        if self._as_bool(vcfg.get("singbox_enabled"), False):
+        if singbox_enabled:
             singbox_path = find_singbox_executable(
                 str(vcfg.get("singbox_executable") or ""),
             )
+            if singbox_path:
+                apply_singbox_location_asset(
+                    str(vcfg.get("singbox_location_asset") or ""),
+                )
         list_stats["singbox_available"] = bool(singbox_path)
         singbox_configs: list[Config] = []
+        if singbox_enabled and not singbox_path:
+            # Say it out loud. Without this the QUIC protocols simply vanished
+            # from the result (they are L3-only, so they are not in ``supported``
+            # either), and the run reported a healthy — but much smaller —
+            # subscription with no hint why. ``singbox_available`` was recorded
+            # in the stats and read by nobody.
+            logger.warning(
+                "%s sing-box validation enabled but the sing-box executable is "
+                "unavailable; %d QUIC config(s) (hysteria2/tuic/anytls/"
+                "shadowtls) cannot be checked and will not be published.",
+                label,
+                sum(
+                    1
+                    for cfg in unsupported_configs
+                    if not is_xray_supported(
+                        cfg,
+                        allow_insecure_tls=allow_insecure_tls,
+                    )
+                ),
+            )
         if singbox_path:
             singbox_configs = [
-                cfg for cfg in unsupported_configs if is_singbox_supported(cfg)
+                cfg
+                for cfg in unsupported_configs
+                if is_singbox_supported(cfg, allow_insecure_tls=allow_insecure_tls)
             ]
+            singbox_ids = {id(cfg) for cfg in singbox_configs}
             unsupported_configs = [
-                cfg for cfg in unsupported_configs if not is_singbox_supported(cfg)
+                cfg for cfg in unsupported_configs if id(cfg) not in singbox_ids
             ]
             list_stats["xray_unsupported"] = len(unsupported_configs)
             list_stats["singbox_candidates"] = len(singbox_configs)
 
-        if not supported and not singbox_configs:
+        if xray_enabled and not xray_path and xray_required:
             list_stats["xray_checked"] = 0
             list_stats["xray_alive"] = 0
-            list_stats["reason"] = "xray_no_supported_candidates"
+            list_stats["reason"] = "xray_unavailable"
+            logger.warning(
+                "%s Xray validation required but xray executable is unavailable. "
+                "Dropping configs.",
+                label,
+            )
+            return []
+        if xray_enabled and not xray_path:
+            list_stats["xray_checked"] = 0
+            list_stats["xray_alive"] = 0
+            logger.warning(
+                "%s Xray validation skipped: xray executable unavailable; "
+                "independent protocol sets remain eligible.",
+                label,
+            )
+        if xray_enabled and not xray_path and not singbox_configs:
+            return current
+        if not supported and not retained_xray and not singbox_configs:
+            list_stats["xray_checked"] = 0
+            list_stats["xray_alive"] = 0
+            if not xray_enabled or xray_path:
+                list_stats["reason"] = "xray_no_supported_candidates"
             return [] if drop_unsupported else current
 
         candidate_limit = self._as_int(
@@ -696,7 +904,6 @@ class LivenessStagesMixin:
                     minimum=0,
                 )
 
-        list_stats["xray_checked"] = len(supported)
         list_stats["xray_max_alive"] = xray_max_alive
         probe_urls_raw = vcfg.get("xray_probe_urls")
         if isinstance(probe_urls_raw, str):
@@ -777,6 +984,19 @@ class LivenessStagesMixin:
         list_stats["xray_per_config_timeout_seconds"] = (
             xray_per_config_timeout if xray_per_config_timeout else 0
         )
+        singbox_per_config_timeout_raw = self._as_float(
+            vcfg.get("singbox_per_config_timeout_seconds"),
+            xray_per_config_timeout_raw,
+            minimum=0.0,
+        )
+        singbox_per_config_timeout: float | None = (
+            singbox_per_config_timeout_raw or None
+        )
+        list_stats["singbox_per_config_timeout_seconds"] = (
+            singbox_per_config_timeout if singbox_per_config_timeout else 0
+        )
+        xray_per_config_deadlines: dict[int, float] = {}
+        singbox_per_config_deadlines: dict[int, float] = {}
         proxy_probe_count = self._as_int(
             vcfg.get("xray_proxy_probe_count"),
             0,
@@ -787,10 +1007,6 @@ class LivenessStagesMixin:
             vcfg.get("xray_min_proxy_successes"),
             0,
             minimum=0,
-        )
-        xray_min_proxy_successes = min(
-            xray_min_proxy_successes,
-            len(xray_proxy_urls),
         )
         xray_probe_via_proxies = self._as_bool(
             vcfg.get("xray_probe_via_proxies"),
@@ -810,13 +1026,43 @@ class LivenessStagesMixin:
         xray_probe_via_proxies_by_list = _by_list_setting(
             vcfg.get("xray_probe_via_proxies_by_list"),
         )
+        # A list that turns the pool OFF must not be judged by it. Clamping
+        # xray_min_proxy_successes BEFORE the override (as this used to) left
+        # the global value in force for exactly the lists that opted out: the
+        # direct attempt succeeded, then the extra pool checks ran anyway and
+        # the config was marked dead for failing them — the 0-alive whitelist
+        # the per-list opt-out exists to prevent, resurrected by a second
+        # setting. The opt-out wins; a globally-direct deployment that wants
+        # the pool-confirmation bar asks for it explicitly and keeps it.
+        pool_opted_out = False
         if xray_probe_via_proxies_by_list:
             specific_probe_via_proxies = xray_probe_via_proxies_by_list.get(list_key)
             if specific_probe_via_proxies is not None:
-                xray_probe_via_proxies = self._as_bool(
+                effective_probe_via_proxies = self._as_bool(
                     specific_probe_via_proxies,
                     xray_probe_via_proxies,
                 )
+                pool_opted_out = (
+                    xray_probe_via_proxies and not effective_probe_via_proxies
+                )
+                xray_probe_via_proxies = effective_probe_via_proxies
+        if pool_opted_out and xray_min_proxy_successes > 0:
+            logger.info(
+                "%s xray_probe_via_proxies is off for this list, so the "
+                "xray_min_proxy_successes=%d requirement is not applied: no "
+                "extra pool probe can mark a directly-probed config dead.",
+                label,
+                xray_min_proxy_successes,
+            )
+            list_stats["xray_min_proxy_successes_disabled"] = True
+            list_stats["xray_min_proxy_successes_requested"] = xray_min_proxy_successes
+            xray_min_proxy_successes = 0
+        # Clamped after the per-list resolution, so the reported bar can never
+        # exceed the proxies this list actually has (see settings.yaml).
+        xray_min_proxy_successes = min(
+            xray_min_proxy_successes,
+            len(xray_proxy_urls),
+        )
         # Mid-run proxy recheck: the pool self-checked possibly an hour ago
         # (at fill time) and free SOCKS proxies die constantly. The
         # 2026-08-30 run rode on 3 proxies whose death poisoned a third of
@@ -830,21 +1076,22 @@ class LivenessStagesMixin:
                 from src.validators.proxy_pool import validate_proxy_candidates
 
                 pool_cfg_recheck = self._proxy_pool_config()
-                recheck_targets: list[tuple[str, int]] = []
-                raw_extra = pool_cfg_recheck.get("probe_extra_targets") or []
-                if isinstance(raw_extra, list):
-                    recheck_targets = [
-                        (str(item[0]), int(item[1]))
-                        for item in raw_extra
-                        if isinstance(item, (list, tuple)) and len(item) == 2
-                    ]
+                # The pool mixin's parser, not a second inline one: a bare
+                # int() here raised ValueError on a malformed
+                # probe_extra_targets row, the exception aborted the whole
+                # recheck, and the pool was reported unusable — with
+                # required=true that dropped the entire list because of one
+                # typo in a self-check target. The shared parser drops the
+                # unusable row and range-checks the port.
+                recheck_targets = self._extra_probe_targets(pool_cfg_recheck)
+                original_pool = list(proxy_urls)
                 # Recheck the WHOLE pool, not just the probe slice: the
                 # survival rate of the full pool is what decides a refill
                 # (a slice capped at proxy_probe_count would always look
                 # "full" while the pool around it bleeds out).
-                rechecked = await validate_proxy_candidates(
-                    list(proxy_urls),
-                    max_proxies=len(proxy_urls),
+                rechecked_raw = await validate_proxy_candidates(
+                    original_pool,
+                    max_proxies=len(original_pool),
                     timeout=self._as_float(
                         pool_cfg_recheck.get("validation_timeout_seconds"),
                         5.0,
@@ -858,26 +1105,36 @@ class LivenessStagesMixin:
                     probe_host=str(
                         pool_cfg_recheck.get("probe_host") or "api.github.com",
                     ),
-                    probe_port=self._as_int(
-                        pool_cfg_recheck.get("probe_port"),
-                        443,
-                        minimum=1,
-                    ),
+                    probe_port=self._probe_port(pool_cfg_recheck),
                     history=self._proxy_health_history,
                     extra_probe_targets=recheck_targets,
                 )
+                # validate_proxy_candidates appends survivors in COMPLETION
+                # order, so comparing its result against the input list by
+                # equality flagged a fully healthy pool as poisoned whenever
+                # the probes happened to finish out of order. Compare the
+                # survivor SET, then rebuild the list in pool order: the
+                # probe slice below is taken from it, and the completion
+                # order would otherwise decide which proxies get used.
+                survivor_set = set(rechecked_raw)
+                rechecked = [url for url in original_pool if url in survivor_set]
+                pool_poisoned = len(rechecked) != len(original_pool)
+                if pool_poisoned:
+                    self._invalidate_pool_probe_health(
+                        probe_log,
+                        "pool_died_before_l3_probe",
+                    )
                 dropped = len(xray_proxy_urls) - len(
-                    [u for u in xray_proxy_urls if u in rechecked],
+                    [u for u in xray_proxy_urls if u in survivor_set],
                 )
-                if rechecked != list(xray_proxy_urls):
+                if dropped:
                     logger.info(
-                        "%s Xray probe recheck: %d/%d pool proxies alive%s.",
+                        "%s Xray probe recheck: %d/%d pool proxies alive "
+                        "(%d of the pre-selected died since fill).",
                         label,
                         len(rechecked),
-                        len(proxy_urls),
-                        f" ({dropped} of the pre-selected died since fill)"
-                        if dropped
-                        else "",
+                        len(original_pool),
+                        dropped,
                     )
                 # Proactive refill: free SOCKS lists burn out within
                 # minutes (2026-08-31 runs measured 7-8 of the whole
@@ -889,9 +1146,13 @@ class LivenessStagesMixin:
                 # and that skew outlives the run through the health history.
                 # The recheck itself already recorded the failures, so the
                 # rebuilt pool prefers proxies that just proved themselves.
+                # `2 * survivors < original`, not `survivors < original // 2`:
+                # the floor version rounds the pool size down, so an odd pool
+                # needed one more corpse before it counted as depleted (5 of 9
+                # survivors is 45%, not the 55% the integer division reported).
                 refill_needed = (
-                    len(proxy_urls) > 0
-                    and len(rechecked) < len(proxy_urls) // 2
+                    len(original_pool) > 0
+                    and 2 * len(rechecked) < len(original_pool)
                     and self._pool_refetch_count
                     < int(getattr(self, "_POOL_REFETCH_LIMIT", 3) or 3)
                 )
@@ -903,7 +1164,7 @@ class LivenessStagesMixin:
                         "stage.",
                         label,
                         len(rechecked),
-                        len(proxy_urls),
+                        len(original_pool),
                     )
                     # The getter serves the cached pool, so the cache must
                     # be invalidated first — otherwise the "refill"
@@ -929,6 +1190,7 @@ class LivenessStagesMixin:
                             xray_proxy_urls = fresh_urls[:proxy_probe_count]
                             list_stats["xray_pool_refilled"] = len(fresh_urls)
                             refill_applied = True
+                            self._restore_pool_probe_health()
                         else:
                             self._validator_proxy_urls_cache = stale_pool
                     except Exception as exc:
@@ -955,12 +1217,34 @@ class LivenessStagesMixin:
                     # it) — strictly better than guaranteed false deaths.
                     xray_proxy_urls = rechecked[:proxy_probe_count]
             except Exception as exc:
+                self._invalidate_pool_probe_health(
+                    probe_log,
+                    "pool_recheck_failed",
+                )
+                xray_proxy_urls = []
                 logger.warning(
-                    "%s Xray probe recheck failed (%s); using the "
-                    "pre-selected proxies as-is.",
+                    "%s Xray probe recheck failed (%s); the pool is unavailable "
+                    "for this list.",
                     label,
                     exc,
                 )
+        pool_cfg = self._proxy_pool_config()
+        if (
+            xray_probe_via_proxies
+            and self._as_bool(pool_cfg.get("enabled"), False)
+            and self._as_bool(pool_cfg.get("required"), False)
+            and not xray_proxy_urls
+        ):
+            list_stats["reason"] = "no_proxies"
+            list_stats["proxy_pool_empty"] = True
+            return []
+        if not self._pool_probe_health_trusted and (
+            not self._as_bool(pool_cfg.get("enabled"), False)
+            or not self._as_bool(pool_cfg.get("required"), False)
+            or xray_proxy_urls
+        ):
+            self._restore_pool_probe_health()
+
         list_stats["xray_proxy_checks"] = len(xray_proxy_urls)
         list_stats["xray_min_proxy_successes"] = xray_min_proxy_successes
         list_stats["xray_probe_via_proxies"] = xray_probe_via_proxies
@@ -1056,7 +1340,7 @@ class LivenessStagesMixin:
                 )
 
         alive_xray: list[Config] = []
-        if fresh:
+        if fresh and xray_path is not None:
             # Fresh re-probes run first, so a stable core of ~max_alive
             # passing configs would fill the whole budget every run and
             # the "budget_full" skip below would permanently starve
@@ -1098,7 +1382,9 @@ class LivenessStagesMixin:
                 max_alive=fresh_budget,
                 deadline=xray_stage_deadline,
                 per_config_timeout=xray_per_config_timeout,
+                per_config_deadlines=xray_per_config_deadlines,
                 progress_label=f"{label} Xray",
+                allow_insecure_tls=allow_insecure_tls,
             )
             # A single fast re-probe is cheap evidence, not proof: hand
             # TTL-fresh configs that just failed it to a capped second
@@ -1114,7 +1400,22 @@ class LivenessStagesMixin:
             # (O(n*m) over six-figure lists) and could even misjudge two
             # equal-by-field configs as the same object.
             alive_xray_ids = {id(cfg) for cfg in alive_xray}
-            failed_fresh = [cfg for cfg in fresh if id(cfg) not in alive_xray_ids]
+            # "Selected for output" and "proved alive" are two different
+            # facts: validate_configs_xray trims its result down to
+            # max_alive, and every config that got trimmed had ALREADY
+            # passed its probe (is_alive=True). Treating those as failed
+            # re-probed them with a second budget and then reset them to
+            # None, erasing the only evidence the pass produced — a
+            # surplus success became "no verdict, retry next run".
+            proved_alive_fresh = {id(cfg) for cfg in fresh if cfg.is_alive is True}
+            trimmed_fresh_ids = proved_alive_fresh - alive_xray_ids
+            if trimmed_fresh_ids:
+                list_stats["xray_fresh_trimmed"] = len(trimmed_fresh_ids)
+            failed_fresh = [
+                cfg
+                for cfg in fresh
+                if id(cfg) not in alive_xray_ids and id(cfg) not in proved_alive_fresh
+            ]
             if failed_fresh:
                 if xray_max_alive > 0 and len(alive_xray) >= xray_max_alive:
                     # 0 would mean "unlimited" inside the validator — the
@@ -1188,12 +1489,14 @@ class LivenessStagesMixin:
                             max_alive=retry_budget,
                             deadline=xray_stage_deadline,
                             per_config_timeout=xray_per_config_timeout,
+                            per_config_deadlines=xray_per_config_deadlines,
                             progress_label=f"{label} Xray",
+                            allow_insecure_tls=allow_insecure_tls,
                         )
                         list_stats["xray_fresh_retried"] = len(failed_fresh)
                         list_stats["xray_fresh_retried_alive"] = len(retried_alive)
                         alive_xray = alive_xray + retried_alive
-        if stale:
+        if stale and xray_path is not None:
             if xray_max_alive > 0 and len(alive_xray) >= xray_max_alive:
                 # 0 would mean "unlimited" — the budget is full.
                 # Skipped stale keeps no TCP True as a false health pass.
@@ -1246,11 +1549,14 @@ class LivenessStagesMixin:
                     max_alive=stale_budget,
                     deadline=xray_stage_deadline,
                     per_config_timeout=xray_per_config_timeout,
+                    per_config_deadlines=xray_per_config_deadlines,
                     progress_label=f"{label} Xray",
+                    allow_insecure_tls=allow_insecure_tls,
                 )
         list_stats["checked"] = True
         list_stats["filtered"] = True
         list_stats["xray_alive"] = len(alive_xray)
+        alive_singbox: list[Config] = []
         if singbox_path and singbox_configs:
             if xray_max_alive > 0 and len(alive_xray) >= xray_max_alive:
                 # 0 would mean "unlimited" for the validator, not "stop"
@@ -1259,6 +1565,8 @@ class LivenessStagesMixin:
                 for cfg in singbox_configs:
                     cfg.xray_was_checked = False
                     cfg.is_alive = None
+                list_stats["singbox_checked"] = 0
+                list_stats["singbox_alive"] = 0
                 list_stats["singbox_skipped"] = "budget_full"
                 logger.info(
                     "%s Xray filled the alive budget (%d); skipping "
@@ -1281,7 +1589,20 @@ class LivenessStagesMixin:
                     min_probe_successes=xray_min_probe_successes,
                     attempts_per_config=xray_attempts_per_config,
                     min_attempt_successes=xray_min_attempt_successes,
-                    probe_proxy_urls=xray_proxy_urls,
+                    # Honour the per-list direct-probe opt-out here too. The
+                    # Xray stage threads `probe_via_proxies` through and skips
+                    # the pool when it is false, but sing-box used to take no
+                    # such flag: handing it the pool URLs unconditionally
+                    # routed every QUIC whitelist candidate through a foreign
+                    # SOCKS exit — a false negative by construction, and
+                    # exactly the failure the opt-out was added to prevent.
+                    # Both layers agree now: the pool is withheld here AND the
+                    # effective decision is passed down, so the validator
+                    # probes directly even if a future caller hands it URLs.
+                    probe_proxy_urls=(
+                        xray_proxy_urls if xray_probe_via_proxies else []
+                    ),
+                    probe_via_proxies=xray_probe_via_proxies,
                     proxy_latency_ms=xray_proxy_latency_ms,
                     check_hostnames=check_hostnames,
                     resolve_timeout=resolve_timeout,
@@ -1291,7 +1612,14 @@ class LivenessStagesMixin:
                         minimum=1.0,
                     ),
                     startup_timeout=self._as_float(
-                        vcfg.get("xray_startup_timeout_seconds"),
+                        vcfg.get(
+                            "singbox_startup_timeout_seconds",
+                            self._as_float(
+                                vcfg.get("xray_startup_timeout_seconds"),
+                                4.0,
+                                minimum=0.5,
+                            ),
+                        ),
                         4.0,
                         minimum=0.5,
                     ),
@@ -1302,7 +1630,9 @@ class LivenessStagesMixin:
                     ),
                     max_alive=sb_max_alive,
                     deadline=xray_stage_deadline,
-                    per_config_timeout=xray_per_config_timeout,
+                    per_config_timeout=singbox_per_config_timeout,
+                    per_config_deadlines=singbox_per_config_deadlines,
+                    allow_insecure_tls=allow_insecure_tls,
                 )
                 list_stats["singbox_checked"] = sum(
                     1
@@ -1317,44 +1647,29 @@ class LivenessStagesMixin:
                     len(singbox_configs),
                 )
                 alive_xray = alive_xray + alive_singbox
-                list_stats["xray_alive"] = len(alive_xray)
         xray_attempted = [
             cfg for cfg in supported if getattr(cfg, "xray_was_checked", False)
-        ] + [cfg for cfg in singbox_configs if getattr(cfg, "xray_was_checked", False)]
+        ]
+        singbox_attempted = [
+            cfg for cfg in singbox_configs if getattr(cfg, "xray_was_checked", False)
+        ]
         list_stats["xray_checked"] = len(xray_attempted)
-        # One verdict per config per run: the same server can ride in
-        # two lists, and update() would append two `recent` entries for
-        # a single run — halving the streak the stability gate counts
-        # (and halving the failures needed for a ban).
-        seen_keys = self._health_update_seen
-        unique_attempted: list[Config] = []
-        for cfg in xray_attempted:
-            key = HealthHistory.config_key(cfg)
-            if key in seen_keys:
-                continue
-            seen_keys.add(key)
-            unique_attempted.append(cfg)
-        if self._update_health_callback:
-            self._update_health_callback(unique_attempted)
-        else:
-            self.health.update(unique_attempted)
-        if self._update_source_health_callback:
-            self._update_source_health_callback(unique_attempted, list_stats)
-        else:
-            self.health.update_sources(unique_attempted, list_stats)
-        # The Xray health update registered every attempted config in
-        # _health_update_seen, so the _record_probe_health that
-        # validate_configs always runs afterwards skips exactly these
-        # verdicts (no double `recent` entries per run).
+        if singbox_path and singbox_configs:
+            list_stats["singbox_checked"] = len(singbox_attempted)
+            list_stats["singbox_alive"] = len(alive_singbox)
+        probe_log.add([*xray_attempted, *singbox_attempted])
         self._xray_stage_consumed_probe_log = True
         current = alive_xray
-        if not drop_unsupported and unsupported_configs:
+        retained_configs = list(unsupported_configs) if not drop_unsupported else []
+        retained_configs.extend(retained_xray)
+        if retained_configs:
             current = self._merge_unsupported(
                 before_xray,
                 alive_xray,
-                unsupported_configs,
+                retained_configs,
             )
-            list_stats["xray_unsupported_kept"] = len(unsupported_configs)
+            if not drop_unsupported and unsupported_configs:
+                list_stats["xray_unsupported_kept"] = len(unsupported_configs)
         health_ban_min_alive = self._as_int(
             self.settings.section("quality").get("health_ban_min_alive"),
             3,

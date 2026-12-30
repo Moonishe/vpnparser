@@ -7,8 +7,11 @@ import pytest
 from src.scheduler.settings import (
     Settings,
     SettingsParseError,
+    SettingsValidationError,
     load_settings,
     load_settings_strict,
+    validate_settings_paths,
+    validate_settings_schema,
 )
 
 # ---------------------------------------------------------------------------
@@ -238,6 +241,106 @@ def test_load_settings_strict_valid_file(tmp_path):
     ok.write_text("validator:\n  tcp_enabled: true\n", encoding="utf-8")
     data = load_settings_strict(str(ok))
     assert data == {"validator": {"tcp_enabled": True}}
+
+
+@pytest.mark.parametrize("value", [0, 12.5])
+def test_singbox_per_config_timeout_is_in_strict_schema(tmp_path, value) -> None:
+    settings = tmp_path / "settings.yaml"
+    settings.write_text(
+        f"validator:\n  singbox_per_config_timeout_seconds: {value}\n",
+        encoding="utf-8",
+    )
+
+    assert load_settings_strict(str(settings)) == {
+        "validator": {"singbox_per_config_timeout_seconds": value}
+    }
+
+
+def test_singbox_startup_timeout_is_in_strict_schema(tmp_path) -> None:
+    settings = tmp_path / "settings.yaml"
+    settings.write_text(
+        "validator:\n  singbox_startup_timeout_seconds: 6.5\n",
+        encoding="utf-8",
+    )
+
+    assert load_settings_strict(str(settings)) == {
+        "validator": {"singbox_startup_timeout_seconds": 6.5}
+    }
+
+
+def test_source_budget_settings_are_in_strict_schema() -> None:
+    data = {
+        "sources": {
+            "max_link_chars": 16384,
+            "max_total_links": 100000,
+            "max_total_link_bytes": 67108864,
+            "max_bytes_per_source": 16777216,
+            "max_links_per_source": 50000,
+            "max_files_per_source": 200,
+            "max_bytes_per_run": 134217728,
+            "max_links_per_run": 200000,
+            "max_files_per_run": 1000,
+        }
+    }
+
+    assert validate_settings_schema(data) == data
+
+
+@pytest.mark.parametrize("value", [0, -1, 1.5, "10", True])
+def test_source_budget_settings_require_positive_integers(value) -> None:
+    with pytest.raises(SettingsValidationError, match="expected"):
+        validate_settings_schema({"sources": {"max_bytes_per_run": value}})
+
+
+def test_load_settings_strict_rejects_unknown_section(tmp_path):
+    cfg = tmp_path / "settings.yaml"
+    cfg.write_text("mystery:\n  value: 1\n", encoding="utf-8")
+
+    with pytest.raises(SettingsValidationError, match="unknown key"):
+        load_settings_strict(str(cfg))
+
+
+def test_load_settings_strict_rejects_unknown_key(tmp_path):
+    cfg = tmp_path / "settings.yaml"
+    cfg.write_text("validator:\n  tcp_enable: true\n", encoding="utf-8")
+
+    with pytest.raises(SettingsValidationError, match="unknown key"):
+        load_settings_strict(str(cfg))
+
+
+def test_validate_settings_schema_rejects_non_mapping_section():
+    with pytest.raises(SettingsValidationError, match="expected mapping"):
+        validate_settings_schema({"validator": []})
+
+
+def test_load_settings_strict_rejects_unknown_list_type(tmp_path):
+    cfg = tmp_path / "settings.yaml"
+    cfg.write_text(
+        "validator:\n  allowed_countries_by_list:\n    surprise: [DE]\n",
+        encoding="utf-8",
+    )
+
+    with pytest.raises(SettingsValidationError, match="unknown list_type"):
+        load_settings_strict(str(cfg))
+
+
+def test_validate_settings_paths_rejects_external_absolute(tmp_path):
+    base = tmp_path / "base"
+    base.mkdir()
+    outside = tmp_path / "outside.txt"
+    outside.write_text("x", encoding="utf-8")
+
+    with pytest.raises(SettingsValidationError, match="escapes base directory"):
+        validate_settings_paths(
+            {"publisher": {"output_file": str(outside)}},
+            base_dir=base,
+        )
+
+    result = validate_settings_paths(
+        {"publisher": {"output_file": "output/subscription.txt"}},
+        base_dir=base,
+    )
+    assert result["publisher"]["output_file"] == "output/subscription.txt"
 
 
 def test_load_settings_undecodable_file(tmp_path, caplog):

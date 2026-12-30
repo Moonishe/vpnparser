@@ -6,16 +6,35 @@ sources:
   github_api_base: "https://api.github.com"
   # Cap on parsed links per fetched file (anti-OOM). 0/negative = 1 (min).
   max_links_per_file: 20000
+  max_link_chars: 16384
+  max_total_links: 100000
+  max_total_link_bytes: 67108864
+  max_bytes_per_source: 16777216
+  max_links_per_source: 50000
+  max_files_per_source: 200
+  max_bytes_per_run: 134217728
+  max_links_per_run: 200000
+  max_files_per_run: 1000
 
 # --- Validator ---
 validator:
   # Country filter -- only keep configs from these countries (by remark).
   # No network calls -- instant for 620K+ configs.
-  # Empty list = keep all. Common: DE, FI, NL, US, GB, FR, JP, SG, CA
+  # Empty list = keep all. Common: DE, FI, NL, US, GB, FR, JP, CA
+  # How a code is read out of a remark or a hostname is documented in
+  # README.md ("Country detection") and src/validators/country_filter.py: a
+  # word-like code (US IN ID AT BE IT MY TH ES) needs a delimiter in a remark
+  # and a COMPLETE dns label in a host, so "id2.host.net" and "us1-node" are
+  # instance numbering, while "us-01.example.com" and "example.de" are stamps.
+  # A hostname-only match is deliberately NOT stamped at parse time, so the
+  # GeoIP block below can still correct it (see _needs_geoip).
   allowed_countries: []
+  # Per-list: each list is filtered independently, so the same server can be
+  # in the blacklist and out of the whitelist when only one allows its country.
   allowed_countries_by_list:
     blacklist: ["DE", "FI", "NL", "US", "GB", "FR", "JP", "CA"]
     whitelist: ["RU", "DE", "FI", "NL", "FR"]
+
   whitelist_ru_ratio: 0.8
   whitelist_eu_countries: ["DE", "FI", "NL", "FR"]
 
@@ -24,11 +43,12 @@ validator:
   max_configs_to_validate: 0
 
   # SOCKS5 proxy for TCP/TLS validation (optional, only when tcp/tls enabled).
-  # Single-proxy override (env VALIDATOR_PROXY wins when set).
+  # Precedence: this key wins over env VALIDATOR_PROXY (liveness_pool.py reads
+  # the setting first and only then the environment).
   # proxy_url: "socks5://127.0.0.1:1080"
-  # Explicit Xray/sing-box paths (env XRAY_EXECUTABLE/SINGBOX_EXECUTABLE wins,
-  # then PATH — there is NO implicit bin/ scan; CI points XRAY_EXECUTABLE at
-  # its downloaded bin/xray/xray). Documented here for discoverability.
+  # Explicit Xray/sing-box paths. Precedence: this key wins over the matching
+  # env var, then PATH — there is NO implicit bin/ scan; CI points
+  # XRAY_EXECUTABLE at its downloaded bin/xray/xray.
   # xray_executable: ""
   # singbox_executable: ""
   # Singular fallback when xray_probe_urls is empty.
@@ -81,10 +101,49 @@ validator:
   # servers use self-signed certificates, so the default false only proves
   # that a handshake completes. Enable only for sources known to hold valid
   # certificates — with this off, certificates are never checked.
+  # This key is the STANDALONE handshake only. It is not the L3 trust policy and
+  # cannot loosen it: a link that asks to skip certificate verification
+  # (insecure/allowInsecure/allowinsecure) is refused by the Xray and sing-box
+  # probes and withheld from both output twins whatever is set here. Use a
+  # certificate pin (pinSHA256) on the link instead — see docs/OPERATIONS.md,
+  # "TLS and `insecure`", and INSECURE_L3_POLICY in src/parsers/base.py.
   tls_verify_certificates: false
+  # The ONE operator opt-in that accepts a link asking to skip certificate
+  # verification. FALSE/absent (the shipped, and only sane, default): such a
+  # link is refused by the L3 probes ("unsupported") and withheld from BOTH
+  # output twins. TRUE: the sing-box probe dials the peer WITH the bypass, the
+  # Clash twin publishes `skip-cert-verify: true` and the base64 subscription
+  # keeps the link's own flag — every subscriber then inherits that trust
+  # downgrade, which is why the count lands in run-summary.json
+  # (tls_policy.published_bypass) and the run log shouts about it. A
+  # certificate pin always wins over the bypass: a pinned config is verified by
+  # chain AND digest and is never published with verification relaxed.
+  # The Xray probe cannot honour TRUE: Xray-core 26.x removed `allowInsecure`,
+  # so such a config gets NO verdict from that stage — it is left unprobed,
+  # never marked dead and never counted as xray_unsupported, rather than judged
+  # on a handshake no subscriber will make.
+  # It is never enabled in the shipped configuration, is not a per-source or
+  # per-list knob, and no code path turns it on implicitly.
+  # allow_insecure_tls: false
   tls_candidate_limit: 0
+  # Hard wall-clock ceiling for ONE config's whole TLS check: every
+  # (proxy, SNI) combo plus, inside each, the resolve and every pinned
+  # address. Without it 3 proxies x 4 sni names x 4 addresses x the
+  # handshake timeout held a TLS semaphore slot for ~12 minutes per config.
+  # 0 = derive the ceiling from tls_timeout_seconds; an exhausted ceiling
+  # leaves NO verdict (retried first next run), never a dead mark.
+  tls_per_config_timeout_seconds: 90
   xray_enabled: true
   xray_required: true
+  # "Unsupported" here means "no verdict possible", not "known dead": the Xray
+  # stage cannot express the config at all. That includes every link asking to
+  # skip certificate verification (INSECURE_L3_POLICY — see tls_verify_certificates
+  # and allow_insecure_tls above, and docs/OPERATIONS.md), the HTTP/2 transport
+  # (removed from the pinned Xray core) and a TCP header obfuscation no writer
+  # here implements. They are counted in
+  # run-summary.json -> liveness.<list>.xray_unsupported; setting this to false
+  # keeps them in the pool, but they are still withheld from BOTH output twins,
+  # so this is not a way to publish a verification bypass.
   xray_drop_unsupported: true
   # 0 = probe every supported candidate; xray_max_alive below is the stop
   # crane. A limit here hides the tail of the list behind a pre-selection
@@ -123,6 +182,9 @@ validator:
   # Configs that passed within this window get one fast re-probe instead of
   # the full attempt set, freeing probe budget for new candidates. A config
   # is then published with a verification up to this old, not brand-new.
+  # REQUIRES quality.health_history_enabled: true — the window is read from the
+  # per-config health history, so with the history off (or its file unavailable)
+  # nothing is ever "recently passed" and the TTL split silently does nothing.
   # 0 = off (every candidate gets the full attempt set every run).
   verification_ttl_minutes: 180
   # Relaxed L3 gate: free SOCKS5 proxies are unstable. A single real Xray HTTPS
@@ -159,6 +221,20 @@ validator:
   # survives single-proxy deaths; dead dials are now attributed back to
   # proxy health, so bad ones rotate out.
   xray_proxy_probe_count: 8
+  # 0 = off: any single successful probe target counts, which is the only
+  # workable value in DIRECT mode (xray_probe_via_proxies: false for the
+  # whitelist below). Raising it turns into a hard requirement of N DISTINCT
+  # working pool proxies, and the effective bar is
+  # min(this, xray_proxy_probe_count) — a value above the probe count can
+  # never be met. Leave it at 0 unless the pool is measured to be large and
+  # stable; see the clamp in stages/liveness_stages.py.
+  # A per-list opt-out above WINS over this value: a list that turned the pool
+  # off is judged on its direct probe alone, so raising the bar for the
+  # blacklist cannot drag the whitelist back through the pool (which is how the
+  # 0-alive whitelist came back). The stage then reports
+  # xray_min_proxy_successes: 0 for that list and keeps what you asked for in
+  # xray_min_proxy_successes_requested. A globally direct deployment (no
+  # per-list map at all) is not an opt-out and keeps the bar.
   xray_min_proxy_successes: 0
   xray_require_distinct_outbound_ip: false
   # Status-only endpoints only: no identity APIs — ipify answers 403 from
@@ -206,8 +282,11 @@ validator:
       - "https://raw.githubusercontent.com/hookzof/socks5_list/master/proxy.txt"
       - "https://raw.githubusercontent.com/jetkai/proxy-list/main/online-proxies/txt/proxies-socks5.txt"
       - "https://raw.githubusercontent.com/ShiftyTR/Proxy-List/master/socks5.txt"
-    # 300 candidates is enough to fill max_proxies with working SOCKS5;
-    # VPSLab/gfpcom mostly served private-IP junk and only slowed the sweep.
+    # 800 candidates is enough to fill max_proxies (40) with working SOCKS5
+    # even when most probes fail; the 300 this replaced was measured as too
+    # thin once the self-check started rejecting hosts. VPSLab/gfpcom mostly
+    # served private-IP junk and only slowed the sweep, so they are gone from
+    # `sources` above rather than from the budget.
     max_candidates: 800
     max_candidates_per_source: 150
     min_proxies: 15
@@ -228,14 +307,16 @@ validator:
   # GeoIP enrichment: offline database first (unlimited lookups, no API
   # rate limit), ip-api.com as fallback. The mmdb artifact is pinned by
   # checksum and auto-downloaded to data/ (gitignored) on first use.
+  # This is also what CORRECTS a country that was only inferred from a
+  # hostname: the parse stage stamps a remark-derived code and leaves every
+  # hostname-derived one here, so a "de01.example.com" fronting a Dutch
+  # server is filed as NL when the database says so.
   geoip_enabled: true
   geoip_mmdb_file: "data/GeoLite2-Country.mmdb"
-  geoip_mmdb_url: "https://github.com/P3TERX/GeoLite.mmdb/releases/download/2026.08.22/GeoLite2-Country.mmdb"
-  geoip_mmdb_sha256: "ba9a33b56e4c3b61a8df00757e925aac7c59afe757534cf0a32d2f9c6399c9e3"
-  # ip-api.com FREE tier only serves http:// (https answers 403) — the
-  # offline mmdb above is the primary path and this API is just a fallback.
-  # Paid plans behind pro.ip-api.com serve https.
-  geoip_api_url: "http://ip-api.com/json/{ip}"
+  geoip_mmdb_url: "https://github.com/P3TERX/GeoLite.mmdb/releases/download/2026.09.22/GeoLite2-Country.mmdb"
+  geoip_mmdb_sha256: "7ca6753b093a69441a5e9185f498ee1e767c24ef6c0915494d1f68090cca032d"
+  # API fallback is fail-closed unless an operator configures an HTTPS provider.
+  geoip_api_url: ""
   # ip-api.com free tier allows 45 req/min; lookups share one global rate
   # limiter, so enrichment takes roughly (distinct addresses / rpm) minutes.
   geoip_requests_per_minute: 40
@@ -325,6 +406,10 @@ publisher:
   mix_output_file: "output/subscription-mix.txt"
   # Mihomo/Clash YAML twin of the combined subscription: v2rayN eats the
   # base64 list, Clash-family clients need YAML.
+  # It is a SUBSCRIPTION PAYLOAD, not a standalone profile: the document holds
+  # `proxies:` only (no proxy-groups, no rules), so a client consumes it as a
+  # `proxy-providers` entry of a real profile. The note saying so is written
+  # into the file itself.
   clash_output_file: "output/subscription-clash.yaml"
   location_outputs_enabled: true
   location_output_dir: "output/locations"
@@ -338,11 +423,18 @@ publisher:
   # mix_blacklist_count: 150
   # mix_whitelist_count: 150
   commit_message: "auto-update configs [{timestamp}] [skip ci]"
-  # Empty-run floor, enforced IN CODE (the workflow's "<10" check runs only
-  # after publication): an empty run writes watermark-only placeholders
-  # locally but does NOT publish them, so a network failure cannot wipe the
-  # live subscription. Metadata (run summary / stats / health) still goes
-  # out. 0 restores publish-everything behavior.
+  # Count floor: a run that produced fewer than this many configs does not
+  # republish its subscription, so a network/validation failure cannot replace a
+  # working subscription with a near-empty one. Enforced IN CODE, because the
+  # workflow's verification step runs only after publication.
+  #
+  # This is the ONLY thing the setting controls. 0 disables the count floor and
+  # nothing else: an output that holds no publishable config — an empty run, or
+  # a combined/split/mix the fail-closed aggregate stages emptied — is still
+  # never published, whatever this is set to. Metadata (run summary / stats /
+  # health) is published either way. Retired per-country location files are the
+  # one documented exception: their placeholder is published on purpose, since
+  # that is what stops serving a country that disappeared remotely.
   min_publish_configs: 10
 
 # --- Telegram ---

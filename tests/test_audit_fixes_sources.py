@@ -61,6 +61,11 @@ class _FakeGHResponse:
         self.encoding = "utf-8"
         self.content = content if content is not None else text_data.encode("utf-8")
 
+    async def aiter_bytes(self, chunk_size: int = 4):
+        payload = self.content
+        for start in range(0, len(payload), chunk_size):
+            yield payload[start : start + chunk_size]
+
     def raise_for_status(self) -> None:
         if self.status_code >= 400:
             raise httpx.HTTPStatusError(
@@ -80,11 +85,30 @@ class _FakeGHClient:
         self._last_params: object = None
         self._call_count = 0
 
-    async def request(self, method: str, url: str, **kwargs) -> _FakeGHResponse:
+    def _next(
+        self, method: str, url: str, kwargs: dict[str, object]
+    ) -> _FakeGHResponse:
         self._call_count += 1
         self._last_url = url
         self._last_params = kwargs.get("params")
         return next(self._responses)
+
+    async def request(self, method: str, url: str, **kwargs) -> _FakeGHResponse:
+        return self._next(method, url, kwargs)
+
+    def stream(self, method: str, url: str, **kwargs) -> _GHStreamContext:
+        return _GHStreamContext(self._next(method, url, kwargs))
+
+
+class _GHStreamContext:
+    def __init__(self, response: _FakeGHResponse) -> None:
+        self.response = response
+
+    async def __aenter__(self) -> _FakeGHResponse:
+        return self.response
+
+    async def __aexit__(self, *_args: object) -> None:
+        return None
 
 
 def _patch_gh(
@@ -176,7 +200,10 @@ class TestManagerAudit:
     def test_fetch_direct_non_retryable_4xx(
         self, monkeypatch: pytest.MonkeyPatch
     ) -> None:
-        sm = SourceManager(sources_file="missing.json", settings_file="missing.yaml")
+        sm = SourceManager(
+            sources_file="config/sources.json",
+            settings_file="config/settings.yaml",
+        )
         calls: list[str] = []
 
         async def _fail(_client: object, _url: str, _headers: dict) -> str:
@@ -204,7 +231,10 @@ class TestManagerAudit:
     def test_fetch_direct_timeout_backoff_and_raise(
         self, monkeypatch: pytest.MonkeyPatch
     ) -> None:
-        sm = SourceManager(sources_file="missing.json", settings_file="missing.yaml")
+        sm = SourceManager(
+            sources_file="config/sources.json",
+            settings_file="config/settings.yaml",
+        )
         calls: list[int] = []
         sleeps: list[float] = []
 
@@ -232,7 +262,10 @@ class TestManagerAudit:
     def test_fetch_direct_owned_client_non_retryable(
         self, monkeypatch: pytest.MonkeyPatch
     ) -> None:
-        sm = SourceManager(sources_file="missing.json", settings_file="missing.yaml")
+        sm = SourceManager(
+            sources_file="config/sources.json",
+            settings_file="config/settings.yaml",
+        )
         calls: list[str] = []
 
         async def _fail(_client: object, _url: str, _headers: dict) -> str:
@@ -262,8 +295,8 @@ class TestManagerAudit:
 
     def test_filename_backslash(self, tmp_path: Path) -> None:
         sm = SourceManager(
-            sources_file=str(tmp_path / "m.json"),
-            settings_file=str(tmp_path / "m.yaml"),
+            sources_file="config/sources.json",
+            settings_file="config/settings.yaml",
         )
         assert sm._filename_from_url("https://h/dir\\file.txt") == "file.txt"
         assert sm._safe_filename("dir\\evil.txt") == "evil.txt"
@@ -272,8 +305,8 @@ class TestManagerAudit:
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
     ) -> None:
         sm = SourceManager(
-            sources_file=str(tmp_path / "m.json"),
-            settings_file=str(tmp_path / "m.yaml"),
+            sources_file="config/sources.json",
+            settings_file="config/settings.yaml",
         )
         index = "\n".join(f"https://example.com/{i}.txt" for i in range(20))
 
@@ -302,8 +335,8 @@ class TestManagerAudit:
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
     ) -> None:
         sm = SourceManager(
-            sources_file=str(tmp_path / "m.json"),
-            settings_file=str(tmp_path / "m.yaml"),
+            sources_file="config/sources.json",
+            settings_file="config/settings.yaml",
         )
 
         async def _fake(url: str, **kw: object) -> str:
@@ -687,7 +720,9 @@ class TestRunnerAudit:
 
     def test_max_configs_negative(self, tmp_path: Path) -> None:
         r = self._runner(tmp_path, "aggregator:\n  max_configs_in_output: -5\n")
-        assert r._max_configs() == 0  # type: ignore[attr-defined]
+        # Not 0: 0 is the documented "unlimited" spelling, and a typo must not
+        # switch the per-file cap off.
+        assert r._max_configs() == 500  # type: ignore[attr-defined]
 
     def test_min_publish_negative(self, tmp_path: Path) -> None:
         r = self._runner(tmp_path, "publisher:\n  min_publish_configs: -3\n")
@@ -857,16 +892,12 @@ class TestTcpTlsAudit:
 
 
 class TestXrayAudit:
-    def test_cleanup_reclaims_old_dir(
-        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-    ) -> None:
-        import tempfile
+    def test_cleanup_reclaims_old_dir(self, isolated_probe_tempdir: Path) -> None:
         import time as _time
 
         import src.validators.xray_probe as x
 
-        monkeypatch.setattr(tempfile, "gettempdir", lambda: str(tmp_path))
-        old = tmp_path / "xray-probe-old123"
+        old = isolated_probe_tempdir / "xray-probe-old123"
         old.mkdir()
         ancient = _time.time() - 100000
         import os
@@ -878,14 +909,11 @@ class TestXrayAudit:
         )
 
     def test_sweep_stat_and_rmtree_errors(
-        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+        self, isolated_probe_tempdir: Path, monkeypatch: pytest.MonkeyPatch
     ) -> None:
-        import tempfile
-
         import src.validators.xray_probe as x
 
-        monkeypatch.setattr(tempfile, "gettempdir", lambda: str(tmp_path))
-        victim = tmp_path / "xray-probe-victim"
+        victim = isolated_probe_tempdir / "xray-probe-victim"
         victim.mkdir()
 
         orig_stat = Path.stat
@@ -1064,3 +1092,77 @@ class TestPublisherReportAudit:
             )
             is True
         )  # type: ignore[attr-defined]
+
+
+class TestAuditHardeningRegression:
+    def test_double_encoded_query_name_is_redacted(self) -> None:
+        assert (
+            net_module.redact_proxy_url("https://h/f?%2574oken=SECRET123")
+            == "https://h/f?%2574oken=***"
+        )
+        assert "SECRET123" not in net_module.redact_proxy_url(
+            "https://h/f?%2574oken=SECRET123"
+        )
+        # Single encoding still redacted, unrelated words stay visible.
+        assert "monkey=visible" in net_module.redact_proxy_url(
+            "https://h/f?monkey=visible&token=SECRET"
+        )
+
+    def test_resolver_thread_start_failure_is_transient(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        def _boom(_host: str) -> net_module.Future:
+            raise RuntimeError("no threads")
+
+        monkeypatch.setattr(net_module, "_start_lookup", _boom)
+        assert asyncio.run(net_module.resolve_host_addresses("example.com")) is None
+
+    def test_dotenv_bad_encoding_does_not_crash(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        import src.env as env_module
+
+        dotenv = tmp_path / ".env"
+        dotenv.write_bytes(b"\xff\xfe bad encoding")
+        monkeypatch.setattr(env_module, "_dotenv_path", lambda: dotenv)
+        assert env_module.load_dotenv_if_available() is True
+
+    def test_repo_slug_and_branch_traversal_rejected(self) -> None:
+        import src.repo_info as ri
+
+        assert ri._valid_slug("../..") is False
+        assert ri._valid_slug("owner/..") is False
+        assert ri._valid_branch("/main") is False
+        assert ri._valid_branch("main/") is False
+        assert ri._valid_branch("a//b") is False
+        assert ri._slug_from_remote_url("https://github.com/../..") is None
+        assert ri._slug_from_remote_url("https://github.com/o/r") == "o/r"
+
+    def test_publisher_rejects_traversal_owner_and_oversize(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        from src.publisher.github import GitHubPublisher, _contents_url
+
+        with pytest.raises(ValueError, match="unsafe GitHub owner"):
+            _contents_url("..", "r", "f.txt")
+
+        pub = GitHubPublisher(token="t", owner="o", repo="r")
+
+        class _Big:
+            status_code = 200
+            headers: dict[str, str] = {}
+            content = b"x" * (10 * 1024 * 1024 + 1)
+
+            def json(self) -> object:
+                return {}
+
+        with pytest.raises(Exception, match="too large"):
+            pub._check_response_size(_Big(), "GET")  # type: ignore[arg-type]
+
+    def test_win_job_rejects_bool_pid(self) -> None:
+        from src.utils.win_job import ProcessJob
+
+        job = ProcessJob()
+        assert job.assign(True) is False  # type: ignore[arg-type]
+        assert job.assign(0) is False
+        job.close()

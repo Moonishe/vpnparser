@@ -6,12 +6,22 @@ from __future__ import annotations
 
 import asyncio
 import socket
+from collections.abc import Iterator
 
 import httpx
 import pytest
 
 from src.parsers.base import Config
 from src.validators import geoip
+
+
+@pytest.fixture(autouse=True)
+def _reset_rate_limiter() -> Iterator[None]:
+    """The shared limiter persists across calls; each test needs a fresh one."""
+    geoip.reset_rate_limiter()
+    yield
+    geoip.reset_rate_limiter()
+
 
 # --- _is_private_ip --------------------------------------------------------
 
@@ -125,10 +135,18 @@ def _patch_geoip_httpx(monkeypatch, result) -> None:
     )
 
 
-def test_default_api_url_uses_free_tier_http() -> None:
-    """The free ip-api.com tier serves plain http only — https answers 403
-    for every request, which used to kill API enrichment silently."""
-    assert geoip._DEFAULT_API_URL == "http://ip-api.com/json/{ip}"
+def test_default_api_url_requires_https() -> None:
+    assert geoip._DEFAULT_API_URL == "https://ip-api.com/json/{ip}"
+
+
+def test_build_api_url_rejects_invalid_templates() -> None:
+    assert geoip._build_api_url("", "8.8.8.8") is None
+    assert geoip._build_api_url("https://geo.example/{other}", "8.8.8.8") is None
+    assert geoip._build_api_url("https://geo.example/{ip}/{ip}", "8.8.8.8") is None
+
+
+async def test_url_gate_rejects_malformed_url() -> None:
+    assert await geoip._url_is_safe_public("https://[broken", timeout=1.0) is False
 
 
 async def test_lookup_country_warns_once_on_403(monkeypatch, caplog) -> None:
@@ -151,6 +169,94 @@ async def test_lookup_country_warns_once_on_403(monkeypatch, caplog) -> None:
 async def test_lookup_country_success_uppercases(monkeypatch) -> None:
     _patch_geoip_httpx(monkeypatch, _FakeResp(200, {"countryCode": "us"}))
     assert await geoip.lookup_country("8.8.8.8") == "US"
+
+
+async def test_lookup_country_rejects_invalid_or_private_address(monkeypatch) -> None:
+    monkeypatch.setattr(
+        "src.validators.geoip._url_is_safe_public",
+        _public_yes,
+    )
+    assert await geoip.lookup_country("not-an-ip") is None
+    assert await geoip.lookup_country("10.0.0.1") is None
+
+
+async def test_lookup_country_preserves_configured_https_url(monkeypatch) -> None:
+    seen: list[tuple[str, dict[str, object]]] = []
+
+    class _Client:
+        def stream(self, method: str, url: str, **kwargs: object):
+            seen.append((url, kwargs))
+            result = _FakeResp(200, {"countryCode": "DE"})
+
+            class _Context:
+                async def __aenter__(self):
+                    return result
+
+                async def __aexit__(self, *_args: object) -> None:
+                    return None
+
+            return _Context()
+
+    monkeypatch.setattr(
+        "src.validators.geoip._url_is_safe_public",
+        _public_yes,
+    )
+    country = await geoip.lookup_country(
+        "8.8.8.8",
+        api_url="https://geo.example/{ip}",
+        client=_Client(),
+    )
+    assert country == "DE"
+    assert seen == [("https://geo.example/8.8.8.8", {"follow_redirects": False})]
+
+
+async def test_lookup_country_rejects_url_without_ip_placeholder(monkeypatch) -> None:
+    monkeypatch.setattr(
+        "src.validators.geoip._url_is_safe_public",
+        _public_yes,
+    )
+    assert await geoip.lookup_country("8.8.8.8", api_url="https://geo.example/") is None
+
+
+async def test_lookup_country_fails_closed_on_unsafe_endpoint(monkeypatch) -> None:
+    async def _unsafe(_url: str, *, timeout: float = 5.0) -> bool:
+        return False
+
+    monkeypatch.setattr("src.validators.geoip._url_is_safe_public", _unsafe)
+    assert await geoip.lookup_country("8.8.8.8") is None
+
+
+async def test_lookup_country_handles_unexpected_client_error(monkeypatch) -> None:
+    class _Client:
+        def stream(self, *_args: object, **_kwargs: object):
+            class _Context:
+                async def __aenter__(self):
+                    raise RuntimeError("unexpected")
+
+                async def __aexit__(self, *_args: object) -> None:
+                    return None
+
+            return _Context()
+
+    monkeypatch.setattr(
+        "src.validators.geoip._url_is_safe_public",
+        _public_yes,
+    )
+    assert await geoip.lookup_country("8.8.8.8", client=_Client()) is None
+
+
+async def test_country_from_response_handles_stream_error() -> None:
+    class _Response:
+        status_code = 200
+        encoding = "utf-8"
+
+        async def aiter_bytes(self, chunk_size: int = 1):
+            raise ValueError("broken stream")
+            yield b""
+
+    assert (
+        await geoip._country_from_response(_Response(), "https://geo.example") is None
+    )
 
 
 async def test_lookup_country_fail_status(monkeypatch) -> None:
@@ -289,6 +395,7 @@ async def test_resolve_to_ip_empty_sockaddr_skipped(monkeypatch) -> None:
 async def test_enrich_configs_geoip_sets_countries(monkeypatch) -> None:
     cfg_ip = Config("vless", "1.1.1.1", 443, "u")
     cfg_unresolvable = Config("vless", "bad.example", 443, "u")
+    cfg_preexisting = Config("vless", "bad2.example", 443, "u", country="DE")
 
     async def fake_resolve(host):
         return "1.1.1.1" if host == "1.1.1.1" else None
@@ -299,11 +406,15 @@ async def test_enrich_configs_geoip_sets_countries(monkeypatch) -> None:
     monkeypatch.setattr(geoip, "_resolve_to_ip", fake_resolve)
     monkeypatch.setattr(geoip, "lookup_country", fake_lookup)
 
-    result = await geoip.enrich_configs_geoip([cfg_ip, cfg_unresolvable])
+    result = await geoip.enrich_configs_geoip(
+        [cfg_ip, cfg_unresolvable, cfg_preexisting]
+    )
 
-    assert result == [cfg_ip, cfg_unresolvable]
+    assert result == [cfg_ip, cfg_unresolvable, cfg_preexisting]
     assert cfg_ip.country == "US"
     assert cfg_unresolvable.country is None
+    # Unresolvable addresses must not wipe a country set by an earlier stage.
+    assert cfg_preexisting.country == "DE"
 
 
 async def test_enrich_configs_geoip_empty_list() -> None:
@@ -593,6 +704,31 @@ async def test_ensure_geoip_database_follows_gated_redirect(
     assert gated == ["https://example/db.mmdb", "https://cdn.example/db.mmdb"]
 
 
+async def test_ensure_geoip_database_refuses_https_to_http_redirect(
+    tmp_path, monkeypatch
+) -> None:
+    """A server-controlled redirect must not downgrade TLS mid-download."""
+    import hashlib
+
+    db = tmp_path / "db.mmdb"
+    payload = b"database-bytes"
+    sha = hashlib.sha256(payload).hexdigest()
+
+    async def _gate(url: str, *, timeout: float = 5.0) -> bool:
+        return True
+
+    monkeypatch.setattr(geoip, "is_safe_public_url", _gate)
+    downgrade = _MMResp(
+        status_code=302, headers={"location": "http://cdn.example/db.mmdb"}
+    )
+    monkeypatch.setattr(geoip.httpx, "AsyncClient", lambda **_kw: _MMClient(downgrade))
+    ok = await geoip.ensure_geoip_database(
+        path=str(db), url="https://example/db.mmdb", sha256=sha
+    )
+    assert ok is None
+    assert not db.exists()
+
+
 @pytest.mark.asyncio
 async def test_geoip_sha256_pin_is_case_insensitive(tmp_path, monkeypatch) -> None:
     """A pin copied from `Get-FileHash` is UPPERCASE; a case-sensitive compare
@@ -678,6 +814,13 @@ async def test_ensure_geoip_database_rejects_unpinned_download(tmp_path) -> None
     assert not db.exists()
 
 
+async def test_ensure_geoip_database_rejects_non_string_url(tmp_path) -> None:
+    db = tmp_path / "db.mmdb"
+    ok = await geoip.ensure_geoip_database(path=str(db), url=123, sha256="00" * 32)
+    assert ok is None
+    assert not db.exists()
+
+
 async def test_ensure_geoip_database_accepts_existing_unpinned_file(tmp_path) -> None:
     db = tmp_path / "db.mmdb"
     db.write_bytes(b"data")
@@ -720,6 +863,25 @@ async def test_ensure_geoip_database_rejects_oversize(tmp_path, monkeypatch) -> 
     assert not db.exists()
 
 
+async def test_ensure_geoip_database_rejects_declared_oversize(
+    tmp_path,
+    monkeypatch,
+) -> None:
+    db = tmp_path / "db.mmdb"
+    _patch_mm_httpx(
+        monkeypatch,
+        _MMResp(
+            chunks=[b"x"],
+            headers={"Content-Length": "17"},
+        ),
+    )
+    ok = await geoip.ensure_geoip_database(
+        path=str(db), url="https://example/db.mmdb", sha256="00" * 32, max_bytes=16
+    )
+    assert ok is None
+    assert not db.exists()
+
+
 async def test_ensure_geoip_database_http_error(tmp_path, monkeypatch) -> None:
     db = tmp_path / "db.mmdb"
     _patch_mm_httpx(monkeypatch, _MMResp(status_code=404, chunks=[]))
@@ -750,7 +912,7 @@ async def test_offline_geoip_matches_api_for_unsupported_country() -> None:
     """
     api_result = await geoip._country_from_response(
         _FakeResp(200, {"countryCode": "NO"}),
-        "http://ip-api.com/json/8.8.8.8",
+        "https://ip-api.com/json/8.8.8.8",
     )
     offline_result = geoip._country_from_mmdb_record({"country": {"iso_code": "NO"}})
     assert api_result is None
@@ -812,6 +974,40 @@ async def test_enrich_configs_geoip_offline_survives_bad_reader(tmp_path) -> Non
     assert cfg.country is None
 
 
+async def test_enrich_configs_geoip_offline_survives_bad_record(
+    tmp_path, caplog
+) -> None:
+    """One exploding reader.get must not abandon the rest of the batch."""
+    caplog.set_level("WARNING")
+    first = Config("vless", "one.example", 443, "u")
+    second = Config("vless", "two.example", 443, "u")
+
+    async def fake_resolve(host):
+        return {"one.example": "93.184.216.34", "two.example": "1.1.1.1"}.get(host)
+
+    class _BoomReader:
+        def get(self, ip: str):
+            if ip == "93.184.216.34":
+                raise ValueError("corrupt record")
+            return {"country": {"iso_code": "US"}}
+
+        def close(self) -> None:
+            return None
+
+    from unittest import mock
+
+    with mock.patch.object(geoip, "_resolve_to_ip", fake_resolve):
+        await geoip.enrich_configs_geoip_offline(
+            [first, second],
+            str(tmp_path / "x.mmdb"),
+            reader_factory=lambda _path: _BoomReader(),
+        )
+
+    assert first.country is None
+    assert second.country == "US"
+    assert "GeoIP lookup failed for 93.184.216.34" in caplog.text
+
+
 class TestLookupByteCap:
     """A response larger than the byte cap is discarded, not parsed."""
 
@@ -861,14 +1057,9 @@ class TestLookupByteCap:
         assert "byte cap" in caplog.text
 
 
-class TestFreeTierHttpDefault:
-    """ip-api.com FREE tier refuses https (403): shipped defaults must be http."""
-
-    def test_module_default_is_http(self) -> None:
-        assert geoip._DEFAULT_API_URL.startswith("http://"), (
-            "ip-api.com free tier answers 403 for https; shipped default must "
-            "be http:// (see the note in config/settings.yaml)"
-        )
+class TestHttpsApiDefault:
+    def test_module_default_is_https(self) -> None:
+        assert geoip._DEFAULT_API_URL.startswith("https://")
 
     def test_403_warn_fires_once(self, monkeypatch, caplog) -> None:
         import logging as _logging
@@ -917,3 +1108,355 @@ class TestFreeTierHttpDefault:
         assert asyncio.run(geoip.lookup_country("8.8.4.4")) is None
         warnings_403 = [r for r in caplog.records if "403" in r.getMessage()]
         assert len(warnings_403) == 1
+
+
+def test_build_api_url_requires_https_and_rejects_credentials_and_bad_port() -> None:
+    assert geoip._build_api_url("http://geo.example/{ip}", "8.8.8.8") is None
+    assert geoip._build_api_url("https://user:pass@geo.example/{ip}", "8.8.8.8") is None
+    assert geoip._build_api_url("https://geo.example:99999/{ip}", "8.8.8.8") is None
+    assert geoip._build_api_url("https:///geo/{ip}", "8.8.8.8") is None
+    assert geoip._build_api_url("https://geo.example/{ip}", "8.8.8.8") == (
+        "https://geo.example/8.8.8.8"
+    )
+
+
+async def test_url_gate_cache_is_bounded(monkeypatch) -> None:
+    calls: list[str] = []
+
+    async def _gate(url: str, *, timeout: float = 5.0) -> bool:
+        calls.append(url)
+        return True
+
+    monkeypatch.setattr(geoip, "is_safe_public_url", _gate)
+    geoip.clear_gate_verdict_cache()
+    try:
+        for index in range(geoip._GATE_VERDICT_CACHE_MAX + 1):
+            assert await geoip._url_is_safe_public(
+                f"https://gate-{index}.example/{{ip}}", timeout=1.0
+            )
+    finally:
+        geoip.clear_gate_verdict_cache()
+    assert len(calls) == geoip._GATE_VERDICT_CACHE_MAX + 1
+
+
+async def test_ensure_geoip_database_rejects_unsafe_path(tmp_path) -> None:
+    path = tmp_path / ".." / "outside.mmdb"
+    assert (
+        await geoip.ensure_geoip_database(
+            path=str(path), url="https://example/db.mmdb", sha256="00" * 32
+        )
+        is None
+    )
+
+
+@pytest.mark.parametrize(
+    ("url", "max_bytes"),
+    [
+        ("https://example/db.mmdb", 0),
+        ("https://[broken", 16),
+        ("ftp://example/db.mmdb", 16),
+        ("https:///db.mmdb", 16),
+    ],
+)
+async def test_ensure_geoip_database_rejects_invalid_download_settings(
+    tmp_path, url: str, max_bytes: int
+) -> None:
+    assert (
+        await geoip.ensure_geoip_database(
+            path=str(tmp_path / "db.mmdb"),
+            url=url,
+            sha256="00" * 32,
+            max_bytes=max_bytes,
+        )
+        is None
+    )
+
+
+async def test_ensure_geoip_database_rejects_non_string_checksum(tmp_path) -> None:
+    assert (
+        await geoip.ensure_geoip_database(
+            path=str(tmp_path / "db.mmdb"),
+            url="https://example/db.mmdb",
+            sha256=123,
+        )
+        is None
+    )
+
+
+async def test_ensure_geoip_database_refuses_unsafe_initial_hop(
+    tmp_path, monkeypatch
+) -> None:
+    calls: list[str] = []
+
+    async def _unsafe(url: str, *, timeout: float = 5.0) -> bool:
+        calls.append(url)
+        return False
+
+    monkeypatch.setattr(geoip, "is_safe_public_url", _unsafe)
+    monkeypatch.setattr(
+        geoip.httpx,
+        "AsyncClient",
+        lambda **_kwargs: _MMClient(_MMResp(chunks=[b"data"])),
+    )
+    assert (
+        await geoip.ensure_geoip_database(
+            path=str(tmp_path / "db.mmdb"),
+            url="https://example/db.mmdb",
+            sha256="00" * 32,
+        )
+        is None
+    )
+    assert calls == ["https://example/db.mmdb"]
+
+
+async def test_ensure_geoip_database_rejects_redirect_without_location(
+    tmp_path, monkeypatch
+) -> None:
+    redirect = _MMResp(status_code=302)
+    redirect.is_redirect = True
+
+    async def _gate(url: str, *, timeout: float = 5.0) -> bool:
+        return True
+
+    monkeypatch.setattr(geoip, "is_safe_public_url", _gate)
+    monkeypatch.setattr(
+        geoip.httpx, "AsyncClient", lambda **_kwargs: _MMClient(redirect)
+    )
+    assert (
+        await geoip.ensure_geoip_database(
+            path=str(tmp_path / "db.mmdb"),
+            url="https://example/db.mmdb",
+            sha256="00" * 32,
+        )
+        is None
+    )
+    assert not (tmp_path / "db.mmdb").exists()
+
+
+async def test_ensure_geoip_database_stops_after_redirect_budget(
+    tmp_path, monkeypatch
+) -> None:
+    redirect = _MMResp(
+        status_code=302,
+        headers={"location": "https://cdn.example/db.mmdb"},
+    )
+    client = _MMClient(redirect)
+
+    async def _gate(url: str, *, timeout: float = 5.0) -> bool:
+        return True
+
+    monkeypatch.setattr(geoip, "is_safe_public_url", _gate)
+    monkeypatch.setattr(geoip.httpx, "AsyncClient", lambda **_kwargs: client)
+    assert (
+        await geoip.ensure_geoip_database(
+            path=str(tmp_path / "db.mmdb"),
+            url="https://example/db.mmdb",
+            sha256="00" * 32,
+        )
+        is None
+    )
+    assert client._calls == geoip._MAX_DOWNLOAD_REDIRECTS + 1
+    assert not (tmp_path / "db.mmdb").exists()
+
+
+async def test_ensure_geoip_database_stream_failure_cleans_partial_file(
+    tmp_path, monkeypatch
+) -> None:
+    class _BrokenStream(_MMResp):
+        async def aiter_bytes(self, _n: int = 1):
+            raise OSError("stream failed")
+            yield b""
+
+    monkeypatch.setattr(
+        geoip,
+        "is_safe_public_url",
+        _public_yes,
+    )
+    monkeypatch.setattr(
+        geoip.httpx,
+        "AsyncClient",
+        lambda **_kwargs: _MMClient(_BrokenStream(chunks=[b"data"])),
+    )
+    assert (
+        await geoip.ensure_geoip_database(
+            path=str(tmp_path / "db.mmdb"),
+            url="https://example/db.mmdb",
+            sha256="00" * 32,
+        )
+        is None
+    )
+    assert not (tmp_path / "db.mmdb").exists()
+    assert not (tmp_path / "db.mmdb.part").exists()
+
+
+async def test_ensure_geoip_database_uses_existing_pinned_file_without_download(
+    tmp_path, monkeypatch
+) -> None:
+    import hashlib
+
+    payload = b"already-valid"
+    digest = hashlib.sha256(payload).hexdigest()
+    db = tmp_path / "db.mmdb"
+    db.write_bytes(payload)
+
+    def _unexpected_client(**_kwargs: object) -> object:
+        raise AssertionError("download must not start")
+
+    monkeypatch.setattr(geoip.httpx, "AsyncClient", _unexpected_client)
+    assert await geoip.ensure_geoip_database(
+        path=str(db),
+        url="https://example/new.mmdb",
+        sha256=digest,
+    ) == str(db)
+    assert db.read_bytes() == payload
+
+
+def test_open_mmdb_uses_maxmind_reader(monkeypatch) -> None:
+    import maxminddb
+
+    sentinel = object()
+    monkeypatch.setattr(maxminddb, "open_database", lambda _path: sentinel)
+    assert geoip._open_mmdb("database.mmdb") is sentinel
+
+
+async def test_offline_geoip_empty_list_returns_without_opening_reader() -> None:
+    assert await geoip.enrich_configs_geoip_offline([], "unused.mmdb") == []
+
+
+async def test_offline_geoip_skips_records_without_country(monkeypatch) -> None:
+    cfg = Config("vless", "one.example", 443, "u")
+
+    async def _resolve(host: str) -> str:
+        return "93.184.216.34"
+
+    class _Reader:
+        def get(self, _ip: str) -> None:
+            return None
+
+        def close(self) -> None:
+            return None
+
+    monkeypatch.setattr(geoip, "_resolve_to_ip", _resolve)
+    await geoip.enrich_configs_geoip_offline(
+        [cfg],
+        "unused.mmdb",
+        reader_factory=lambda _path: _Reader(),
+    )
+    assert cfg.country is None
+
+
+async def test_enrich_rejects_invalid_budgets_fail_closed(monkeypatch, caplog) -> None:
+    """Junk rate/concurrency fall back to defaults instead of raising."""
+    import logging as _logging
+
+    caplog.set_level(_logging.WARNING)
+    cfg = Config("vless", "8.8.8.8", 443, "u")
+
+    async def fake_resolve(host):
+        return host
+
+    async def fake_lookup(ip, **_kwargs):
+        return None
+
+    monkeypatch.setattr(geoip, "_resolve_to_ip", fake_resolve)
+    monkeypatch.setattr(geoip, "lookup_country", fake_lookup)
+
+    async def fake_sleep(_delay: float) -> None:
+        return None
+
+    for bad_rate in ("bad", None, True, 0, -5, float("nan"), float("inf")):
+        await geoip.enrich_configs_geoip(
+            [cfg],
+            concurrency="bad",  # type: ignore[arg-type]
+            requests_per_minute=bad_rate,  # type: ignore[arg-type]
+            sleep=fake_sleep,
+        )
+    assert "Invalid GeoIP rate" in caplog.text
+    assert "Invalid GeoIP concurrency" in caplog.text
+    # The shared limiter still enforces the default budget afterwards.
+    assert geoip._rate_limiter_state["limiter"] is not None
+    assert geoip._rate_limiter_state["limiter"].interval == (
+        60.0 / geoip._DEFAULT_REQUESTS_PER_MINUTE
+    )
+
+
+async def test_offline_enrich_rejects_invalid_concurrency(monkeypatch) -> None:
+    """Offline DNS concurrency junk falls back to a single slot."""
+    cfg = Config("vless", "one.example", 443, "u")
+
+    async def _resolve(host: str) -> str:
+        return "93.184.216.34"
+
+    class _Reader:
+        def get(self, _ip: str):
+            return {"country": {"iso_code": "DE"}}
+
+        def close(self) -> None:
+            return None
+
+    monkeypatch.setattr(geoip, "_resolve_to_ip", _resolve)
+    await geoip.enrich_configs_geoip_offline(
+        [cfg],
+        "unused.mmdb",
+        concurrency="bad",  # type: ignore[arg-type]
+        reader_factory=lambda _path: _Reader(),
+    )
+    assert cfg.country == "DE"
+
+
+async def test_enrich_rejects_nonfinite_online_concurrency(monkeypatch, caplog) -> None:
+    """An infinite concurrency value must fall back instead of raising."""
+    import logging as _logging
+
+    caplog.set_level(_logging.WARNING)
+    cfg = Config("vless", "8.8.8.8", 443, "u")
+
+    async def fake_resolve(host):
+        return host
+
+    async def fake_lookup(ip, **_kwargs):
+        return None
+
+    async def fake_sleep(_delay: float) -> None:
+        return None
+
+    monkeypatch.setattr(geoip, "_resolve_to_ip", fake_resolve)
+    monkeypatch.setattr(geoip, "lookup_country", fake_lookup)
+    await geoip.enrich_configs_geoip(
+        [cfg],
+        concurrency=float("inf"),  # type: ignore[arg-type]
+        requests_per_minute=40,
+        sleep=fake_sleep,
+    )
+    assert cfg.country is None
+    assert "Invalid GeoIP concurrency" in caplog.text
+
+
+async def test_offline_enrich_rejects_nonfinite_concurrency(
+    monkeypatch, caplog
+) -> None:
+    """The offline backend has the same total-input contract as the API path."""
+    import logging as _logging
+
+    caplog.set_level(_logging.WARNING)
+    cfg = Config("vless", "one.example", 443, "u")
+
+    async def _resolve(host: str) -> str:
+        return "93.184.216.34"
+
+    class _Reader:
+        def get(self, _ip: str):
+            return {"country": {"iso_code": "DE"}}
+
+        def close(self) -> None:
+            return None
+
+    monkeypatch.setattr(geoip, "_resolve_to_ip", _resolve)
+    await geoip.enrich_configs_geoip_offline(
+        [cfg],
+        "unused.mmdb",
+        concurrency=float("inf"),  # type: ignore[arg-type]
+        reader_factory=lambda _path: _Reader(),
+    )
+    assert cfg.country == "DE"
+    assert "Invalid GeoIP concurrency" in caplog.text

@@ -2,9 +2,12 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
+import threading
 import time
 from pathlib import Path
+from typing import Any
 
 import pytest
 
@@ -72,6 +75,36 @@ class TestLoad:
         result = h.load()
         assert result == {"configs": {}, "sources": {}}
         assert h._cache == {"configs": {}, "sources": {}}
+
+    async def test_load_async_runs_file_work_off_loop(self, monkeypatch) -> None:
+        h = HealthHistory(_make_settings())
+        started = threading.Event()
+        release = threading.Event()
+
+        def blocking_load() -> dict:
+            started.set()
+            release.wait(5)
+            return {"configs": {}, "sources": {}}
+
+        monkeypatch.setattr(h, "load", blocking_load)
+        task = asyncio.create_task(h.load_async())
+        try:
+            assert await asyncio.to_thread(started.wait, 1) is True
+            await asyncio.sleep(0)
+            assert task.done() is False
+        finally:
+            release.set()
+        assert await task == {"configs": {}, "sources": {}}
+
+    async def test_load_async_returns_cached_data(self, monkeypatch) -> None:
+        h = HealthHistory(_make_settings())
+        h.load()
+
+        def fail() -> dict:
+            raise AssertionError("cache miss")
+
+        monkeypatch.setattr(h, "load", fail)
+        assert await h.load_async() == {"configs": {}, "sources": {}}
 
     def test_load_non_dict_data_coerces_to_empty(self, tmp_path: Path) -> None:
         """load() coerces non-dict JSON to empty dict before setdefault."""
@@ -438,6 +471,238 @@ class TestRecordCap:
     def test_prune_without_loaded_cache_is_noop(self) -> None:
         h = HealthHistory(_make_settings())
         assert h.prune() == 0
+
+    def test_cap_prune_tolerates_a_non_dict_configs_section(self) -> None:
+        """A hand-edited ``configs`` value must not break the cap pass."""
+        h = HealthHistory(_make_settings({"health_history_max_records": 2}))
+        h._cache = {"configs": [], "sources": {}}
+
+        assert h._prune_over_cap(now=int(time.time())) == 0
+
+
+# ---------------------------------------------------------------------------
+# save() round-trips — the cap must hold in the FILE, not just in the cache
+# ---------------------------------------------------------------------------
+
+
+def _write_history(path: Path, configs: dict, sources: dict | None = None) -> None:
+    path.write_text(
+        json.dumps(
+            {
+                "updated_at": int(time.time()),
+                "configs": configs,
+                "sources": sources or {},
+            },
+        ),
+        encoding="utf-8",
+    )
+
+
+def _read_configs(path: Path) -> dict:
+    return json.loads(path.read_text(encoding="utf-8"))["configs"]
+
+
+class TestRecordCapSurvivesDiskRoundTrips:
+    """``save()`` merges the disk copy back in, so the cap has to be enforced
+    there too.
+
+    Cap evictions used to be recorded in the same set as the age prunes, whose
+    merged copy is exempted when it looks fresh. Every evicted record therefore
+    came straight back: a cap=5 history of 10 fresh records stayed at 10
+    through every save, and the cap only ever trimmed the in-memory cache.
+    """
+
+    def _settings(self, path: Path, cap: int, **extra) -> Settings:
+        return _make_settings(
+            {
+                "health_history_file": str(path),
+                "health_history_max_records": cap,
+                **extra,
+            },
+        )
+
+    def test_save_enforces_cap_across_repeated_round_trips(
+        self, tmp_path: Path
+    ) -> None:
+        now = int(time.time())
+        f = tmp_path / "cap.json"
+        _write_history(
+            f,
+            {f"c{i}": {"last_seen": now + i, "banned_until": 0} for i in range(10)},
+        )
+
+        for round_no in range(3):
+            h = HealthHistory(self._settings(f, 5))
+            loaded = h.load()["configs"]
+            # The file is already capped after the first save: the point is
+            # that it never grows back, whatever the next run loads.
+            assert len(loaded) == (10 if round_no == 0 else 5)
+            assert h.save() is not None
+            assert len(_read_configs(f)) == 5
+
+    def test_cap_evicted_record_is_not_resurrected_from_disk(
+        self, tmp_path: Path
+    ) -> None:
+        now = int(time.time())
+        f = tmp_path / "cap.json"
+        # c0 is the least recently seen and the first eviction candidate.
+        _write_history(
+            f,
+            {
+                f"c{i}": {"last_seen": now - (10 - i) * 60, "banned_until": 0}
+                for i in range(6)
+            },
+        )
+        h = HealthHistory(self._settings(f, 5))
+        h.load()
+        h.save()
+
+        assert "c0" not in _read_configs(f)
+        assert set(_read_configs(f)) == {f"c{i}" for i in range(1, 6)}
+        # The in-memory cache adopts what the file actually holds.
+        assert set(h._cache["configs"]) == {f"c{i}" for i in range(1, 6)}
+
+    def test_repeated_saves_keep_cap_and_never_evict_a_banned_record(
+        self, tmp_path: Path
+    ) -> None:
+        now = int(time.time())
+        banned_until = now + 6 * 3600
+        f = tmp_path / "cap.json"
+        _write_history(
+            f,
+            {
+                # Oldest of all, but exempt: the ban is why it is skipped.
+                "banned": {
+                    "last_seen": now - 10 * 86400,
+                    "banned_until": banned_until,
+                },
+                **{
+                    f"c{i}": {"last_seen": now - i * 60, "banned_until": 0}
+                    for i in range(4)
+                },
+            },
+        )
+
+        for _ in range(3):
+            h = HealthHistory(self._settings(f, 3))
+            h.load()
+            h.save()
+            kept = _read_configs(f)
+            assert set(kept) == {"banned", "c0", "c1"}
+            # The ban deadline survives the save untouched.
+            assert kept["banned"]["banned_until"] == banned_until
+
+    def test_cap_is_reapplied_to_records_merged_in_from_disk(
+        self, tmp_path: Path
+    ) -> None:
+        """A concurrent run's records cannot push the file back over the cap.
+
+        The bound is a property of the file, so it is re-applied to the merged
+        result: records this instance never saw are merged in after the
+        in-memory prune already ran.
+        """
+        now = int(time.time())
+        f = tmp_path / "cap.json"
+        mine = {f"mine{i}": {"last_seen": now, "banned_until": 0} for i in range(3)}
+        _write_history(
+            f,
+            {
+                **mine,
+                "concurrent_a": {"last_seen": now - 120, "banned_until": 0},
+                "concurrent_b": {"last_seen": now - 60, "banned_until": 0},
+            },
+        )
+        h = HealthHistory(self._settings(f, 3))
+        h.load()
+        h.save()
+
+        assert set(_read_configs(f)) == {"mine0", "mine1", "mine2"}
+
+    def test_age_pruned_record_survives_a_fresher_concurrent_disk_copy(
+        self, tmp_path: Path
+    ) -> None:
+        """The stale-snapshot protection for age pruning must survive the split.
+
+        Our cache judged the record stale; a concurrent writer refreshed it, so
+        the disk copy is fresher than the retention cutoff and wins.
+        """
+        now = int(time.time())
+        f = tmp_path / "cap.json"
+        _write_history(
+            f,
+            {"refreshed": {"last_seen": now - 60, "banned_until": 0, "passes": 7}},
+        )
+        h = HealthHistory(self._settings(f, 100))
+        h.load()
+        h._cache["configs"]["refreshed"]["last_seen"] = now - 40 * 86400
+
+        assert h.save() is not None
+        kept = _read_configs(f)
+        assert kept["refreshed"]["passes"] == 7
+
+    def test_age_pruned_record_stays_gone_when_disk_copy_is_also_stale(
+        self, tmp_path: Path
+    ) -> None:
+        now = int(time.time())
+        f = tmp_path / "cap.json"
+        _write_history(
+            f,
+            {"dead": {"last_seen": now - 60 * 86400, "banned_until": 0}},
+        )
+        h = HealthHistory(self._settings(f, 100))
+        h.load()
+        h._cache["configs"]["dead"]["last_seen"] = now - 90 * 86400
+
+        assert h.save() is not None
+        assert "dead" not in _read_configs(f)
+
+
+class TestSourcePruningIsIndependentOfConfigs:
+    """The ``sources`` section is compacted even when ``configs`` is empty.
+
+    ``prune()`` returned early on an empty config map, so a history holding
+    only source records (or one whose configs were all aged out) never pruned
+    its sources at all.
+    """
+
+    def test_prune_drops_stale_sources_with_no_config_records(self) -> None:
+        now = int(time.time())
+        h = HealthHistory(_make_settings())
+        h.load()
+        h._cache["configs"] = {}
+        h._cache["sources"] = {
+            "stale": {"updated_at": now - 40 * 86400, "banned_until": 0},
+            "fresh": {"updated_at": now - 3600, "banned_until": 0},
+            "banned": {"updated_at": now - 40 * 86400, "banned_until": now + 3600},
+        }
+
+        assert h.prune(now=now) == 1
+        assert set(h._cache["sources"]) == {"fresh", "banned"}
+
+    def test_save_drops_stale_sources_from_a_config_less_history(
+        self, tmp_path: Path
+    ) -> None:
+        now = int(time.time())
+        f = tmp_path / "sources.json"
+        _write_history(
+            f,
+            {},
+            {
+                "stale": {"updated_at": now - 40 * 86400, "banned_until": 0},
+                "banned": {
+                    "updated_at": now - 40 * 86400,
+                    "banned_until": now + 3600,
+                },
+            },
+        )
+        h = HealthHistory(
+            _make_settings({"health_history_file": str(f)}),
+        )
+        h.load()
+        h.save()
+
+        sources = json.loads(f.read_text(encoding="utf-8"))["sources"]
+        assert set(sources) == {"banned"}
 
 
 # ---------------------------------------------------------------------------
@@ -925,6 +1190,41 @@ class TestConfigKey:
         )
         assert HealthHistory.config_key(a) == HealthHistory.config_key(b)
 
+    def test_key_uses_dedup_identity_including_tls_pin_and_hopping(self) -> None:
+        def _cfg(**overrides: Any) -> Config:
+            """A Hysteria2 config with a TLS pin and a hopping range.
+
+            Built from explicit keyword arguments rather than by copying
+            ``base.__dict__``: a snapshot of another instance's state depends on
+            WHEN it was taken, so the variants silently inherited whatever the
+            base had accumulated by that point — and would have picked up a
+            cached ``dedup_key`` as a constructor argument the moment dedup_key
+            stopped being recomputed per access.
+            """
+            kwargs: dict[str, Any] = {
+                "protocol": "hysteria2",
+                "address": "node.example",
+                "port": 443,
+                "uuid_or_password": "secret",
+                "security": "tls",
+                "certificate_pin": "sha256//one",
+                "hopping_port_range": "443-500",
+            }
+            kwargs.update(overrides)
+            return Config(**kwargs)
+
+        base = _cfg()
+        same = _cfg(address="NODE.EXAMPLE", remark="rotated")
+        other_pin = _cfg(certificate_pin="sha256//two")
+        other_hopping = _cfg(hopping_port_range="443-8443")
+
+        assert base.dedup_key == same.dedup_key
+        assert HealthHistory.config_key(base) == HealthHistory.config_key(same)
+        assert base.dedup_key != other_pin.dedup_key
+        assert base.dedup_key != other_hopping.dedup_key
+        assert HealthHistory.config_key(base) != HealthHistory.config_key(other_pin)
+        assert HealthHistory.config_key(base) != HealthHistory.config_key(other_hopping)
+
     def test_key_distinguishes_transport_params(self) -> None:
         base_kwargs = {
             "protocol": "vless",
@@ -1041,6 +1341,13 @@ class TestScore:
         # base 60 + latency: 10*(1 - 100/10000) = 10*0.99 = 9.9
         assert s == pytest.approx(69.9, rel=1e-3)
 
+    def test_score_ignores_non_numeric_latency(self) -> None:
+        """Junk latency must not abort scoring; it earns no bonus."""
+        h = HealthHistory(_make_settings())
+        cfg = _make_config(is_alive=True)
+        cfg.latency_ms = "fast"  # type: ignore[assignment]
+        assert h.score(cfg) == pytest.approx(60.0)
+
 
 # ---------------------------------------------------------------------------
 # load() — a broken history file must never vanish silently
@@ -1140,3 +1447,118 @@ def test_update_keeps_source_for_published_fast_track_names() -> None:
         cfg.source_name = "published-blacklist"
         history.update([cfg])
         assert history._config_record(cfg)["source"] == "github-oak"
+
+
+class TestHealthMergeAndIdentity:
+    def test_structural_key_ignores_remark_only_changes(self) -> None:
+        first = Config(
+            "vless",
+            "NODE.EXAMPLE",
+            443,
+            "secret",
+            network="ws",
+            security="tls",
+            path="/p",
+            remark="US-01",
+        )
+        second = Config(
+            "vless",
+            "node.example",
+            443,
+            "secret",
+            network="ws",
+            security="tls",
+            path="/p",
+            remark="rotated",
+        )
+        assert first.dedup_key == second.dedup_key
+        assert HealthHistory.config_key(first) == HealthHistory.config_key(second)
+
+    def test_merge_returns_payload_for_unreadable_or_non_dict_disk(
+        self, tmp_path: Path
+    ) -> None:
+        h = HealthHistory(_make_settings({"health_history_file": str(tmp_path / "h")}))
+        target = tmp_path / "history.json"
+        payload = {"configs": {"a": {"last_seen": 1}}, "sources": {}}
+        target.write_text("not-json", encoding="utf-8")
+        assert h._merged_with_disk(target, payload) is payload
+        target.write_text("[]", encoding="utf-8")
+        assert h._merged_with_disk(target, payload) is payload
+
+    def test_merge_chooses_valid_section_when_other_side_is_wrong_type(
+        self, tmp_path: Path
+    ) -> None:
+        h = HealthHistory(_make_settings({"health_history_file": str(tmp_path / "h")}))
+        target = tmp_path / "history.json"
+        target.write_text(
+            json.dumps(
+                {
+                    "updated_at": 0,
+                    "configs": {"disk": {"last_seen": 1}},
+                    "sources": [],
+                }
+            ),
+            encoding="utf-8",
+        )
+        payload = {"configs": [], "sources": {"memory": {"updated_at": 1}}}
+        merged = h._merged_with_disk(target, payload)
+        assert merged["configs"] == {"disk": {"last_seen": 1}}
+        assert merged["sources"] == {"memory": {"updated_at": 1}}
+
+    def test_merge_replaces_malformed_record_with_memory_record(
+        self, tmp_path: Path
+    ) -> None:
+        h = HealthHistory(_make_settings({"health_history_file": str(tmp_path / "h")}))
+        target = tmp_path / "history.json"
+        target.write_text(
+            json.dumps(
+                {
+                    "updated_at": 0,
+                    "configs": {"same": "bad"},
+                    "sources": {},
+                }
+            ),
+            encoding="utf-8",
+        )
+        memory_record = {"last_seen": 2}
+        merged = h._merged_with_disk(
+            target,
+            {"configs": {"same": memory_record}, "sources": {}},
+        )
+        assert merged["configs"]["same"] is memory_record
+
+    def test_fresh_concurrently_refreshed_pruned_record_survives_merge(
+        self, tmp_path: Path
+    ) -> None:
+        h = HealthHistory(_make_settings({"health_history_file": str(tmp_path / "h")}))
+        target = tmp_path / "history.json"
+        now = int(time.time())
+        target.write_text(
+            json.dumps(
+                {
+                    "updated_at": now,
+                    "configs": {"refreshed": {"last_seen": now}},
+                    "sources": {},
+                }
+            ),
+            encoding="utf-8",
+        )
+        h._pruned_keys.add("refreshed")
+        merged = h._merged_with_disk(
+            target,
+            {"configs": {"refreshed": {"last_seen": 0}}, "sources": {}},
+        )
+        assert "refreshed" in merged["configs"]
+
+    def test_first_pass_distinguishes_empty_and_history(self) -> None:
+        h = HealthHistory(_make_settings())
+        cfg = _make_config("identity.example")
+        key = h.config_key(cfg)
+        h._cache = {"configs": {key: {}}, "sources": {}}
+        assert h.is_first_pass(cfg) is True
+        h._cache["configs"][key]["recent"] = [True]
+        assert h.is_first_pass(cfg) is True
+        h._cache["configs"][key]["recent"] = [True, False]
+        assert h.is_first_pass(cfg) is False
+        h._cache["configs"][key]["recent"] = "bad"
+        assert h.is_first_pass(cfg) is True

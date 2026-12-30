@@ -14,12 +14,13 @@ import re
 import time
 from collections.abc import Iterable
 from dataclasses import dataclass
+from importlib import import_module
 from typing import Any
 from urllib.parse import SplitResult, urljoin, urlparse, urlsplit, urlunsplit
 
 import httpx
 
-from src.utils.net import redact_proxy_url, resolve_global_ips
+from src.utils.net import pinned_reuse_headers, redact_proxy_url, resolve_global_ips
 from src.validators.proxy_health import ProxyHealthHistory
 
 logger = logging.getLogger(__name__)
@@ -45,8 +46,6 @@ _MAX_REDIRECT_HOPS = 5
 DEFAULT_PROXY_SOURCES: tuple[str, ...] = (
     "https://cdn.jsdelivr.net/gh/proxifly/free-proxy-list@main/proxies/protocols/socks5/data.txt",
     "https://cdn.jsdelivr.net/gh/proxyscrape/free-proxy-list@main/proxies/protocols/socks5/data.txt",
-    "https://cdn.jsdelivr.net/gh/VPSLabCloud/VPSLab-Free-Proxy-List@main/socks5_all.txt",
-    "https://raw.githubusercontent.com/wiki/gfpcom/free-proxy-list/lists/socks5.txt",
 )
 
 _USER_AGENT = "vpn-config-parser/1.0"
@@ -135,11 +134,16 @@ class _PinnedTarget:
     guard with a public address and the socket with ``127.0.0.1`` /
     ``169.254.169.254``.  ``host_header`` and ``sni_hostname`` keep virtual
     hosting and TLS working against the original hostname, not the address.
+    ``reuse_headers`` keeps the request off a pooled connection: the rewritten
+    origin is what httpcore keys its pool on, so a hostname request would
+    otherwise be served over another host's already-verified TLS session (see
+    :func:`src.utils.net.pinned_reuse_headers`).
     """
 
     connect_urls: tuple[str, ...]
     host_header: str
     extensions: dict[str, str]
+    reuse_headers: dict[str, str]
     logical_url: str
 
 
@@ -205,7 +209,14 @@ async def _pin_public_target(url: str) -> _PinnedTarget | None:
     if parsed is None:
         return None
     parts, host = parsed
+    # ``None`` = transient resolver failure (timeout / NXDOMAIN moment): one
+    # retry is cheap insurance against losing a whole source list. ``[]`` is a
+    # terminal SSRF verdict and is never retried — the same split
+    # resolve_global_ips documents.
     addresses = await resolve_global_ips(host)
+    if addresses is None:
+        await asyncio.sleep(0.25)
+        addresses = await resolve_global_ips(host)
     if not addresses:
         return None
     userinfo = ""
@@ -233,6 +244,7 @@ async def _pin_public_target(url: str) -> _PinnedTarget | None:
         connect_urls=connect_urls,
         host_header=f"{_host_literal(host)}{port}",
         extensions={"sni_hostname": host} if parts.scheme.lower() == "https" else {},
+        reuse_headers=pinned_reuse_headers(host),
         logical_url=urlunsplit(
             (
                 parts.scheme,
@@ -291,7 +303,11 @@ async def _fetch_source(
                     )
                     return ""
                 prior_scheme = scheme
-                request_headers = {**headers, "Host": pinned.host_header}
+                request_headers = {
+                    **headers,
+                    **pinned.reuse_headers,
+                    "Host": pinned.host_header,
+                }
                 last_error: httpx.HTTPError | None = None
                 for connect_url in pinned.connect_urls:
                     try:
@@ -432,19 +448,116 @@ async def fetch_proxy_candidates(
     return proxies
 
 
+class ProxyPoolConfigError(RuntimeError):
+    """The self-check could not run at all: missing library or malformed URL.
+
+    Distinct from "this proxy is dead" on purpose. A ``return False`` for an
+    ``ImportError`` or a bad SOCKS URL looks exactly like a dead proxy to
+    :func:`validate_proxy_candidates`, which records a health failure for it —
+    so one unparseable operator-supplied URL, or a broken install, walked every
+    candidate straight into a ban while the pool reported an ordinary
+    "0/N passed". The caller must treat this as a configuration problem: log it,
+    say so, and record no health verdict.
+    """
+
+
+def proxy_url_is_usable(proxy_url: str) -> bool:
+    """Whether ``proxy_url`` can be turned into a dial target at all.
+
+    The same rule :class:`ProxyPoolConfigError` draws, applied without dialing
+    anything: if ``python-socks`` cannot parse the URL here, it cannot dial
+    through it later either. That matters because the later dials (``tcp_check``,
+    ``tls_check``, ``xray_probe``) catch the parse failure as an ordinary socket
+    error and answer "this config is dead" — a broken URL and a dead server are
+    indistinguishable there. The pool is the one place that can still tell them
+    apart, so an unusable entry has to leave the pool instead of being handed
+    probe traffic.
+
+    The verdict is parsed with ``parse_proxy_url`` — the very parser
+    ``Proxy.from_url`` runs — rather than by building the ``Proxy`` object: that
+    constructor calls ``asyncio.get_event_loop()``, so asking it for a verdict
+    raised ``RuntimeError`` outside a running loop instead of returning one.
+    """
+    if not proxy_url:
+        return False
+    try:
+        from python_socks import parse_proxy_url
+
+        # The dial path imports this module to open the tunnel and reports its
+        # absence as a configuration fault, so a URL is usable only while the
+        # very module the dial needs stays importable.
+        import_module("python_socks.async_.asyncio")
+    except ImportError:
+        return False
+    try:
+        parsed = parse_proxy_url(proxy_url)
+    except (ValueError, TypeError):
+        # Exactly the fault _proxy_connects_to classifies as a configuration
+        # problem: python-socks raises a plain ValueError for an empty host, an
+        # invalid scheme, or a non-numeric port.
+        return False
+    # python-socks accepts both, but nothing downstream can use them. Xray's
+    # dial-proxy outbound only understands socks/socks5/http, and a port 0
+    # emits a dial target no listener owns; the pre-check let such URLs into
+    # the pool and every probe through them read as "server dead".
+    # ``parse_proxy_url`` returns ``(ProxyType, host, port, user, password)``.
+    if not isinstance(parsed, tuple) or len(parsed) < 3:
+        return True
+    proxy_type, _host, port = parsed[0], parsed[1], parsed[2]
+    scheme_name = getattr(proxy_type, "name", "").lower()
+    # SOCKS4 belongs here: python-socks dials it, and the TCP/TLS stages go
+    # through python-socks, so refusing it dropped a proxy those stages had
+    # been using successfully. The Xray stage cannot express SOCKS4 — that is
+    # handled there, per entry, as a malformed dial proxy it skips.
+    if scheme_name not in {"socks5", "socks", "socks4", "http"}:
+        return False
+    return 1 <= int(port) <= 65535
+
+
 async def _proxy_connects_to(
     proxy_url: str,
     host: str,
     port: int,
     timeout: float,
 ) -> bool:
-    """One SOCKS5 connect attempt; a failure just means "this target"."""
+    """One SOCKS5 connect attempt; a failure just means "this target".
+
+    Raises:
+        ProxyPoolConfigError: The check cannot be performed at all —
+            ``python-socks`` is not importable, or ``proxy_url`` is not a
+            parseable SOCKS URL. Those are operator/library faults, not
+            verdicts about the proxy, so they are never answered with ``False``.
+    """
     try:
         from python_socks.async_.asyncio import Proxy
-
+    except ImportError as exc:
+        # The probe library is a hard dependency; without it NOTHING in the
+        # pool can be verified. Swallowing it produced an empty pool that read
+        # as "all proxies dead" — and, before the health-history ban, as a
+        # plausible reason to distrust every config.
+        msg = "the SOCKS5 probe library (python-socks) is not importable"
+        raise ProxyPoolConfigError(msg) from exc
+    try:
         proxy = Proxy.from_url(proxy_url)
+    except (ValueError, TypeError) as exc:
+        # Malformed URL: an empty host, a non-numeric port, a wrong scheme.
+        # A dead proxy cannot produce this, and the pool health history must
+        # not ban anything for it.
+        msg = f"{redact_proxy_url(proxy_url)} is not a parseable SOCKS5 URL: {exc}"
+        raise ProxyPoolConfigError(msg) from exc
+    try:
         sock = await proxy.connect(dest_host=host, dest_port=port, timeout=timeout)
-    except Exception:
+    except Exception as exc:
+        # The ordinary dead-proxy outcome. Debug, not warning: it is the
+        # expected majority during a sweep and stays one line per candidate in
+        # the health history.
+        logger.debug(
+            "Proxy %s cannot reach %s:%d: %s",
+            redact_proxy_url(proxy_url),
+            host,
+            port,
+            type(exc).__name__,
+        )
         return False
 
     with contextlib.suppress(Exception):
@@ -465,11 +578,20 @@ async def proxy_connects(
     Targets are tried in order until one connects: a network that filters
     GitHub but not Google would otherwise reject every living proxy during
     the self-check and leave the pool empty.
+
+    Raises:
+        ProxyPoolConfigError: The self-check itself cannot run (missing probe
+            library, unparseable proxy URL). The failure does not depend on the
+            target, so it is raised instead of retried against the next one.
     """
     targets: list[tuple[str, int]] = [(probe_host, probe_port)]
     targets.extend(extra_probe_targets or [])
+    deadline = time.monotonic() + max(0.0, float(timeout))
     for index, (host, port) in enumerate(targets):
-        if await _proxy_connects_to(proxy_url, host, port, timeout):
+        remaining = max(0.0, deadline - time.monotonic())
+        if remaining == 0:
+            break
+        if await _proxy_connects_to(proxy_url, host, port, remaining):
             if index:
                 # A proxy that only reaches Google will pass the pool
                 # self-check and then fail every GitHub-targeted L3 probe;
@@ -524,6 +646,11 @@ async def validate_proxy_candidates(
 
     Records latency and success/failure in ``history`` when provided, and
     prefers proxies with a good recent track record.
+
+    A candidate the check cannot even attempt (unparseable URL, missing probe
+    library) is NOT recorded as a health failure: it is a configuration fault,
+    and banning the proxy for it would empty the pool for a reason no health
+    signal can describe. Those candidates are logged and counted separately.
     """
     if not proxies or max_proxies <= 0:
         return []
@@ -532,6 +659,10 @@ async def validate_proxy_candidates(
     alive: list[str] = []
     alive_lock = asyncio.Lock()
     done_event = asyncio.Event()
+    # Keyed by message so a library-level fault (one per candidate) is logged
+    # once instead of once per proxy.
+    config_errors: set[str] = set()
+    config_error_urls: set[str] = set()
 
     async def _check(proxy_url: str) -> None:
         if done_event.is_set():
@@ -540,13 +671,24 @@ async def validate_proxy_candidates(
             if done_event.is_set():
                 return
             start = time.monotonic()
-            ok = await proxy_connects(
-                proxy_url,
-                probe_host=probe_host,
-                probe_port=probe_port,
-                timeout=timeout,
-                extra_probe_targets=extra_probe_targets,
-            )
+            try:
+                ok = await proxy_connects(
+                    proxy_url,
+                    probe_host=probe_host,
+                    probe_port=probe_port,
+                    timeout=timeout,
+                    extra_probe_targets=extra_probe_targets,
+                )
+            except ProxyPoolConfigError as exc:
+                config_error_urls.add(proxy_url)
+                if str(exc) not in config_errors:
+                    config_errors.add(str(exc))
+                    logger.error(
+                        "Proxy pool self-check skipped: %s — not counted as a "
+                        "health failure.",
+                        exc,
+                    )
+                return
             latency_ms = (time.monotonic() - start) * 1000.0 if ok else None
             if history is not None:
                 history.record(proxy_url, ok, latency_ms)
@@ -589,7 +731,7 @@ async def validate_proxy_candidates(
         done_task.cancel()
 
     try:
-        await gather_task
+        results = await gather_task
     except asyncio.CancelledError:
         for task in tasks:
             if not task.done():
@@ -597,9 +739,29 @@ async def validate_proxy_candidates(
         with contextlib.suppress(asyncio.CancelledError):
             await gather_task
         raise
+    # gather(..., return_exceptions=True) reports faults as VALUES. Dropping
+    # them silently let a candidate disappear from the pool with no log and no
+    # health verdict; surface unexpected exceptions like xray_probe does.
+    unexpected = [item for item in results if isinstance(item, BaseException)]
+    if unexpected:
+        logger.warning(
+            "Proxy pool self-check: %d of %d candidate(s) raised an unexpected "
+            "error and carry no health verdict: %s",
+            len(unexpected),
+            len(proxies),
+            ", ".join(f"{type(item).__name__}: {item}" for item in unexpected[:3]),
+        )
     # Reap the watcher: cancel() only requests cancellation.
     with contextlib.suppress(asyncio.CancelledError):
         await done_task
+    if config_error_urls:
+        logger.error(
+            "Proxy pool self-check could not attempt %d of %d candidate(s) "
+            "(configuration/library error, see above); they carry no health "
+            "verdict and are not banned.",
+            len(config_error_urls),
+            len(proxies),
+        )
     return alive[:max_proxies]
 
 
@@ -610,6 +772,7 @@ async def load_proxy_pool(
     max_candidates: int = 200,
     max_candidates_per_source: int | None = None,
     max_proxies: int = 20,
+    min_proxies: int = 0,
     validate: bool = True,
     validation_timeout: float = 5.0,
     validation_concurrency: int = 50,
@@ -618,7 +781,13 @@ async def load_proxy_pool(
     history: ProxyHealthHistory | None = None,
     extra_probe_targets: list[tuple[str, int]] | None = None,
 ) -> list[str]:
-    """Load a SOCKS5 proxy pool from GitHub-hosted text lists."""
+    """Load a SOCKS5 proxy pool from GitHub-hosted text lists.
+
+    When ``min_proxies`` > 0 and the ranked pool falls below that floor, the
+    validated-but-dropped proxies (banned/slow by health history) are
+    re-appended after the ranked ones — a working pool short of the floor
+    still beats an empty one. Cap remains ``max_proxies``.
+    """
     candidates = await fetch_proxy_candidates(
         sources,
         timeout=fetch_timeout,
@@ -655,7 +824,7 @@ async def load_proxy_pool(
         logger.info("Proxy pool: using %d unvalidated proxies.", len(pool))
         return pool
 
-    pool = await validate_proxy_candidates(
+    validated = await validate_proxy_candidates(
         candidates,
         max_proxies=max_proxies,
         timeout=validation_timeout,
@@ -665,8 +834,24 @@ async def load_proxy_pool(
         history=history,
         extra_probe_targets=extra_probe_targets,
     )
+    pool = validated
     if history is not None:
-        pool = history.rank(pool)
+        ranked = history.rank(validated)
+        if min_proxies > 0 and len(ranked) < min_proxies:
+            # Ranking drops banned/slow proxies *after* they passed the
+            # self-check; without re-appending them the pool returned fewer
+            # than the configured floor even though working proxies existed.
+            seen = set(ranked)
+            pool = [*ranked, *(p for p in validated if p not in seen)]
+            if len(ranked) < len(pool):
+                logger.info(
+                    "Proxy pool: re-appended %d validated proxy/proxies "
+                    "dropped by ranking to meet min_proxies=%d.",
+                    len(pool) - len(ranked),
+                    min_proxies,
+                )
+        else:
+            pool = ranked
     logger.info(
         "Proxy pool: %d/%d candidates passed self-check.",
         len(pool),

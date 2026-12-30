@@ -11,6 +11,7 @@ from __future__ import annotations
 import asyncio
 import socket
 import threading
+import time
 
 import pytest
 
@@ -43,6 +44,11 @@ def _patch_resolver(
     monkeypatch.setattr(address_guard, "resolve_host_addresses", _resolve)
 
 
+async def _no_dns_boom(*_args: object, **_kwargs: object) -> None:
+    """Resolver stand-in that fails the test if it is ever consulted."""
+    raise AssertionError("no DNS query was expected here")
+
+
 def test_redact_proxy_url_masks_credentials() -> None:
     from src.utils.net import redact_proxy_url
 
@@ -52,6 +58,35 @@ def test_redact_proxy_url_masks_credentials() -> None:
     # No credentials pass through unchanged.
     assert redact_proxy_url("socks5://host:1080") == "socks5://host:1080"
     assert redact_proxy_url("") == ""
+
+
+def test_redact_proxy_url_masks_a_credential_with_whitespace() -> None:
+    """A password copied from a panel can hold a space; it was logged in full.
+
+    Both userinfo patterns stop at whitespace, so
+    ``socks5://user:pa ss@host:1080`` came out untouched.
+    """
+    from src.utils.net import redact_proxy_url
+
+    assert redact_proxy_url("socks5://user:pa ss@host:1080") == (
+        "socks5://***@host:1080"
+    )
+    assert redact_proxy_url("http://u:pa ss@host:8080") == "http://***@host:8080"
+    # A password that itself contains '@' is masked to the LAST '@', not the
+    # first one — the earlier patterns left the tail exposed.
+    assert redact_proxy_url("socks5://u:p@ss w@host:1080") == "socks5://***@host:1080"
+
+
+def test_redact_proxy_url_keeps_hosts_and_diagnostics_intact() -> None:
+    """The wider pattern must not eat a host or hide why a dial failed."""
+    from src.utils.net import redact_proxy_url
+
+    for url in (
+        "https://cdn.jsdelivr.net/gh/a/b@main/f.txt",
+        "https://raw.githubusercontent.com/o/r@v1/x.txt",
+        "socks5://host:1080 refused; user@example.com",
+    ):
+        assert redact_proxy_url(url) == url
 
 
 def test_redact_proxy_url_masks_secret_query_values() -> None:
@@ -106,9 +141,27 @@ def test_redact_proxy_url_masks_glued_secret_suffixes() -> None:
 def test_redact_proxy_url_leaves_lookalike_words_visible() -> None:
     from src.utils.net import redact_proxy_url
 
-    for name in ("monkey", "keyboard", "passport", "signal", "passphrase"):
+    for name in ("monkey", "keyboard", "passport", "signal"):
         url = f"https://h/p?{name}=value"
         assert redact_proxy_url(url) == url, name
+
+
+def test_redact_proxy_url_masks_passphrase_query_values() -> None:
+    from src.utils.net import redact_proxy_url
+
+    passphrase = "phrase-secret-9x7"
+    ssh_passphrase = "ssh-secret-4m2"
+    passphrase_url = redact_proxy_url(
+        f"https://host.example/p?passphrase={passphrase}&x=1"
+    )
+    ssh_url = redact_proxy_url(
+        f"https://host.example/p?ssh_passphrase={ssh_passphrase}"
+    )
+
+    assert passphrase_url == "https://host.example/p?passphrase=***&x=1"
+    assert ssh_url == "https://host.example/p?ssh_passphrase=***"
+    assert passphrase not in passphrase_url
+    assert ssh_passphrase not in ssh_url
 
 
 def test_redact_proxy_url_keeps_version_pins_in_web_paths() -> None:
@@ -222,10 +275,73 @@ def test_is_blocked_literal_accepts_public_literals(host: str) -> None:
     assert is_blocked_literal(host) is False
 
 
-@pytest.mark.parametrize("host", ["example.com", "vpn-01.example.net", "", None])
+@pytest.mark.parametrize(
+    "host",
+    ["example.com", "vpn-01.example.net", "real-server.com", "", None],
+)
 def test_is_blocked_literal_ignores_non_literals(host: str | None) -> None:
-    # Hostnames need DNS and are judged by filter_public_configs instead.
+    # Hostnames need DNS and are judged by classify_host /
+    # filter_public_configs instead; this predicate stays literal-only.
     assert is_blocked_literal(host) is False
+
+
+@pytest.mark.parametrize(
+    "host",
+    [
+        "localhost",
+        "LOCALHOST.",
+        "ip6-localhost",
+        "ip6-loopback",
+        "node.localhost",
+    ],
+)
+def test_classify_host_refuses_loopback_names_without_dns(
+    monkeypatch: pytest.MonkeyPatch,
+    host: str,
+) -> None:
+    """A name that can only answer loopback is decidable without a lookup.
+
+    Under ``check_hostnames: false`` an IP-literal-only guard was the only
+    check left, so ``localhost`` reached a real connect: the OS resolved it to
+    127.0.0.1 and the pipeline dialed the runner's own loopback. Deciding the
+    name here also keeps the query out of the resolver.
+    """
+    monkeypatch.setattr(address_guard, "resolve_host_addresses", _no_dns_boom)
+    assert asyncio.run(classify_host(host)) == "blocked"
+
+
+@pytest.mark.asyncio
+async def test_classify_host_documentation_names_still_need_dns(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Documentation names are NOT refused by the connect guard.
+
+    ``example.com`` resolves to a public address, and the probe URLs are
+    operator-supplied, so the guard must not refuse them by name — a template
+    config carrying one is the garbage filter's business, not a connect-safety
+    verdict.
+    """
+    _patch_resolver(monkeypatch, answers={"example.com": ["93.184.216.34"]})
+    assert await classify_host("example.com") == "public"
+
+
+async def test_filter_public_configs_drops_reserved_name_without_dns(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The no-hostname-check path still refuses a name it can judge itself."""
+    monkeypatch.setattr(
+        address_guard,
+        "resolve_host_addresses",
+        _no_dns_boom,
+    )
+    assert (
+        await filter_public_configs(
+            [_cfg("localhost")],
+            stage="test",
+            check_hostnames=False,
+        )
+        == []
+    )
 
 
 @pytest.mark.parametrize(
@@ -523,6 +639,77 @@ async def test_lookup_waits_for_a_thread_instead_of_inventing_a_verdict(
     finally:
         release.set()
         await _drain_lookup_threads()
+
+
+async def test_lookup_timeout_includes_slot_acquisition(monkeypatch) -> None:
+    slots = net._LookupSlots(1)
+    monkeypatch.setattr(net, "_lookup_slots", slots)
+    assert slots.acquire() is True
+    try:
+        result = await net.resolve_host_addresses("queued.example", timeout=0.02)
+    finally:
+        slots.release()
+    assert result is None
+
+
+async def test_lookup_that_expires_after_taking_a_slot_releases_it(monkeypatch) -> None:
+    """A deadline that expires *after* a slot was granted must give it back.
+
+    ``_lookup_slots`` is a process-wide budget of resolver threads, and a slot
+    is only given back by the thread it was handed to.  A lookup that had
+    already acquired one and then found its budget gone raised ``TimeoutError``
+    without releasing, so every such lookup burned a slot for the rest of the
+    run: once ``_MAX_LOOKUP_THREADS`` of them had timed out, later lookups
+    waited for a slot that could never arrive and reported "did not resolve" —
+    the one verdict the SSRF guard has to keep separate from a real answer.
+    """
+    slots = net._LookupSlots(1)
+    monkeypatch.setattr(net, "_lookup_slots", slots)
+    monkeypatch.setattr(
+        socket,
+        "getaddrinfo",
+        lambda *_args, **_kwargs: [
+            (socket.AF_INET, socket.SOCK_STREAM, 6, "", ("93.184.216.34", 0))
+        ],
+    )
+    started: list[str] = []
+    real_start = net._start_lookup
+
+    def _record(host: str):
+        started.append(host)
+        return real_start(host)
+
+    monkeypatch.setattr(net, "_start_lookup", _record)
+    grant = slots.acquire
+
+    def _slow_acquire() -> bool:
+        # Acquisition is synchronous, so blocking here is what makes the
+        # deadline provably expire between the grant and the hand-off — the
+        # window the release belongs to.  No real DNS is involved.
+        time.sleep(0.05)
+        return grant()
+
+    monkeypatch.setattr(slots, "acquire", _slow_acquire)
+
+    assert await net.resolve_host_addresses("late.example", timeout=0.01) is None
+    assert started == [], "the deadline must be checked before a thread starts"
+    assert net.active_lookup_count() == 0, "the acquired slot leaked"
+    # Budget intact: the next lookup is handed the slot instead of queueing
+    # for a thread that can no longer be created.
+    assert await net.resolve_host_addresses("good.example", timeout=5.0) == [
+        "93.184.216.34"
+    ]
+    assert started == ["good.example"]
+    await _drain_lookup_threads()
+    assert net.active_lookup_count() == 0
+
+
+async def test_zero_lookup_timeout_does_not_start_resolver(monkeypatch) -> None:
+    def fail(_host: str) -> None:
+        raise AssertionError("resolver must not start")
+
+    monkeypatch.setattr(net, "_start_lookup", fail)
+    assert await net.resolve_host_addresses("example.test", timeout=0) is None
 
 
 def test_a_cancelled_lookup_never_reaches_the_resolver(monkeypatch) -> None:
@@ -1012,3 +1199,13 @@ def test_verdict_cache_sweeps_expired_entries_when_large() -> None:
         )
     finally:
         address_guard.clear_verdict_cache()
+
+
+async def test_filter_public_configs_skips_none_without_crashing(monkeypatch) -> None:
+    """A stray None is dropped fail-closed instead of aborting the stage."""
+    _patch_resolver(monkeypatch, answers={"good.example": ["93.184.216.34"]})
+    kept = await filter_public_configs(
+        [None, _cfg("good.example")],  # type: ignore[list-item]
+        stage="test",
+    )
+    assert [c.address for c in kept] == ["good.example"]

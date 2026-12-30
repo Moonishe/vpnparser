@@ -331,30 +331,33 @@ class TestDedupFilterRun:
 
 
 class TestDedupOnly:
-    """Cover lines 141-152 (all branches)."""
+    """Fail-closed dedup: an unusable dedup drops every config."""
 
     def test_dedup_import_error(
         self,
         monkeypatch: pytest.MonkeyPatch,
     ) -> None:
-        """ImportError for deduplicate skips dedup. (lines 145-147)"""
+        """ImportError for deduplicate drops the whole list (fail closed).
+
+        Returning the input published the same endpoint twice — the exact
+        failure dedup exists to prevent — plus a doubled spend of the
+        per-country quota on one server.
+        """
         import src.aggregator.merger as merger_mod
 
         monkeypatch.delattr(merger_mod, "deduplicate", raising=False)
 
         configs = [
             _make_config("a.com", 443),
-            _make_config("a.com", 443),  # duplicate (kept because import fails)
+            _make_config("a.com", 443),  # duplicate
         ]
-        result = DedupFilter.dedup_only(configs)
-        # dedup skipped -> all configs returned as-is
-        assert len(result) == 2
+        assert DedupFilter.dedup_only(configs) == []
 
     def test_dedup_exception(
         self,
         monkeypatch: pytest.MonkeyPatch,
     ) -> None:
-        """deduplicate raises Exception -> passthrough. (lines 150-152)"""
+        """deduplicate raises -> nothing is published from that list."""
         import src.aggregator.merger as merger_mod
 
         def _raise(*args: object, **kwargs: object) -> list:
@@ -366,8 +369,7 @@ class TestDedupOnly:
             _make_config("a.com", 443),
             _make_config("b.com", 444),
         ]
-        result = DedupFilter.dedup_only(configs)
-        assert len(result) == 2
+        assert DedupFilter.dedup_only(configs) == []
 
     def test_dedup_happy_path(self) -> None:
         """Normal dedup removes duplicates."""
@@ -408,7 +410,7 @@ class TestPreprocessFilterRun:
 
 
 class TestPreprocess:
-    """Cover lines 211-235 (all branches)."""
+    """Cover every branch of PreprocessFilter.preprocess."""
 
     def test_empty_configs(self) -> None:
         """Empty input returns []. (line 213-214)"""
@@ -443,7 +445,7 @@ class TestPreprocess:
         assert len(result) <= 2  # sampled then filtered
 
     def test_full_pipeline(self) -> None:
-        """Full preprocess pipeline: garbage -> sample -> dedup -> country filter."""
+        """Full preprocess pipeline: garbage -> country -> dedup -> sample."""
         pf = PreprocessFilter(
             _make_context(
                 {

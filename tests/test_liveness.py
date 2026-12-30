@@ -5,7 +5,8 @@ from __future__ import annotations
 import asyncio
 import logging
 import time
-from unittest.mock import MagicMock
+from types import SimpleNamespace
+from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 
@@ -14,6 +15,9 @@ from src.scheduler.context import PipelineContext, PipelineState
 from src.scheduler.health_history import HealthHistory
 from src.scheduler.settings import Settings
 from src.scheduler.stages.liveness import LivenessValidator
+from src.scheduler.stages.liveness_pool import PoolPrecheck
+from src.scheduler.stages.liveness_stages import _ProbeLog
+from src.validators.proxy_pool import ProxyPoolConfigError
 
 # ---------------------------------------------------------------------------
 # Helpers
@@ -62,6 +66,24 @@ def _make_liveness(
 
 async def _empty_proxy_list() -> list[str]:
     return []
+
+
+def _patch_pool_selfcheck(monkeypatch) -> list[str]:
+    """Keep the per-list proxy-pool self-check off the network.
+
+    Returns the proxies the self-check dialed, so a test can prove the pool
+    path really ran: with ``proxy_pool`` in the wrong settings section the
+    self-check is skipped entirely and the required-pool guards these tests
+    exercise would stay unverified.
+    """
+    probed: list[str] = []
+
+    async def _connects(proxy_url: str, **_kwargs: object) -> bool:
+        probed.append(proxy_url)
+        return True
+
+    monkeypatch.setattr("src.validators.proxy_pool.proxy_connects", _connects)
+    return probed
 
 
 async def _mock_validate_tcp_returns(configs_to_return: list[Config] | None = None):
@@ -498,6 +520,19 @@ class TestSearchValidatorProxyPool:
 class TestXrayPoolRefill:
     """A depleted probe pool is rebuilt from fresh sources before Xray."""
 
+    # proxy_pool belongs under validator: the runtime reads
+    # validator.proxy_pool, so a top-level block configured nothing at all and
+    # the required-pool guards these tests are about never ran.
+    _SETTINGS = {
+        "validator": {
+            "xray_enabled": True,
+            "xray_executable": "/usr/bin/xray",
+            "xray_probe_via_proxies": True,
+            "xray_proxy_probe_count": 8,
+            "proxy_pool": {"enabled": True, "required": True, "min_proxies": 1},
+        },
+    }
+
     async def test_refill_when_fewer_than_half_alive(self, monkeypatch) -> None:
         """Recheck leaving <probe_count/2 alive triggers a pool rebuild."""
         calls: list[str] = []
@@ -510,23 +545,13 @@ class TestXrayPoolRefill:
             # Only 2 of 8 rechecked proxies survive (< half of probe_count=8).
             return proxies[:2]
 
-        lv = _make_liveness(
-            {
-                "validator": {
-                    "xray_enabled": True,
-                    "xray_executable": "/usr/bin/xray",
-                    "xray_probe_via_proxies": True,
-                    "xray_proxy_probe_count": 8,
-                },
-                "proxy_pool": {"enabled": True, "required": True},
-            },
-            proxy_url_getter=_pool,
-        )
+        lv = _make_liveness(self._SETTINGS, proxy_url_getter=_pool)
         lv._validator_proxy_urls_cache = [f"socks5://stale{i}:1080" for i in range(8)]
         monkeypatch.setattr(
             "src.validators.proxy_pool.validate_proxy_candidates",
             _fake_revalidate,
         )
+        probed = _patch_pool_selfcheck(monkeypatch)
 
         async def mock_xray(configs, **kwargs):
             # The stage must probe through the REFILLED pool slice.
@@ -541,7 +566,7 @@ class TestXrayPoolRefill:
         )
         monkeypatch.setattr(
             "src.validators.xray_probe.is_xray_supported",
-            lambda cfg: True,
+            lambda cfg, **_kwargs: True,
         )
         monkeypatch.setattr(
             "src.validators.xray_probe.validate_configs_xray",
@@ -560,6 +585,8 @@ class TestXrayPoolRefill:
         stats = lv.context.liveness_stats["lists"]["blacklist"]
         assert stats["xray_pool_refilled"] == 8
         assert lv._pool_refetch_used is True
+        # The pool really was on: its self-check dialed the resolved URLs.
+        assert probed == [f"socks5://fresh{i}:1080" for i in range(8)]
 
     async def test_no_refill_when_pool_healthy(self, monkeypatch) -> None:
         """A recheck keeping >= half the probes never triggers a rebuild."""
@@ -573,23 +600,13 @@ class TestXrayPoolRefill:
             # 8 of 8 alive — healthy, no refill needed.
             return proxies[:8]
 
-        lv = _make_liveness(
-            {
-                "validator": {
-                    "xray_enabled": True,
-                    "xray_executable": "/usr/bin/xray",
-                    "xray_probe_via_proxies": True,
-                    "xray_proxy_probe_count": 8,
-                },
-                "proxy_pool": {"enabled": True, "required": True},
-            },
-            proxy_url_getter=_pool,
-        )
+        lv = _make_liveness(self._SETTINGS, proxy_url_getter=_pool)
         lv._validator_proxy_urls_cache = [f"socks5://p{i}:1080" for i in range(8)]
         monkeypatch.setattr(
             "src.validators.proxy_pool.validate_proxy_candidates",
             _fake_revalidate,
         )
+        probed = _patch_pool_selfcheck(monkeypatch)
 
         async def mock_xray(configs, **kwargs):
             return []
@@ -600,7 +617,7 @@ class TestXrayPoolRefill:
         )
         monkeypatch.setattr(
             "src.validators.xray_probe.is_xray_supported",
-            lambda cfg: True,
+            lambda cfg, **_kwargs: True,
         )
         monkeypatch.setattr(
             "src.validators.xray_probe.validate_configs_xray",
@@ -620,6 +637,7 @@ class TestXrayPoolRefill:
             "xray_pool_refilled"
             not in (lv.context.liveness_stats["lists"]["blacklist"])
         )
+        assert probed == [f"socks5://p{i}:1080" for i in range(8)]
 
 
 class TestValidatorProxyUrls:
@@ -648,6 +666,9 @@ class TestValidatorProxyUrls:
 
     async def test_pool_import_error_logs_warning(self, monkeypatch, caplog) -> None:
         """ImportError during pool load is caught and logged."""
+        # conftest drops an ambient VALIDATOR_PROXY for every test; repeated
+        # here so the reason this test needs an empty proxy_url is visible.
+        monkeypatch.delenv("VALIDATOR_PROXY", raising=False)
         lv = _make_liveness(
             {
                 "validator": {
@@ -667,6 +688,9 @@ class TestValidatorProxyUrls:
 
     async def test_pool_search_error_logs_warning(self, monkeypatch, caplog) -> None:
         """Exception from _search_validator_proxy_pool is caught."""
+        # Same isolation as test_pool_import_error_logs_warning: without it the
+        # result depends on whether the developer's shell exports a proxy.
+        monkeypatch.delenv("VALIDATOR_PROXY", raising=False)
         lv = _make_liveness(
             {
                 "validator": {
@@ -1403,7 +1427,7 @@ class TestValidateConfigsXray:
         )
         monkeypatch.setattr(
             "src.validators.xray_probe.is_xray_supported",
-            lambda cfg: False,
+            lambda cfg, **_kwargs: False,
         )
 
         configs = [_make_config("a.com")]
@@ -1438,7 +1462,7 @@ class TestValidateConfigsXray:
         )
         monkeypatch.setattr(
             "src.validators.xray_probe.is_xray_supported",
-            lambda cfg: False,
+            lambda cfg, **_kwargs: False,
         )
 
         configs = [_make_config("a.com")]
@@ -1475,7 +1499,7 @@ class TestValidateConfigsXray:
         )
         monkeypatch.setattr(
             "src.validators.xray_probe.is_xray_supported",
-            lambda cfg: True,
+            lambda cfg, **_kwargs: True,
         )
 
         async def mock_xray(configs, **kwargs):
@@ -1522,7 +1546,7 @@ class TestValidateConfigsXray:
         )
         monkeypatch.setattr(
             "src.validators.xray_probe.is_xray_supported",
-            lambda cfg: True,
+            lambda cfg, **_kwargs: True,
         )
 
         async def mock_xray(configs, **kwargs):
@@ -1570,7 +1594,7 @@ class TestValidateConfigsXray:
         )
         monkeypatch.setattr(
             "src.validators.xray_probe.is_xray_supported",
-            lambda cfg: True,
+            lambda cfg, **_kwargs: True,
         )
 
         async def mock_xray(configs, **kwargs):
@@ -1632,7 +1656,7 @@ class TestValidateConfigsXray:
         )
         monkeypatch.setattr(
             "src.validators.xray_probe.is_xray_supported",
-            lambda cfg: True,
+            lambda cfg, **_kwargs: True,
         )
 
         async def mock_xray(configs, **kwargs):
@@ -1692,7 +1716,7 @@ class TestValidateConfigsXray:
         )
         monkeypatch.setattr(
             "src.validators.xray_probe.is_xray_supported",
-            lambda cfg: True,
+            lambda cfg, **_kwargs: True,
         )
         monkeypatch.setattr(
             "src.validators.xray_probe.validate_configs_xray",
@@ -1758,7 +1782,7 @@ class TestValidateConfigsXray:
         )
         monkeypatch.setattr(
             "src.validators.xray_probe.is_xray_supported",
-            lambda cfg: True,
+            lambda cfg, **_kwargs: True,
         )
         monkeypatch.setattr(
             "src.validators.xray_probe.validate_configs_xray",
@@ -1814,7 +1838,7 @@ class TestValidateConfigsXray:
         )
         monkeypatch.setattr(
             "src.validators.xray_probe.is_xray_supported",
-            lambda cfg: True,
+            lambda cfg, **_kwargs: True,
         )
         monkeypatch.setattr(
             "src.validators.xray_probe.validate_configs_xray",
@@ -1828,6 +1852,80 @@ class TestValidateConfigsXray:
             xray_enabled=True,
         )
         assert captured["probe_via_proxies"] is False
+
+    @pytest.mark.parametrize(
+        ("label", "expected"),
+        [("whitelist", 0), ("blacklist", 2)],
+    )
+    async def test_the_per_list_pool_opt_out_beats_min_proxy_successes(
+        self,
+        monkeypatch,
+        label: str,
+        expected: int,
+    ) -> None:
+        """A list that opts out of the pool is not judged by the pool.
+
+        Not a shipped configuration: the shipped one pairs
+        ``xray_min_proxy_successes: 0`` with the whitelist opt-out, so the two
+        never collided. Raise the bar to 2 and the whitelist was probed
+        through the pool anyway — the direct attempt succeeded, then the extra
+        pool checks ran and marked living RU servers dead, which is the exact
+        0-alive result the opt-out was added to prevent. The opt-out wins; the
+        blacklist, which kept the pool, still gets the bar.
+        """
+
+        async def _pool() -> list[str]:
+            return ["socks5://p1:1080", "socks5://p2:1080", "socks5://p3:1080"]
+
+        captured: dict = {}
+
+        async def mock_xray(configs, **kwargs):
+            captured.update(kwargs)
+            for cfg in configs:
+                cfg.xray_was_checked = True
+                cfg.is_alive = True
+            return list(configs)
+
+        lv = _make_liveness(
+            _xray_settings(
+                xray_probe_via_proxies=True,
+                xray_probe_via_proxies_by_list={"whitelist": False},
+                xray_proxy_probe_count=3,
+                xray_min_proxy_successes=2,
+            ),
+            proxy_url_getter=_pool,
+        )
+        monkeypatch.setattr(
+            "src.validators.xray_probe.find_xray_executable",
+            lambda p: "/usr/bin/xray",
+        )
+        monkeypatch.setattr(
+            "src.validators.xray_probe.is_xray_supported",
+            lambda cfg, **_kwargs: True,
+        )
+        monkeypatch.setattr(
+            "src.validators.xray_probe.validate_configs_xray",
+            mock_xray,
+        )
+
+        result = await lv.validate_configs(
+            [_make_config("h1.com", 4001)],
+            label=label,
+            tcp_enabled=False,
+            tls_enabled=False,
+            xray_enabled=True,
+        )
+
+        assert len(result) == 1
+        assert captured["min_proxy_successes"] == expected
+        stats = lv.context.liveness_stats["lists"][label]
+        assert stats["xray_min_proxy_successes"] == expected
+        if expected == 0:
+            # The operator's value is not silently swallowed — it is reported.
+            assert stats["xray_min_proxy_successes_disabled"] is True
+            assert stats["xray_min_proxy_successes_requested"] == 2
+        else:
+            assert "xray_min_proxy_successes_disabled" not in stats
 
     @pytest.mark.parametrize("empty_map", [False, True])
     async def test_xray_probe_via_proxies_by_list_missing_keeps_global(
@@ -1865,7 +1963,7 @@ class TestValidateConfigsXray:
         )
         monkeypatch.setattr(
             "src.validators.xray_probe.is_xray_supported",
-            lambda cfg: True,
+            lambda cfg, **_kwargs: True,
         )
         monkeypatch.setattr(
             "src.validators.xray_probe.validate_configs_xray",
@@ -1889,7 +1987,7 @@ class TestValidateConfigsXray:
         monkeypatch,
         caplog,
     ) -> None:
-        """pool_required=True and no proxies returns configs when xray also enabled."""
+        """A required empty pool skips direct Xray validation."""
         lv = _make_liveness(
             {
                 "validator": {
@@ -1917,7 +2015,7 @@ class TestValidateConfigsXray:
         )
         monkeypatch.setattr(
             "src.validators.xray_probe.is_xray_supported",
-            lambda cfg: True,
+            lambda cfg, **_kwargs: True,
         )
 
         async def mock_xray(configs, **kwargs):
@@ -1940,7 +2038,11 @@ class TestValidateConfigsXray:
             tls_enabled=False,
             xray_enabled=True,
         )
-        assert len(result) == 1
+        assert result == []
+        stats = lv.context.liveness_stats["lists"]["blacklist"]
+        assert stats["reason"] == "no_proxies"
+        assert stats["xray_checked"] == 0
+        assert "no direct probe" in caplog.text
 
     async def test_xray_candidate_preselect_whitelist(self, monkeypatch) -> None:
         """_xray_candidate_preselect whitelist branch is exercised."""
@@ -1965,7 +2067,7 @@ class TestValidateConfigsXray:
         )
         monkeypatch.setattr(
             "src.validators.xray_probe.is_xray_supported",
-            lambda cfg: True,
+            lambda cfg, **_kwargs: True,
         )
 
         async def mock_xray(configs, **kwargs):
@@ -2163,7 +2265,7 @@ class TestRemainingLines:
         )
         monkeypatch.setattr(
             "src.validators.xray_probe.is_xray_supported",
-            lambda cfg: True,
+            lambda cfg, **_kwargs: True,
         )
 
         async def mock_xray(configs, **kwargs):
@@ -2225,7 +2327,7 @@ class TestRemainingLines:
         )
         monkeypatch.setattr(
             "src.validators.xray_probe.is_xray_supported",
-            lambda cfg: True,
+            lambda cfg, **_kwargs: True,
         )
 
         async def mock_xray(configs, **kwargs):
@@ -2275,7 +2377,7 @@ class TestRemainingLines:
         )
         monkeypatch.setattr(
             "src.validators.xray_probe.is_xray_supported",
-            lambda cfg: True,
+            lambda cfg, **_kwargs: True,
         )
 
         async def mock_xray(configs, **kwargs):
@@ -2326,7 +2428,7 @@ class TestRemainingLines:
         )
         monkeypatch.setattr(
             "src.validators.xray_probe.is_xray_supported",
-            lambda cfg: True,
+            lambda cfg, **_kwargs: True,
         )
 
         async def mock_xray(configs, **kwargs):
@@ -2376,7 +2478,7 @@ class TestRemainingLines:
         )
         monkeypatch.setattr(
             "src.validators.xray_probe.is_xray_supported",
-            lambda cfg: True,
+            lambda cfg, **_kwargs: True,
         )
 
         async def mock_xray(configs, **kwargs):
@@ -2473,7 +2575,7 @@ def _patch_xray(monkeypatch, alive_prefix: str = "ok") -> None:
     )
     monkeypatch.setattr(
         "src.validators.xray_probe.is_xray_supported",
-        lambda cfg: cfg.protocol == "vless",
+        lambda cfg, **_kwargs: cfg.protocol == "vless",
     )
 
     async def mock_xray(configs, **kwargs):
@@ -3071,14 +3173,18 @@ class TestHealthHistoryWithoutXray:
 class TestLivenessReportingRegressions:
     """Per-list statistics must describe what really happened."""
 
-    async def test_no_proxies_reason_cleared_when_xray_validates(
+    async def test_empty_required_pool_reports_no_proxies_and_runs_no_xray(
         self,
         monkeypatch,
     ) -> None:
-        """An empty required pool plus Xray still validates the list in full.
+        """An empty required pool short-circuits before any Xray probe.
 
-        Leaving reason="no_proxies" told every run-summary reader that nothing
-        was checked while TCP/TLS/Xray had run.
+        The previous name said the reason was *cleared when Xray validates*,
+        which is the opposite of what happens: the Xray stage never runs, so
+        nothing can clear the reason. A future reader who believed the name
+        would "fix" the early return and break the reporting it exists for.
+        The Xray mocks below are therefore deliberate dead weight — they prove
+        the stage is NOT reached.
         """
         lv = _make_liveness(
             {
@@ -3096,7 +3202,7 @@ class TestLivenessReportingRegressions:
         )
         monkeypatch.setattr(
             "src.validators.xray_probe.is_xray_supported",
-            lambda cfg: True,
+            lambda cfg, **_kwargs: True,
         )
 
         async def mock_xray(configs, **kwargs):
@@ -3118,9 +3224,9 @@ class TestLivenessReportingRegressions:
             xray_enabled=True,
         )
         stats = lv.context.liveness_stats["lists"]["blacklist"]
-        assert stats["reason"] != "no_proxies"
+        assert stats["reason"] == "no_proxies"
         assert stats["proxy_pool_empty"] is True
-        assert stats["xray_checked"] == 1
+        assert stats["xray_checked"] == 0
 
     async def test_min_alive_counts_only_checked_candidates(
         self,
@@ -3213,9 +3319,11 @@ class TestLivenessReportingRegressions:
 class TestSingboxIntegration:
     async def test_hy2_probed_by_singbox(self, monkeypatch) -> None:
         """hysteria2 configs go through sing-box instead of dying unsupported."""
+        health_callback = MagicMock()
         lv = _make_liveness(
             _xray_settings(singbox_enabled=True),
             proxy_url_getter=_empty_proxy_list,
+            update_health_callback=health_callback,
         )
         monkeypatch.setattr(
             "src.validators.xray_probe.find_xray_executable",
@@ -3223,7 +3331,7 @@ class TestSingboxIntegration:
         )
         monkeypatch.setattr(
             "src.validators.xray_probe.is_xray_supported",
-            lambda cfg: cfg.protocol == "vless",
+            lambda cfg, **_kwargs: cfg.protocol == "vless",
         )
         monkeypatch.setattr(
             "src.validators.singbox_probe.find_singbox_executable",
@@ -3265,7 +3373,124 @@ class TestSingboxIntegration:
         assert [cfg.protocol for cfg in result] == ["vless", "hysteria2"]
         stats = lv.context.liveness_stats["lists"]["blacklist"]
         assert stats["singbox_alive"] == 1
-        assert stats["xray_alive"] == 2
+        assert stats["xray_checked"] == 1
+        assert stats["xray_alive"] == 1
+        health_callback.assert_called_once()
+        assert {cfg.address for cfg in health_callback.call_args.args[0]} == {
+            "ok.com",
+            "hy.com",
+        }
+
+    async def test_singbox_runs_and_records_with_xray_disabled(
+        self, monkeypatch
+    ) -> None:
+        health_callback = MagicMock()
+        source_callback = MagicMock()
+        lv = _make_liveness(
+            _xray_settings(xray_enabled=False, singbox_enabled=True),
+            proxy_url_getter=_empty_proxy_list,
+            update_health_callback=health_callback,
+            update_source_health_callback=source_callback,
+        )
+        monkeypatch.setattr(
+            "src.validators.xray_probe.find_xray_executable",
+            lambda _path: None,
+        )
+        monkeypatch.setattr(
+            "src.validators.singbox_probe.find_singbox_executable",
+            lambda _path: "/usr/bin/sing-box",
+        )
+        singbox = AsyncMock()
+
+        async def mark_alive(configs, **_kwargs):
+            for cfg in configs:
+                cfg.xray_was_checked = True
+                cfg.is_alive = True
+            return list(configs)
+
+        singbox.side_effect = mark_alive
+        monkeypatch.setattr(
+            "src.validators.singbox_probe.validate_configs_singbox",
+            singbox,
+        )
+        cfg = _make_config(
+            "quic.example",
+            443,
+            protocol="hysteria2",
+            security="tls",
+            source_name="quic-source",
+        )
+
+        result = await lv.validate_by_list({"blacklist": [cfg]})
+
+        assert result["blacklist"] == [cfg]
+        singbox.assert_awaited_once()
+        health_callback.assert_called_once_with([cfg])
+        source_callback.assert_called_once()
+        stats = lv.context.liveness_stats["lists"]["blacklist"]
+        assert lv.context.liveness_stats["xray_enabled"] is False
+        assert stats["xray_candidates"] == 0
+        assert stats["singbox_candidates"] == 1
+        assert stats["singbox_checked"] == 1
+        assert stats["singbox_alive"] == 1
+        assert stats["xray_checked"] == 0
+        assert stats["xray_alive"] == 0
+
+    async def test_optional_xray_binary_does_not_skip_singbox(
+        self, monkeypatch
+    ) -> None:
+        lv = _make_liveness(
+            _xray_settings(
+                xray_required=False,
+                singbox_enabled=True,
+            ),
+            proxy_url_getter=_empty_proxy_list,
+        )
+        monkeypatch.setattr(
+            "src.validators.xray_probe.find_xray_executable",
+            lambda _path: None,
+        )
+        monkeypatch.setattr(
+            "src.validators.singbox_probe.find_singbox_executable",
+            lambda _path: "/usr/bin/sing-box",
+        )
+        xray_probe = AsyncMock()
+
+        async def mock_singbox(configs, **_kwargs):
+            for cfg in configs:
+                cfg.xray_was_checked = True
+                cfg.is_alive = True
+            return list(configs)
+
+        monkeypatch.setattr(
+            "src.validators.xray_probe.validate_configs_xray",
+            xray_probe,
+        )
+        monkeypatch.setattr(
+            "src.validators.singbox_probe.validate_configs_singbox",
+            mock_singbox,
+        )
+        configs = [
+            _make_config("vless.example", 443, protocol="vless"),
+            _make_config("quic.example", 443, protocol="hysteria2"),
+        ]
+
+        result = await lv.validate_configs(
+            configs,
+            label="blacklist",
+            tcp_enabled=False,
+            tls_enabled=False,
+            xray_enabled=True,
+            singbox_enabled=True,
+        )
+
+        assert result == configs
+        xray_probe.assert_not_awaited()
+        stats = lv.context.liveness_stats["lists"]["blacklist"]
+        assert stats["xray_candidates"] == 0
+        assert stats["xray_unavailable_retained"] == 1
+        assert stats["singbox_checked"] == 1
+        assert stats["singbox_alive"] == 1
 
     async def test_singbox_unavailable_drops_hy2(self, monkeypatch) -> None:
         """No sing-box binary -> hy2 keeps the old 'unsupported' fate."""
@@ -3279,7 +3504,7 @@ class TestSingboxIntegration:
         )
         monkeypatch.setattr(
             "src.validators.xray_probe.is_xray_supported",
-            lambda cfg: cfg.protocol == "vless",
+            lambda cfg, **_kwargs: cfg.protocol == "vless",
         )
         monkeypatch.setattr(
             "src.validators.singbox_probe.find_singbox_executable",
@@ -3319,7 +3544,7 @@ class TestSingboxIntegration:
         )
         monkeypatch.setattr(
             "src.validators.xray_probe.is_xray_supported",
-            lambda cfg: cfg.protocol == "vless",
+            lambda cfg, **_kwargs: cfg.protocol == "vless",
         )
 
         async def mock_xray(configs, **kwargs):
@@ -3355,7 +3580,7 @@ class TestSingboxIntegration:
         )
         monkeypatch.setattr(
             "src.validators.xray_probe.is_xray_supported",
-            lambda cfg: cfg.protocol == "vless",
+            lambda cfg, **_kwargs: cfg.protocol == "vless",
         )
         monkeypatch.setattr(
             "src.validators.singbox_probe.find_singbox_executable",
@@ -3413,7 +3638,7 @@ class TestVerificationTtl:
         )
         monkeypatch.setattr(
             "src.validators.xray_probe.is_xray_supported",
-            lambda cfg: True,
+            lambda cfg, **_kwargs: True,
         )
         # Record a pass "just now" for one config.
         fresh_cfg = _make_config("fresh.com", 4000, is_alive=True)
@@ -3461,7 +3686,7 @@ class TestVerificationTtl:
         )
         monkeypatch.setattr(
             "src.validators.xray_probe.is_xray_supported",
-            lambda cfg: True,
+            lambda cfg, **_kwargs: True,
         )
         fresh_cfg = _make_config("fresh.com", 4000, is_alive=True)
         stale_cfg = _make_config("stale.com", 4001)
@@ -3504,7 +3729,7 @@ class TestVerificationTtl:
         )
         monkeypatch.setattr(
             "src.validators.xray_probe.is_xray_supported",
-            lambda cfg: True,
+            lambda cfg, **_kwargs: True,
         )
         fresh_cfg = _make_config("fresh.com", 4000, is_alive=True)
         lv.health.update([fresh_cfg])
@@ -3553,7 +3778,7 @@ class TestVerificationTtl:
         )
         monkeypatch.setattr(
             "src.validators.xray_probe.is_xray_supported",
-            lambda cfg: True,
+            lambda cfg, **_kwargs: True,
         )
         fresh_cfg = _make_config("fresh.com", 4000, is_alive=True)
         lv.health.update([fresh_cfg])
@@ -3566,11 +3791,17 @@ class TestVerificationTtl:
             calls.append(
                 ([c.address for c in configs], kwargs.get("attempts_per_config"))
             )
-            if len(calls) == 1:
-                # The cheap single re-probe transiently fails.
-                return []
             for cfg in configs:
                 cfg.xray_was_checked = True
+            if len(calls) == 1:
+                # The cheap single re-probe transiently fails. The real
+                # validator records that verdict on the config, so the mock
+                # does too — a returned [] with is_alive untouched would be
+                # indistinguishable from a config the pass never judged.
+                for cfg in configs:
+                    cfg.is_alive = False
+                return []
+            for cfg in configs:
                 cfg.is_alive = True
             return list(configs)
 
@@ -3592,6 +3823,154 @@ class TestVerificationTtl:
         assert [cfg.address for cfg in result] == ["fresh.com"]
         stats = lv.context.liveness_stats["lists"]["blacklist"]
         assert stats["xray_fresh_retried"] == 1
+
+    async def test_trimmed_surplus_is_not_retried(self, monkeypatch) -> None:
+        """An early-stop trim is surplus, never a failure.
+
+        validate_configs_xray trims its selection to max_alive, and every
+        trimmed config had already passed. The stage used to hand those back
+        as ``failed_fresh``: they were re-probed with a second budget and then
+        reset to None, so a surplus success was recorded as "no verdict,
+        retry next run" and never counted as a pass.
+        """
+        lv = _make_liveness(
+            _xray_settings(
+                verification_ttl_minutes=60,
+                xray_attempts_per_config=2,
+            ),
+            proxy_url_getter=_empty_proxy_list,
+        )
+        monkeypatch.setattr(
+            "src.validators.xray_probe.find_xray_executable",
+            lambda p: "/usr/bin/xray",
+        )
+        monkeypatch.setattr(
+            "src.validators.xray_probe.is_xray_supported",
+            lambda cfg, **_kwargs: True,
+        )
+        surplus = _make_config("surplus.example", 4001, is_alive=True)
+        kept = _make_config("kept.example", 4002, is_alive=True)
+        for cfg in (surplus, kept):
+            lv.health.update([cfg])
+            lv.health.load()["configs"][lv.health.config_key(cfg)]["last_alive"] = int(
+                time.time()
+            )
+        calls: list[tuple[list[str], int | None]] = []
+
+        async def mock_xray(configs, **kwargs):
+            calls.append(
+                ([c.address for c in configs], kwargs.get("attempts_per_config"))
+            )
+            for cfg in configs:
+                cfg.xray_was_checked = True
+                cfg.is_alive = True
+            # Both configs pass; only the first is selected for the output.
+            return list(configs[:1])
+
+        monkeypatch.setattr(
+            "src.validators.xray_probe.validate_configs_xray",
+            mock_xray,
+        )
+        started = int(time.time())
+
+        result = await lv.validate_configs(
+            [surplus, kept],
+            label="blacklist",
+            tcp_enabled=False,
+            tls_enabled=False,
+            xray_enabled=True,
+        )
+
+        # One pass only: no retry for a config that already proved alive.
+        assert calls == [(["surplus.example", "kept.example"], 1)]
+        assert [cfg.address for cfg in result] == ["surplus.example"]
+        assert kept.is_alive is True
+        stats = lv.context.liveness_stats["lists"]["blacklist"]
+        assert stats["xray_fresh_trimmed"] == 1
+        assert "xray_fresh_retried" not in stats
+        # The pass is on record — the run's evidence survived the trim.
+        record = lv.health.load()["configs"][lv.health.config_key(surplus)]
+        assert record["last_alive"] >= started
+        assert record.get("consecutive_failures", 0) == 0
+
+    async def test_fresh_retry_shares_one_per_config_deadline_map(
+        self, monkeypatch
+    ) -> None:
+        lv = _make_liveness(
+            _xray_settings(
+                singbox_enabled=True,
+                verification_ttl_minutes=60,
+                xray_attempts_per_config=2,
+                xray_per_config_timeout_seconds=5.0,
+                singbox_per_config_timeout_seconds=7.0,
+            ),
+            proxy_url_getter=_empty_proxy_list,
+        )
+        monkeypatch.setattr(
+            "src.validators.xray_probe.find_xray_executable",
+            lambda _path: "/usr/bin/xray",
+        )
+        monkeypatch.setattr(
+            "src.validators.xray_probe.is_xray_supported",
+            lambda cfg, **_kwargs: cfg.protocol == "vless",
+        )
+        monkeypatch.setattr(
+            "src.validators.singbox_probe.find_singbox_executable",
+            lambda _path: "/usr/bin/sing-box",
+        )
+        fresh = _make_config("fresh.example", 443, protocol="vless", is_alive=True)
+        quic = _make_config("quic.example", 443, protocol="hysteria2")
+        lv.health.update([fresh])
+        record = lv.health.load()["configs"][lv.health.config_key(fresh)]
+        record["last_alive"] = int(time.time())
+        calls: list[dict] = []
+
+        async def mock_xray(configs, **kwargs):
+            calls.append(kwargs)
+            for cfg in configs:
+                cfg.xray_was_checked = True
+                cfg.is_alive = False
+            return []
+
+        async def mock_singbox(configs, **kwargs):
+            calls.append(kwargs)
+            for cfg in configs:
+                cfg.xray_was_checked = True
+                cfg.is_alive = True
+            return list(configs)
+
+        monkeypatch.setattr(
+            "src.validators.xray_probe.validate_configs_xray",
+            mock_xray,
+        )
+        monkeypatch.setattr(
+            "src.validators.singbox_probe.validate_configs_singbox",
+            mock_singbox,
+        )
+
+        await lv.validate_configs(
+            [fresh, quic],
+            label="blacklist",
+            tcp_enabled=False,
+            tls_enabled=False,
+            xray_enabled=True,
+            singbox_enabled=True,
+        )
+
+        xray_calls = [
+            call for call in calls if call.get("progress_label") == "blacklist Xray"
+        ]
+        singbox_calls = [call for call in calls if "singbox_path" in call]
+        assert len(xray_calls) == 2
+        assert (
+            xray_calls[0]["per_config_deadlines"]
+            is xray_calls[1]["per_config_deadlines"]
+        )
+        assert singbox_calls[0]["per_config_timeout"] == 7.0
+        assert (
+            singbox_calls[0]["per_config_deadlines"]
+            is not xray_calls[0]["per_config_deadlines"]
+        )
 
 
 # ============================================================================
@@ -3888,7 +4267,7 @@ class TestPoolDeathRefetchSpent:
         await lv._pool_died_after_empty_list("blacklist")
         assert lv._validator_proxy_urls_cache == ["socks5://10.0.0.1:1080"]
         assert lv._pool_refetch_used is True
-        assert "already rebuilt once this run" in caplog.text
+        assert "rebuild budget is exhausted" in caplog.text
 
 
 # ============================================================================
@@ -3995,14 +4374,17 @@ class TestTcpProxyLatencyBaseline:
 class TestXrayPoolRefillFailures:
     """A failed pool rebuild must not leave the cache empty or lie in stats."""
 
+    # Nested under validator on purpose: a top-level proxy_pool block is not
+    # read by the runtime, which silently disabled the pool (and with it the
+    # required-pool guards) in this class.
     _SETTINGS = {
         "validator": {
             "xray_enabled": True,
             "xray_executable": "/usr/bin/xray",
             "xray_probe_via_proxies": True,
             "xray_proxy_probe_count": 8,
+            "proxy_pool": {"enabled": True, "required": True, "min_proxies": 1},
         },
-        "proxy_pool": {"enabled": True, "required": True},
     }
 
     @staticmethod
@@ -4032,7 +4414,7 @@ class TestXrayPoolRefillFailures:
         )
         monkeypatch.setattr(
             "src.validators.xray_probe.is_xray_supported",
-            lambda cfg: True,
+            lambda cfg, **_kwargs: True,
         )
         monkeypatch.setattr(
             "src.validators.xray_probe.validate_configs_xray",
@@ -4050,12 +4432,13 @@ class TestXrayPoolRefillFailures:
 
         async def _pool() -> list[str]:
             cache_states.append(lv._validator_proxy_urls_cache)
-            return [f"socks5://fresh{i}:1080" for i in range(8)]
+            return list(stale)
 
         lv = _make_liveness(self._SETTINGS, proxy_url_getter=_pool)
         lv._validator_proxy_urls_cache = list(stale)
         self._patch_xray_stage(monkeypatch)
         self._patch_revalidate(monkeypatch)
+        probed = _patch_pool_selfcheck(monkeypatch)
 
         await lv.validate_configs(
             [_make_config("h.example", 443)],
@@ -4069,6 +4452,7 @@ class TestXrayPoolRefillFailures:
         assert cache_states[0] == stale
         assert cache_states[1] is None
         assert lv._pool_refetch_used is True
+        assert probed == stale
 
     async def test_refill_getter_returning_empty_restores_stale_pool(
         self,
@@ -4085,6 +4469,7 @@ class TestXrayPoolRefillFailures:
         lv._validator_proxy_urls_cache = list(stale)
         seen_slices = self._patch_xray_stage(monkeypatch)
         self._patch_revalidate(monkeypatch)
+        probed = _patch_pool_selfcheck(monkeypatch)
 
         await lv.validate_configs(
             [_make_config("h.example", 443)],
@@ -4101,6 +4486,7 @@ class TestXrayPoolRefillFailures:
         assert "xray_pool_refilled" not in stats
         # Without an applied refill the rechecked survivors are probed.
         assert seen_slices == [stale[:2]]
+        assert probed == stale
 
     async def test_refill_getter_raising_restores_stale_pool(
         self,
@@ -4120,6 +4506,7 @@ class TestXrayPoolRefillFailures:
         lv._validator_proxy_urls_cache = list(stale)
         seen_slices = self._patch_xray_stage(monkeypatch)
         self._patch_revalidate(monkeypatch)
+        probed = _patch_pool_selfcheck(monkeypatch)
         caplog.set_level(logging.WARNING)
 
         await lv.validate_configs(
@@ -4133,8 +4520,9 @@ class TestXrayPoolRefillFailures:
         assert lv._validator_proxy_urls_cache == stale
         assert "pool refill failed" in caplog.text
         assert seen_slices == [stale[:2]]
+        assert probed == stale
 
-    async def test_recheck_failure_keeps_preselected_slice(
+    async def test_recheck_failure_skips_pool_backed_probe(
         self,
         monkeypatch,
         caplog,
@@ -4146,6 +4534,7 @@ class TestXrayPoolRefillFailures:
 
         lv = _make_liveness(self._SETTINGS, proxy_url_getter=_pool)
         seen_slices = self._patch_xray_stage(monkeypatch)
+        probed = _patch_pool_selfcheck(monkeypatch)
 
         async def _boom(*args, **kwargs):
             raise RuntimeError("recheck exploded")
@@ -4155,7 +4544,7 @@ class TestXrayPoolRefillFailures:
             _boom,
         )
         caplog.set_level(logging.WARNING)
-        await lv.validate_configs(
+        result = await lv.validate_configs(
             [_make_config("h.example", 443)],
             label="blacklist",
             tcp_enabled=False,
@@ -4163,7 +4552,13 @@ class TestXrayPoolRefillFailures:
             xray_enabled=True,
         )
         assert "Xray probe recheck failed" in caplog.text
-        assert seen_slices == [pool[:8]]
+        # required=true: an unusable pool drops the list instead of probing
+        # directly through a pool the operator declared mandatory.
+        assert seen_slices == []
+        assert result == []
+        assert lv.context.liveness_stats["lists"]["blacklist"]["reason"] == "no_proxies"
+        # The pool really was on: its self-check dialed every resolved URL.
+        assert probed == pool
 
 
 # ============================================================================
@@ -4189,7 +4584,7 @@ class TestXrayProxyLatencyBaselines:
         )
         monkeypatch.setattr(
             "src.validators.xray_probe.is_xray_supported",
-            lambda cfg: True,
+            lambda cfg, **_kwargs: True,
         )
         monkeypatch.setattr(
             "src.validators.xray_probe.validate_configs_xray",
@@ -4318,7 +4713,7 @@ class TestXrayBaselinesDirectStageEntry:
         )
         monkeypatch.setattr(
             "src.validators.xray_probe.is_xray_supported",
-            lambda cfg: True,
+            lambda cfg, **_kwargs: True,
         )
         monkeypatch.setattr(
             "src.validators.xray_probe.validate_configs_xray",
@@ -4420,7 +4815,14 @@ class TestAliveBudgetFullSkips:
         self,
         monkeypatch,
     ) -> None:
-        """A saturated alive budget must not re-probe or run the stale pass."""
+        """A saturated alive budget must not re-probe or run the stale pass.
+
+        ``fresh2`` is the early-stop trim: validate_configs_xray proved it
+        alive and then dropped it from the selection to honour max_alive. It
+        is surplus, NOT a failure, so it keeps its verdict and is not
+        retried; only ``flaky``, which really failed the fast probe, is
+        reset to "no verdict" when the budget leaves no room for the retry.
+        """
         lv = _make_liveness(
             _xray_settings(verification_ttl_minutes=60, xray_max_alive=1),
             proxy_url_getter=_empty_proxy_list,
@@ -4431,7 +4833,7 @@ class TestAliveBudgetFullSkips:
         )
         monkeypatch.setattr(
             "src.validators.xray_probe.is_xray_supported",
-            lambda cfg: True,
+            lambda cfg, **_kwargs: True,
         )
         calls: list[list[str]] = []
 
@@ -4439,9 +4841,10 @@ class TestAliveBudgetFullSkips:
             calls.append([c.address for c in configs])
             for cfg in configs:
                 cfg.xray_was_checked = True
-                cfg.is_alive = True
-            # The alive budget (1) is filled by the first config.
-            return list(configs[:1])
+                cfg.is_alive = cfg.address.startswith("fresh")
+            # The alive budget (1) is filled by the first config; fresh2 proved
+            # alive too and is trimmed out of the selection.
+            return [cfg for cfg in configs if cfg.address == "fresh1.example"]
 
         monkeypatch.setattr(
             "src.validators.xray_probe.validate_configs_xray",
@@ -4449,28 +4852,36 @@ class TestAliveBudgetFullSkips:
         )
         fresh1 = _make_config("fresh1.example", 4001, is_alive=True)
         fresh2 = _make_config("fresh2.example", 4002, is_alive=True)
+        flaky = _make_config("flaky.example", 4004, is_alive=True)
         stale = _make_config("stale.example", 4003)
         lv.health.update([fresh1])
         lv.health.update([fresh2])
-        for cfg in (fresh1, fresh2):
+        lv.health.update([flaky])
+        for cfg in (fresh1, fresh2, flaky):
             lv.health.load()["configs"][lv.health.config_key(cfg)]["last_alive"] = int(
                 time.time()
             )
 
         result = await lv.validate_configs(
-            [fresh1, fresh2, stale],
+            [fresh1, fresh2, flaky, stale],
             label="blacklist",
             tcp_enabled=False,
             tls_enabled=False,
             xray_enabled=True,
         )
         stats = lv.context.liveness_stats["lists"]["blacklist"]
-        assert stats["xray_fresh_verified"] == 2
+        assert stats["xray_fresh_verified"] == 3
         # The retry pass must not run: the alive budget is already full.
         assert stats["xray_fresh_retry_skipped"] == "budget_full"
         assert stats["xray_fresh_retried"] == 0
         assert stats["xray_stale_skipped"] == "budget_full"
-        assert calls == [["fresh1.example", "fresh2.example"]]
+        assert calls == [["fresh1.example", "fresh2.example", "flaky.example"]]
+        # The trimmed surplus kept its verdict (it did pass); the real failure
+        # keeps none, so a single fast-probe miss never reaches the ban.
+        assert fresh2.is_alive is True
+        assert flaky.is_alive is None
+        assert flaky.xray_was_checked is False
+        assert stats["xray_fresh_trimmed"] == 1
         assert [c.address for c in result] == ["fresh1.example"]
 
 
@@ -4663,7 +5074,7 @@ class TestTcpVerdictsRecordedWithXray:
         )
         monkeypatch.setattr(
             "src.validators.xray_probe.is_xray_supported",
-            lambda cfg: True,
+            lambda cfg, **_kwargs: True,
         )
         monkeypatch.setattr(
             "src.validators.xray_probe.validate_configs_xray",
@@ -4701,14 +5112,18 @@ class TestTcpVerdictsRecordedWithXray:
 class TestXrayPoolFullyDeadProbesDirectly:
     """An empty recheck must not fall back to the pre-selected corpses."""
 
+    # Nested under validator: with the pool switched off (a top-level
+    # proxy_pool block is never read) the required-pool guard below could not
+    # fire, so this class asserted the direct-probe fallback that
+    # required=true is supposed to prevent.
     _SETTINGS = {
         "validator": {
             "xray_enabled": True,
             "xray_executable": "/usr/bin/xray",
             "xray_probe_via_proxies": True,
             "xray_proxy_probe_count": 8,
+            "proxy_pool": {"enabled": True, "required": True, "min_proxies": 1},
         },
-        "proxy_pool": {"enabled": True, "required": True},
     }
 
     @staticmethod
@@ -4728,7 +5143,7 @@ class TestXrayPoolFullyDeadProbesDirectly:
         )
         monkeypatch.setattr(
             "src.validators.xray_probe.is_xray_supported",
-            lambda cfg: True,
+            lambda cfg, **_kwargs: True,
         )
         monkeypatch.setattr(
             "src.validators.xray_probe.validate_configs_xray",
@@ -4736,10 +5151,8 @@ class TestXrayPoolFullyDeadProbesDirectly:
         )
         return seen_slices
 
-    async def test_empty_recheck_probes_directly(self, monkeypatch) -> None:
-        """Every pre-selected proxy failed and no refill applied: probing
-        through known-dead proxies records false deaths (+health bans), so
-        the stage must hand over an empty pool (direct probing)."""
+    async def test_empty_required_recheck_skips_probe(self, monkeypatch) -> None:
+        """A required pool that cannot recover must not trigger direct probes."""
         stale = [f"socks5://stale{i}:1080" for i in range(8)]
 
         async def _pool() -> list[str]:
@@ -4748,6 +5161,7 @@ class TestXrayPoolFullyDeadProbesDirectly:
         lv = _make_liveness(self._SETTINGS, proxy_url_getter=_pool)
         lv._validator_proxy_urls_cache = list(stale)
         seen_slices = self._patch_xray_stage(monkeypatch)
+        probed = _patch_pool_selfcheck(monkeypatch)
 
         async def _all_dead(proxies, **kwargs):
             return []
@@ -4756,6 +5170,521 @@ class TestXrayPoolFullyDeadProbesDirectly:
             "src.validators.proxy_pool.validate_proxy_candidates",
             _all_dead,
         )
+        result = await lv.validate_configs(
+            [_make_config("h.example", 443)],
+            label="blacklist",
+            tcp_enabled=False,
+            tls_enabled=False,
+            xray_enabled=True,
+        )
+        # Every pool proxy failed the recheck and the refill found nothing, so
+        # required=true drops the list: no probe runs, neither through the
+        # corpses nor directly.
+        assert seen_slices == []
+        assert result == []
+        stats = lv.context.liveness_stats["lists"]["blacklist"]
+        assert stats["reason"] == "no_proxies"
+        assert stats["proxy_pool_empty"] is True
+        # The pool really was on: its self-check dialed the cached pool.
+        assert probed == stale
+
+
+async def test_dead_pool_before_probe_does_not_mutate_health(monkeypatch) -> None:
+    health = MagicMock(spec=HealthHistory)
+    health.load_async = AsyncMock()
+    health_callback = MagicMock()
+    source_callback = MagicMock()
+    stale = ["socks5://stale:1080"]
+    getter_calls = 0
+
+    async def pool_getter() -> list[str]:
+        nonlocal getter_calls
+        getter_calls += 1
+        return list(stale) if getter_calls == 1 else []
+
+    lv = LivenessValidator(
+        _make_context(
+            {
+                "validator": {
+                    "tcp_enabled": True,
+                    "proxy_pool": {"enabled": True, "required": True},
+                },
+            },
+        ),
+        health=health,
+        proxy_url_getter=pool_getter,
+        update_health_callback=health_callback,
+        update_source_health_callback=source_callback,
+    )
+    lv._validator_proxy_urls_cache = list(stale)
+
+    async def dead_proxy(_proxy_url: str, **_kwargs: object) -> bool:
+        return False
+
+    async def unexpected_probe(*_args: object, **_kwargs: object) -> None:
+        raise AssertionError("a probe must not run without a live pool")
+
+    monkeypatch.setattr("src.validators.proxy_pool.proxy_connects", dead_proxy)
+    monkeypatch.setattr(
+        "src.validators.tcp_check.validate_configs_tcp",
+        unexpected_probe,
+    )
+
+    result = await lv.validate_by_list(
+        {"blacklist": [_make_config("dead-pool.example", source_name="source")]},
+    )
+
+    assert result == {}
+    assert getter_calls == 2
+    health_callback.assert_not_called()
+    source_callback.assert_not_called()
+    health.update.assert_not_called()
+    health.update_sources.assert_not_called()
+    stats = lv.context.liveness_stats["lists"]["blacklist"]
+    assert stats["reason"] == "no_proxies"
+    assert stats["pool_probe_health_discarded"] == "pool_unavailable_before_probe"
+
+
+async def test_pool_dies_during_probe_does_not_mutate_health(monkeypatch) -> None:
+    health = MagicMock(spec=HealthHistory)
+    health.load_async = AsyncMock()
+    health_callback = MagicMock()
+    source_callback = MagicMock()
+    pool = ["socks5://pool:1080"]
+    pool_dead = False
+    getter_calls = 0
+
+    async def pool_getter() -> list[str]:
+        nonlocal getter_calls
+        getter_calls += 1
+        return list(pool) if getter_calls == 1 else []
+
+    lv = LivenessValidator(
+        _make_context(
+            {
+                "validator": {
+                    "tcp_enabled": True,
+                    "xray_enabled": True,
+                    "xray_probe_via_proxies": True,
+                    "xray_proxy_probe_count": 1,
+                    "proxy_pool": {"enabled": True, "required": True},
+                },
+            },
+        ),
+        health=health,
+        proxy_url_getter=pool_getter,
+        update_health_callback=health_callback,
+        update_source_health_callback=source_callback,
+    )
+    lv._validator_proxy_urls_cache = list(pool)
+
+    async def proxy_available(_proxy_url: str, **_kwargs: object) -> bool:
+        return not pool_dead
+
+    async def mock_tcp(batch, **_kwargs: object) -> list[Config]:
+        for cfg in batch:
+            cfg.is_alive = True
+        return list(batch)
+
+    async def mock_xray(batch, **_kwargs: object) -> list[Config]:
+        nonlocal pool_dead
+        for cfg in batch:
+            cfg.xray_was_checked = True
+            cfg.is_alive = False
+        pool_dead = True
+        return []
+
+    async def healthy_at_stage_recheck(proxies, **_kwargs: object) -> list[str]:
+        return list(proxies)
+
+    monkeypatch.setattr("src.validators.proxy_pool.proxy_connects", proxy_available)
+    monkeypatch.setattr(
+        "src.validators.proxy_pool.validate_proxy_candidates", healthy_at_stage_recheck
+    )
+    monkeypatch.setattr("src.validators.tcp_check.validate_configs_tcp", mock_tcp)
+    monkeypatch.setattr(
+        "src.validators.xray_probe.find_xray_executable",
+        lambda _path: "/usr/bin/xray",
+    )
+    monkeypatch.setattr(
+        "src.validators.xray_probe.is_xray_supported",
+        lambda _cfg, **_kwargs: True,
+    )
+    monkeypatch.setattr(
+        "src.validators.xray_probe.validate_configs_xray",
+        mock_xray,
+    )
+    cfg = _make_config("dies.example", source_name="source")
+
+    result = await lv.validate_by_list({"blacklist": [cfg]})
+
+    assert result == {}
+    assert getter_calls == 2
+    health_callback.assert_not_called()
+    source_callback.assert_not_called()
+    health.update.assert_not_called()
+    health.update_sources.assert_not_called()
+    stats = lv.context.liveness_stats["lists"]["blacklist"]
+    assert stats["pool_probe_health_discarded"] == "pool_died_during_probe"
+
+
+async def test_healthy_pool_persists_legitimate_endpoint_failure(monkeypatch) -> None:
+    health = MagicMock(spec=HealthHistory)
+    health.load_async = AsyncMock()
+    health_callback = MagicMock()
+    source_callback = MagicMock()
+    pool = ["socks5://pool:1080"]
+
+    async def pool_getter() -> list[str]:
+        return list(pool)
+
+    lv = LivenessValidator(
+        _make_context(
+            {
+                "validator": {
+                    "xray_enabled": True,
+                    "xray_probe_via_proxies": True,
+                    "xray_proxy_probe_count": 1,
+                    "proxy_pool": {"enabled": True, "required": True},
+                },
+            },
+        ),
+        health=health,
+        proxy_url_getter=pool_getter,
+        update_health_callback=health_callback,
+        update_source_health_callback=source_callback,
+    )
+
+    async def proxy_available(_proxy_url: str, **_kwargs: object) -> bool:
+        return True
+
+    async def healthy_at_stage_recheck(proxies, **_kwargs: object) -> list[str]:
+        return list(proxies)
+
+    async def mock_xray(batch, **_kwargs: object) -> list[Config]:
+        for cfg in batch:
+            cfg.xray_was_checked = True
+            cfg.is_alive = False
+        return []
+
+    monkeypatch.setattr("src.validators.proxy_pool.proxy_connects", proxy_available)
+    monkeypatch.setattr(
+        "src.validators.proxy_pool.validate_proxy_candidates", healthy_at_stage_recheck
+    )
+    monkeypatch.setattr(
+        "src.validators.xray_probe.find_xray_executable",
+        lambda _path: "/usr/bin/xray",
+    )
+    monkeypatch.setattr(
+        "src.validators.xray_probe.is_xray_supported",
+        lambda _cfg, **_kwargs: True,
+    )
+    monkeypatch.setattr(
+        "src.validators.xray_probe.validate_configs_xray",
+        mock_xray,
+    )
+    cfg = _make_config("dead-endpoint.example", source_name="source")
+
+    result = await lv.validate_by_list({"blacklist": [cfg]})
+
+    assert result == {}
+    health_callback.assert_called_once_with([cfg])
+    source_callback.assert_called_once()
+    health.update.assert_not_called()
+    health.update_sources.assert_not_called()
+
+
+async def test_required_empty_pool_skips_all_probes_and_health(monkeypatch) -> None:
+    health = MagicMock(spec=HealthHistory)
+    health.load_async = AsyncMock()
+    lv = LivenessValidator(
+        _make_context(
+            {
+                "validator": {
+                    "tcp_enabled": True,
+                    "tls_enabled": True,
+                    "xray_enabled": True,
+                    "proxy_pool": {"enabled": True, "required": True},
+                },
+            },
+        ),
+        health=health,
+        proxy_url_getter=_empty_proxy_list,
+    )
+
+    async def fail_probe(*_args: object, **_kwargs: object) -> None:
+        raise AssertionError("direct probe must not run")
+
+    monkeypatch.setattr("src.validators.tcp_check.validate_configs_tcp", fail_probe)
+    monkeypatch.setattr("src.validators.tls_check.validate_configs_tls", fail_probe)
+    monkeypatch.setattr("src.validators.xray_probe.validate_configs_xray", fail_probe)
+
+    result = await lv.validate_by_list(
+        {"blacklist": [_make_config("required.example", 443)]},
+    )
+
+    assert result == {}
+    stats = lv.context.liveness_stats["lists"]["blacklist"]
+    assert stats["reason"] == "no_proxies"
+    assert stats["checked"] is False
+    health.update.assert_not_called()
+    health.update_sources.assert_not_called()
+    health.load_async.assert_awaited_once()
+
+
+async def test_source_health_is_updated_once_after_all_lists(monkeypatch) -> None:
+    health = MagicMock(spec=HealthHistory)
+    health.load_async = AsyncMock()
+    health.is_enabled.return_value = False
+    health.source_run_stats.side_effect = lambda configs: {
+        str(configs[0].source_name): {"checked": len(configs), "alive": len(configs)},
+    }
+    source_calls: list[tuple[list[Config], dict]] = []
+    lv = LivenessValidator(
+        _make_context({"validator": {"tcp_enabled": True}}),
+        health=health,
+        proxy_url_getter=_empty_proxy_list,
+        update_source_health_callback=lambda configs, stats: source_calls.append(
+            (configs, stats),
+        ),
+    )
+
+    async def mock_tcp(batch, **_kwargs: object) -> list[Config]:
+        for cfg in batch:
+            cfg.is_alive = True
+        return list(batch)
+
+    monkeypatch.setattr("src.validators.tcp_check.validate_configs_tcp", mock_tcp)
+    result = await lv.validate_by_list(
+        {
+            "blacklist": [_make_config("a.example", 443, source_name="a")],
+            "whitelist": [_make_config("b.example", 443, source_name="b")],
+        },
+    )
+
+    assert set(result) == {"blacklist", "whitelist"}
+    assert len(source_calls) == 1
+    assert {cfg.address for cfg in source_calls[0][0]} == {"a.example", "b.example"}
+    health.load_async.assert_awaited_once()
+
+
+async def test_liveness_bookkeeping_edge_branches() -> None:
+    health = MagicMock(spec=HealthHistory)
+    health.source_run_stats = None
+    lv = LivenessValidator(_make_context(), health=health)
+    lv.health = SimpleNamespace()
+    await lv._load_health_async()
+    lv.health = health
+    cfg = _make_config("edge.example", source_name="source")
+    cfg.is_alive = True
+    skipped = _make_config("skip.example", source_name="skip")
+    skipped.is_alive = None
+    stats: dict[str, object] = {}
+    skipped_stats: dict[str, object] = {}
+    lv._queue_source_health([cfg, cfg], stats)
+    lv._queue_source_health([skipped], skipped_stats)
+    lv._flush_source_health()
+    health.update_sources.assert_called_once()
+    assert stats["sources"] == {"source": {"checked": 2, "alive": 2}}
+
+    lv._defer_source_health = True
+    lv.context.liveness_stats = {"lists": {"x": {}}}
+    lv._queue_source_health([cfg], {})
+    lv._flush_source_health()
+    assert health.update_sources.call_count == 2
+
+    calls: list[str] = []
+
+    async def legacy_watchdog(label: str) -> None:
+        calls.append(label)
+
+    lv._pool_died_after_empty_list = legacy_watchdog
+    await lv._call_pool_watchdog("x", alive_count=0, checked_count=0)
+    assert calls == ["x"]
+
+    async def broken_watchdog(label: str, **kwargs: object) -> None:
+        raise TypeError("unexpected internal failure")
+
+    lv._pool_died_after_empty_list = broken_watchdog
+    with pytest.raises(TypeError, match="unexpected internal failure"):
+        await lv._call_pool_watchdog("x")
+
+    lv._record_probe_health(_ProbeLog([skipped], {}))
+    assert lv._health_update_seen == set()
+
+
+# ============================================================================
+# Regressions: pool-health bookkeeping must survive a healthy pool
+# ============================================================================
+
+
+def _probe_pool_settings(**pool_extra: object) -> dict:
+    validator: dict = {
+        "xray_enabled": True,
+        "xray_executable": "/usr/bin/xray",
+        "xray_probe_via_proxies": True,
+        "xray_proxy_probe_count": 8,
+    }
+    pool: dict = {"enabled": True, "required": True, "min_proxies": 1}
+    pool.update(pool_extra)
+    validator["proxy_pool"] = pool
+    return {"validator": validator}
+
+
+def _patch_l3_probe(monkeypatch, *, alive: bool = False) -> list[list[str]]:
+    """Stub the L3 probe and record the proxy slice it was handed."""
+    slices: list[list[str]] = []
+
+    async def mock_xray(configs, **kwargs):
+        slices.append(list(kwargs.get("probe_proxy_urls") or []))
+        for cfg in configs:
+            cfg.xray_was_checked = True
+            cfg.is_alive = alive
+        return list(configs) if alive else []
+
+    monkeypatch.setattr(
+        "src.validators.xray_probe.find_xray_executable",
+        lambda _path: "/usr/bin/xray",
+    )
+    monkeypatch.setattr(
+        "src.validators.xray_probe.is_xray_supported",
+        lambda _c, **_kwargs: True,
+    )
+    monkeypatch.setattr(
+        "src.validators.xray_probe.validate_configs_xray",
+        mock_xray,
+    )
+    return slices
+
+
+class TestRecheckComparesSurvivorSets:
+    """The recheck result is completion-ordered; the pool comparison must not be."""
+
+    async def test_reordered_survivors_keep_health_and_pool_order(
+        self,
+        monkeypatch,
+    ) -> None:
+        """A fully healthy pool must not be flagged poisoned by reordering.
+
+        validate_proxy_candidates appends survivors as their probes complete,
+        so a slow-but-working proxy can come back last. Comparing the result
+        with the input list by equality called that pool poisoned, which
+        discarded the run's TCP/TLS/Xray verdicts and can ban healthy
+        endpoints. The probe slice must also stay in pool order.
+        """
+        pool = [f"socks5://p{i}:1080" for i in range(4)]
+        lv = _make_liveness(_probe_pool_settings(), proxy_url_getter=_empty_proxy_list)
+        lv._validator_proxy_urls_cache = list(pool)
+        _patch_pool_selfcheck(monkeypatch)
+        slices = _patch_l3_probe(monkeypatch, alive=True)
+        seen_targets: list[list[tuple[str, int]]] = []
+
+        async def _reversed_alive(urls, **kwargs):
+            seen_targets.append(list(kwargs.get("extra_probe_targets") or []))
+            return list(reversed(urls))
+
+        monkeypatch.setattr(
+            "src.validators.proxy_pool.validate_proxy_candidates",
+            _reversed_alive,
+        )
+        health_callback = MagicMock()
+
+        result = await lv.validate_configs(
+            [_make_config("h.example", 443)],
+            label="blacklist",
+            tcp_enabled=False,
+            tls_enabled=False,
+            xray_enabled=True,
+        )
+
+        assert len(result) == 1
+        assert slices == [pool]
+        assert (
+            "pool_probe_health_discarded"
+            not in lv.context.liveness_stats["lists"]["blacklist"]
+        )
+        health_callback.assert_not_called()
+        # probe_extra_targets parsed safely (empty here).
+        assert seen_targets == [[]]
+
+    async def test_malformed_extra_targets_keep_the_pool_usable(
+        self,
+        monkeypatch,
+    ) -> None:
+        """A junk probe_extra_targets row must not empty a required pool.
+
+        The stage parsed the targets with a bare int(); one malformed row
+        raised, the exception aborted the whole recheck, and with
+        required=true the list was dropped as if no proxy existed. The shared
+        safe parser drops the unusable row instead.
+        """
+        pool = [f"socks5://p{i}:1080" for i in range(4)]
+        settings = _probe_pool_settings(
+            probe_extra_targets=[
+                ["ok.example", "8443"],
+                ["bad.example", "not-a-port"],
+                ["zero.example", 0],
+            ],
+        )
+        lv = _make_liveness(settings, proxy_url_getter=_empty_proxy_list)
+        lv._validator_proxy_urls_cache = list(pool)
+        _patch_pool_selfcheck(monkeypatch)
+        slices = _patch_l3_probe(monkeypatch, alive=True)
+        seen_targets: list[list[tuple[str, int]]] = []
+
+        async def _all_alive(urls, **kwargs):
+            seen_targets.append(list(kwargs.get("extra_probe_targets") or []))
+            return list(urls)
+
+        monkeypatch.setattr(
+            "src.validators.proxy_pool.validate_proxy_candidates",
+            _all_alive,
+        )
+
+        result = await lv.validate_configs(
+            [_make_config("h.example", 443)],
+            label="blacklist",
+            tcp_enabled=False,
+            tls_enabled=False,
+            xray_enabled=True,
+        )
+
+        assert len(result) == 1
+        assert slices == [pool]
+        assert seen_targets == [[("ok.example", 8443)]]
+        assert (
+            lv.context.liveness_stats["lists"]["blacklist"].get(
+                "pool_probe_health_discarded",
+            )
+            is None
+        )
+
+    async def test_odd_pool_depletion_triggers_refill(self, monkeypatch) -> None:
+        """4 survivors out of 9 is 44% — below half, so the pool is rebuilt.
+
+        The floor division ``survivors < len(pool) // 2`` rounded the pool size
+        down, so an odd pool needed one extra corpse before a rebuild fired.
+        """
+        pool = [f"socks5://p{i}:1080" for i in range(9)]
+        refill_calls: list[int] = []
+
+        async def _pool() -> list[str]:
+            refill_calls.append(1)
+            return list(pool)
+
+        lv = _make_liveness(_probe_pool_settings(), proxy_url_getter=_pool)
+        lv._validator_proxy_urls_cache = list(pool)
+        _patch_pool_selfcheck(monkeypatch)
+        _patch_l3_probe(monkeypatch, alive=True)
+
+        async def _four_left(urls, **_kwargs):
+            return list(urls[:4])
+
+        monkeypatch.setattr(
+            "src.validators.proxy_pool.validate_proxy_candidates",
+            _four_left,
+        )
+
         await lv.validate_configs(
             [_make_config("h.example", 443)],
             label="blacklist",
@@ -4763,4 +5692,707 @@ class TestXrayPoolFullyDeadProbesDirectly:
             tls_enabled=False,
             xray_enabled=True,
         )
-        assert seen_slices == [[]]
+        # resolve + refill
+        assert len(refill_calls) == 2
+        assert (
+            lv.context.liveness_stats["lists"]["blacklist"]["xray_pool_refilled"] == 9
+        )
+
+    async def test_odd_pool_above_half_keeps_the_pool(self, monkeypatch) -> None:
+        """5 survivors out of 9 is 55% — the pool is kept as it is."""
+        pool = [f"socks5://p{i}:1080" for i in range(9)]
+        refill_calls: list[int] = []
+
+        async def _pool() -> list[str]:
+            refill_calls.append(1)
+            return list(pool)
+
+        lv = _make_liveness(_probe_pool_settings(), proxy_url_getter=_pool)
+        lv._validator_proxy_urls_cache = list(pool)
+        _patch_pool_selfcheck(monkeypatch)
+        slices = _patch_l3_probe(monkeypatch, alive=True)
+
+        async def _five_left(urls, **_kwargs):
+            return list(urls[:5])
+
+        monkeypatch.setattr(
+            "src.validators.proxy_pool.validate_proxy_candidates",
+            _five_left,
+        )
+
+        await lv.validate_configs(
+            [_make_config("h.example", 443)],
+            label="blacklist",
+            tcp_enabled=False,
+            tls_enabled=False,
+            xray_enabled=True,
+        )
+        assert len(refill_calls) == 1
+        assert slices == [pool[:5]]
+
+
+class TestPoolCollapseRule:
+    """Only a real pool collapse discards the run's verdicts."""
+
+    @staticmethod
+    def _validator(**pool_extra: object) -> LivenessValidator:
+        pool: dict = {"enabled": True, "required": True, "min_proxies": 3}
+        pool.update(pool_extra)
+        return _make_liveness(
+            {
+                "validator": {
+                    "tcp_enabled": True,
+                    "proxy_pool": pool,
+                },
+            },
+        )
+
+    def test_healthy_pool_is_not_a_collapse(self) -> None:
+        lv = self._validator()
+        pool = {"enabled": True, "min_proxies": 3}
+        assert (
+            lv._pool_collapsed([f"socks5://p{i}:1080" for i in range(3)], pool) is False
+        )
+        # A single natural death in a pool that was one above the floor.
+        assert (
+            lv._pool_collapsed([f"socks5://p{i}:1080" for i in range(3)], pool) is False
+        )
+
+    def test_floor_is_capped_by_the_previous_pool_size(self) -> None:
+        """A pool that never reached min_proxies is judged on its own size."""
+        lv = self._validator()
+        pool = {"enabled": True, "min_proxies": 10}
+        # One survivor out of a one-proxy pool: nothing left to collapse.
+        assert (
+            lv._pool_collapsed(
+                ["socks5://p0:1080"],
+                pool,
+                previous_urls=["socks5://p0:1080"],
+            )
+            is False
+        )
+        # One of two: half the pool died, that IS a collapse.
+        assert (
+            lv._pool_collapsed(
+                ["socks5://p0:1080"],
+                pool,
+                previous_urls=["socks5://p0:1080", "socks5://p1:1080"],
+            )
+            is True
+        )
+
+    def test_total_death_is_a_collapse_even_after_a_rebuild(self) -> None:
+        """None of the probed proxies answered any more — verdicts are void.
+
+        The self-check may already have rebuilt the pool by the time we look,
+        so the rebuilt entries must not read as survivors of the pool the
+        probes actually ran through.
+        """
+        lv = self._validator()
+        pool = {"enabled": True, "min_proxies": 2}
+        assert (
+            lv._pool_collapsed(
+                ["socks5://fresh0:1080", "socks5://fresh1:1080"],
+                pool,
+                previous_urls=["socks5://p0:1080", "socks5://p1:1080"],
+            )
+            is True
+        )
+
+    def test_collapse_cases(self) -> None:
+        lv = self._validator()
+        pool = {"enabled": True, "min_proxies": 3}
+        # Nothing usable left at all.
+        assert lv._pool_collapsed([], pool) is True
+        # Below the configured floor.
+        assert (
+            lv._pool_collapsed([f"socks5://p{i}:1080" for i in range(2)], pool) is True
+        )
+
+    def test_explicit_proxy_alone_is_not_a_collapse(self, monkeypatch) -> None:
+        monkeypatch.delenv("VALIDATOR_PROXY", raising=False)
+        lv = _make_liveness(
+            {
+                "validator": {
+                    "proxy_url": "socks5://explicit:1080",
+                    "proxy_pool": {"enabled": True, "min_proxies": 3},
+                },
+            },
+        )
+        pool = lv._proxy_pool_config()
+        # The self-check never dials the explicit proxy, so it survives a fully
+        # dead free pool without that being a pool death.
+        assert lv._pool_collapsed(["socks5://explicit:1080"], pool) is False
+        assert lv._pool_collapsed([], pool) is True
+
+    def test_small_configured_pool_is_judged_on_what_it_had(self) -> None:
+        """A 1-3 proxy deployment must not lose its verdicts to a big floor.
+
+        The floor is the operator's ``min_proxies`` (10 by default), which a
+        two-proxy pool never reached; capping it by what the pool actually held
+        is what keeps the list's verdicts alive.
+        """
+        lv = self._validator()
+        pool = {"enabled": True, "min_proxies": 10}
+        a, b = "socks5://p0:1080", "socks5://p1:1080"
+        precheck = PoolPrecheck(
+            attempted=2,
+            checkable=2,
+            alive=2,
+            checkable_urls=(a, b),
+        )
+        assert (
+            lv._pool_collapsed(
+                [a, b],
+                pool,
+                previous_urls=[a, b],
+                precheck=precheck,
+            )
+            is False
+        )
+        # Losing one of the two is a collapse: there is nothing left to
+        # compensate for it.
+        precheck = PoolPrecheck(
+            attempted=2,
+            checkable=2,
+            alive=1,
+            checkable_urls=(a, b),
+        )
+        assert (
+            lv._pool_collapsed([a], pool, previous_urls=[a, b], precheck=precheck)
+            is True
+        )
+
+    def test_established_pool_falling_under_the_floor_is_a_collapse(self) -> None:
+        """The cap only helps a pool that never reached the floor."""
+        lv = self._validator()
+        pool = {"enabled": True, "min_proxies": 3}
+        previous = [f"socks5://p{i}:1080" for i in range(10)]
+        # At the floor of an established ten-proxy pool: not a collapse, even
+        # though seven eighths of it died.
+        at_floor = PoolPrecheck(
+            attempted=10,
+            checkable=10,
+            alive=3,
+            checkable_urls=tuple(previous),
+        )
+        assert (
+            lv._pool_collapsed(
+                previous[:3],
+                pool,
+                previous_urls=previous,
+                precheck=at_floor,
+            )
+            is False
+        )
+        under_floor = PoolPrecheck(
+            attempted=10,
+            checkable=10,
+            alive=2,
+            checkable_urls=tuple(previous),
+        )
+        assert (
+            lv._pool_collapsed(
+                previous[:2],
+                pool,
+                previous_urls=previous,
+                precheck=under_floor,
+            )
+            is True
+        )
+
+    def test_survivor_order_does_not_change_the_verdict(self) -> None:
+        """The rule counts sets, never completion order.
+
+        The self-check answers in the order its dials finish, so a healthy pool
+        used to be read as collapsed whenever a slow proxy answered last.
+        """
+        lv = self._validator()
+        pool = {"enabled": True, "min_proxies": 3}
+        previous = [f"socks5://p{i}:1080" for i in range(4)]
+        precheck = PoolPrecheck(
+            attempted=4,
+            checkable=4,
+            alive=3,
+            checkable_urls=tuple(previous),
+        )
+        forward = lv._pool_collapsed(
+            previous[:3],
+            pool,
+            previous_urls=previous,
+            precheck=precheck,
+        )
+        reversed_order = lv._pool_collapsed(
+            list(reversed(previous[:3])),
+            pool,
+            previous_urls=list(reversed(previous)),
+            precheck=precheck,
+        )
+        assert forward is False
+        assert reversed_order is forward
+
+    def test_uncheckable_entry_does_not_shrink_the_floor(self) -> None:
+        """An entry the check could not attempt is neither survivor nor death.
+
+        Counting it as a member of the previous pool made the floor larger than
+        the pool that was ever dialled, so a two-proxy pool that survived whole
+        read as a collapse and the run's verdicts were discarded.
+        """
+        lv = self._validator()
+        pool = {"enabled": True, "min_proxies": 3}
+        bad = "socks5://this is not a url"
+        a, b = "socks5://p0:1080", "socks5://p1:1080"
+        precheck = PoolPrecheck(
+            attempted=3,
+            checkable=2,
+            alive=2,
+            uncheckable=1,
+            checkable_urls=(a, b),
+        )
+        assert (
+            lv._pool_collapsed(
+                [a, b],
+                pool,
+                previous_urls=[bad, a, b],
+                precheck=precheck,
+            )
+            is False
+        )
+
+    def test_uncheckable_only_pool_is_judged_on_what_is_left(self) -> None:
+        """A pool nothing could be said about is judged by what is left.
+
+        ``checkable`` is a measured zero, not a missing number, so the floor
+        collapses to zero and neither the "total death" clause nor the floor
+        clause may fire off arithmetic that was never measured. Only an empty
+        result is left to decide — and an empty result is no probe path at all.
+        """
+        lv = self._validator()
+        pool = {"enabled": True, "min_proxies": 3}
+        bad = ["socks5://this is not a url", "socks5://neither is this"]
+        precheck = PoolPrecheck(attempted=2, checkable=0, alive=0, uncheckable=2)
+        assert (
+            lv._pool_collapsed(
+                [],
+                pool,
+                previous_urls=bad,
+                precheck=precheck,
+            )
+            is True
+        )
+        assert (
+            lv._pool_collapsed(
+                ["socks5://p9:1080"],
+                pool,
+                previous_urls=bad,
+                precheck=precheck,
+            )
+            is False
+        )
+
+    def test_uncheckable_only_pool_keeps_the_operator_proxy_alive(
+        self,
+        monkeypatch,
+    ) -> None:
+        monkeypatch.delenv("VALIDATOR_PROXY", raising=False)
+        lv = _make_liveness(
+            {
+                "validator": {
+                    "proxy_url": "socks5://explicit:1080",
+                    "proxy_pool": {"enabled": True, "min_proxies": 3},
+                },
+            },
+        )
+        precheck = PoolPrecheck(attempted=1, checkable=0, alive=0, uncheckable=1)
+        assert (
+            lv._pool_collapsed(
+                ["socks5://explicit:1080"],
+                lv._proxy_pool_config(),
+                previous_urls=["socks5://this is not a url"],
+                precheck=precheck,
+            )
+            is False
+        )
+
+    @staticmethod
+    def _pool_dying_after_probe(
+        monkeypatch,
+        dead: list[str],
+        *,
+        uncheckable: list[str] | None = None,
+    ) -> None:
+        """Self-check answers for every proxy, except ``dead`` ones once flipped.
+
+        The flag is flipped by the probe mock, so the pool is healthy for the
+        per-list pre-check and only collapses while the endpoints are being
+        validated — the window _finalize_pool_probe_health exists for.
+        ``uncheckable`` answers like an entry the self-check cannot attempt at
+        all (see tests/test_pool_uncheckable_proxy.py).
+        """
+        collapsed = {"value": False}
+        cannot_attempt = set(uncheckable or ())
+
+        async def _connects(proxy_url: str, **_kwargs: object) -> bool:
+            if proxy_url in cannot_attempt:
+                raise ProxyPoolConfigError(f"{proxy_url}: cannot attempt")
+            return not collapsed["value"] or proxy_url not in dead
+
+        async def _probe(batch, **_kwargs: object) -> list[Config]:
+            collapsed["value"] = True
+            for cfg in batch:
+                cfg.is_alive = False
+            return []
+
+        monkeypatch.setattr("src.validators.proxy_pool.proxy_connects", _connects)
+        monkeypatch.setattr("src.validators.tcp_check.validate_configs_tcp", _probe)
+        return collapsed
+
+    async def test_uncheckable_entry_does_not_collapse_a_live_pool(
+        self,
+        monkeypatch,
+    ) -> None:
+        """End to end: a malformed URL must not cost the list its verdicts.
+
+        The pool held two dialable proxies and one entry the check could not
+        attempt. Counting that entry as a member of the pool put the floor at
+        ``min_proxies`` while only two proxies could ever satisfy it, so a
+        perfectly healthy pool was read as a collapse and the run's TCP verdict
+        was thrown away with it.
+        """
+        pool = ["socks5://p0:1080", "socks5://p1:1080"]
+        bad = "socks5://this is not a url"
+        health_callback = MagicMock()
+        lv = _make_liveness(
+            {
+                "validator": {
+                    "tcp_enabled": True,
+                    "proxy_pool": {
+                        "enabled": True,
+                        "required": True,
+                        "min_proxies": 3,
+                    },
+                },
+            },
+            proxy_url_getter=_constant_pool_getter([*pool, bad]),
+            update_health_callback=health_callback,
+        )
+        lv._validator_proxy_urls_cache = [*pool, bad]
+        monkeypatch.setattr(
+            "src.validators.proxy_pool.validate_proxy_candidates",
+            _all_proxies_alive,
+        )
+        # The endpoint dies, the pool does not: only the finalize path runs.
+        self._pool_dying_after_probe(monkeypatch, [], uncheckable=[bad])
+
+        await lv.validate_configs(
+            [_make_config("dead.example", 443, source_name="src")],
+            label="blacklist",
+            tcp_enabled=True,
+            tls_enabled=False,
+        )
+
+        stats = lv.context.liveness_stats["lists"]["blacklist"]
+        assert "pool_probe_health_discarded" not in stats
+        # The last self-check ran on the pruned pool, so the malformed entry is
+        # no longer part of it — the pre-check is what excluded it.
+        assert lv.context.liveness_stats["pool_precheck"] == {
+            "attempted": 2,
+            "checkable": 2,
+            "alive": 2,
+            "uncheckable": 0,
+        }
+        health_callback.assert_called_once()
+
+    async def test_single_death_in_healthy_pool_keeps_verdicts(
+        self,
+        monkeypatch,
+    ) -> None:
+        """End to end: one dead proxy out of four must keep the verdicts.
+
+        Any death used to invalidate every verdict, so an endpoint that really
+        died was never recorded — and neither was its source's failure, which
+        is exactly what the health bans count.
+        """
+        pool = [f"socks5://p{i}:1080" for i in range(4)]
+        health_callback = MagicMock()
+        lv = _make_liveness(
+            {
+                "validator": {
+                    "tcp_enabled": True,
+                    "proxy_pool": {
+                        "enabled": True,
+                        "required": True,
+                        "min_proxies": 3,
+                    },
+                },
+            },
+            proxy_url_getter=_constant_pool_getter(pool),
+            update_health_callback=health_callback,
+        )
+        lv._validator_proxy_urls_cache = list(pool)
+        monkeypatch.setattr(
+            "src.validators.proxy_pool.validate_proxy_candidates",
+            _all_proxies_alive,
+        )
+        self._pool_dying_after_probe(monkeypatch, ["socks5://p3:1080"])
+
+        await lv.validate_configs(
+            [_make_config("dead.example", 443, source_name="src")],
+            label="blacklist",
+            tcp_enabled=True,
+            tls_enabled=False,
+        )
+
+        stats = lv.context.liveness_stats["lists"]["blacklist"]
+        assert "pool_probe_health_discarded" not in stats
+        health_callback.assert_called_once()
+
+    async def test_collapse_below_min_proxies_discards_verdicts(
+        self,
+        monkeypatch,
+        caplog,
+    ) -> None:
+        pool = [f"socks5://p{i}:1080" for i in range(4)]
+        health_callback = MagicMock()
+        lv = _make_liveness(
+            {
+                "validator": {
+                    "tcp_enabled": True,
+                    "proxy_pool": {
+                        "enabled": True,
+                        "required": True,
+                        "min_proxies": 3,
+                    },
+                },
+            },
+            proxy_url_getter=_constant_pool_getter(pool),
+            update_health_callback=health_callback,
+        )
+        lv._validator_proxy_urls_cache = list(pool)
+        monkeypatch.setattr(
+            "src.validators.proxy_pool.validate_proxy_candidates",
+            _all_proxies_alive,
+        )
+        self._pool_dying_after_probe(
+            monkeypatch,
+            ["socks5://p1:1080", "socks5://p2:1080", "socks5://p3:1080"],
+        )
+
+        with caplog.at_level(logging.WARNING):
+            await lv.validate_configs(
+                [_make_config("dead.example", 443, source_name="src")],
+                label="blacklist",
+                tcp_enabled=True,
+                tls_enabled=False,
+            )
+
+        stats = lv.context.liveness_stats["lists"]["blacklist"]
+        assert stats["pool_probe_health_discarded"] == "pool_died_during_probe"
+        # The numbers behind the decision are in the log, not just in the
+        # summary: one of four checkable proxies left, the floor was three.
+        assert "pool collapse: 1/4 checkable proxies survived" in caplog.text
+        assert "min_proxies=3" in caplog.text
+        health_callback.assert_not_called()
+
+
+def _constant_pool_getter(pool: list[str]):
+    async def _pool() -> list[str]:
+        return list(pool)
+
+    return _pool
+
+
+async def _all_proxies_alive(urls, **_kwargs: object) -> list[str]:
+    return list(urls)
+
+
+async def _only_first_proxy_answers(proxy_url: str, **_kwargs: object) -> bool:
+    return proxy_url.endswith("p0:1080")
+
+
+class TestPoolRecoveryKeepsExplicitProxy:
+    """A dead free pool must not throw away the configured validator proxy."""
+
+    async def test_explicit_proxy_survives_empty_rebuild(
+        self,
+        monkeypatch,
+        caplog,
+    ) -> None:
+        monkeypatch.delenv("VALIDATOR_PROXY", raising=False)
+        lv = _make_liveness(
+            {
+                "validator": {
+                    "proxy_url": "socks5://explicit:1080",
+                    "proxy_pool": {"enabled": True, "min_proxies": 2},
+                },
+            },
+        )
+        lv._validator_proxy_urls_cache = ["socks5://explicit:1080", "socks5://p1:1080"]
+
+        async def _no_free_proxies(*_args: object, **_kwargs: object) -> list[str]:
+            return []
+
+        monkeypatch.setattr(
+            "src.validators.proxy_pool.proxy_connects",
+            _only_first_proxy_answers,
+        )
+        monkeypatch.setattr(lv, "_proxy_url_getter", _no_free_proxies)
+        caplog.set_level(logging.WARNING)
+
+        urls, death_detected = await lv._ensure_proxy_pool_available(
+            "blacklist",
+            ["socks5://explicit:1080", "socks5://p1:1080"],
+        )
+
+        assert death_detected is True
+        assert urls == ["socks5://explicit:1080"]
+        assert lv._validator_proxy_urls_cache == ["socks5://explicit:1080"]
+        assert "falling back to" in caplog.text
+
+    async def test_no_explicit_proxy_still_yields_empty(self, monkeypatch) -> None:
+        monkeypatch.delenv("VALIDATOR_PROXY", raising=False)
+        lv = _make_liveness(
+            {"validator": {"proxy_pool": {"enabled": True, "min_proxies": 2}}},
+        )
+
+        async def _no_proxies(*_args: object, **_kwargs: object) -> list[str]:
+            return []
+
+        monkeypatch.setattr(
+            "src.validators.proxy_pool.proxy_connects",
+            _always_dead,
+        )
+        monkeypatch.setattr(lv, "_proxy_url_getter", _no_proxies)
+
+        urls, death_detected = await lv._ensure_proxy_pool_available(
+            "blacklist",
+            ["socks5://p1:1080", "socks5://p2:1080"],
+        )
+
+        assert urls == []
+        assert death_detected is True
+        assert lv._validator_proxy_urls_cache is None
+
+
+async def _always_dead(_proxy_url: str, **_kwargs: object) -> bool:
+    return False
+
+
+class TestTlsMinAliveFollowsTheProbedSet:
+    async def test_cap_below_floor_keeps_the_capped_pass(
+        self,
+        monkeypatch,
+    ) -> None:
+        """tls_min_alive must be measured against the capped candidate set.
+
+        With min_alive_to_filter=5, a cap of 2 and both candidates alive, the
+        pre-cap floor (5) made a perfect capped pass look like a collapse and
+        triggered the fail-open / strict drop for nothing.
+        """
+        lv = _make_liveness(
+            {
+                "validator": {
+                    "tls_enabled": True,
+                    "min_alive_to_filter": 5,
+                    "tls_candidate_limit": 2,
+                    "fail_open_on_low_alive": False,
+                },
+            },
+            proxy_url_getter=_empty_proxy_list,
+        )
+        seen: list[list[Config]] = []
+
+        async def mock_tls(configs, **_kwargs):
+            seen.append(list(configs))
+            for cfg in configs:
+                cfg.is_alive = True
+            return list(configs)
+
+        monkeypatch.setattr("src.validators.tls_check.validate_configs_tls", mock_tls)
+        configs = [_make_config(f"h{i}.example", 443, security="tls") for i in range(4)]
+
+        result = await lv.validate_configs(
+            configs,
+            label="blacklist",
+            tcp_enabled=False,
+            tls_enabled=True,
+        )
+
+        stats = lv.context.liveness_stats["lists"]["blacklist"]
+        assert [cfg.address for cfg in seen[0]] == ["h0.example", "h1.example"]
+        assert stats["min_alive_to_filter_tls"] == 2
+        assert stats["tls_alive"] == 2
+        assert stats.get("reason") != "below_min_alive_tls"
+        assert [cfg.address for cfg in result] == ["h0.example", "h1.example"]
+
+
+class TestFailOpenKeepsBanPrefilter:
+    async def test_no_verdict_fail_open_does_not_republish_banned_configs(
+        self,
+        tmp_path,
+        monkeypatch,
+    ) -> None:
+        """A no-verdict fail-open must not undo the health-ban pre-filter.
+
+        Nothing was probed, so there is no fresh evidence to exempt a config
+        and no verdict to record: returning the raw input republished every
+        banned endpoint the pre-filter had just removed.
+        """
+        settings = Settings(
+            {
+                "quality": {
+                    "health_history_enabled": True,
+                    "health_history_file": str(tmp_path / "health.json"),
+                    "source_health_enabled": False,
+                    "ban_after_consecutive_failures": 2,
+                    "health_ban_min_alive": 0,
+                },
+            },
+        )
+        health = HealthHistory(settings)
+        banned = _make_config("banned.example", 443, source_name="src")
+        banned.is_alive = False
+        health.update([banned])
+        health.update([banned])
+        assert health.is_config_banned(banned) is True
+
+        lv = LivenessValidator(
+            _make_context(
+                {
+                    "validator": {
+                        "tcp_enabled": True,
+                        "tcp_candidate_limit": 0,
+                        "min_alive_to_filter": 5,
+                        "fail_open_on_low_alive": True,
+                    },
+                    "quality": {
+                        "health_history_enabled": True,
+                        "health_history_file": str(tmp_path / "health.json"),
+                        "source_health_enabled": False,
+                        "health_ban_min_alive": 0,
+                    },
+                },
+            ),
+            health=health,
+            proxy_url_getter=_empty_proxy_list,
+        )
+
+        async def mock_tcp(batch, **_kwargs):
+            # No verdict at all: the address guard refused every candidate.
+            return []
+
+        monkeypatch.setattr("src.validators.tcp_check.validate_configs_tcp", mock_tcp)
+        fresh = _make_config("fresh.example", 443, source_name="src")
+
+        result = await lv.validate_configs(
+            [banned, fresh],
+            label="blacklist",
+            tcp_enabled=True,
+            tls_enabled=False,
+        )
+
+        stats = lv.context.liveness_stats["lists"]["blacklist"]
+        assert stats["fail_open"] is True
+        assert stats["ban_prefiltered"] == 1
+        assert stats["output_after_tcp"] == 1
+        assert [cfg.address for cfg in result] == ["fresh.example"]

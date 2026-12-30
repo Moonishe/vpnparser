@@ -15,7 +15,8 @@ Query param mapping (see :class:`src.parsers.base.Config`):
 ==============  ====================  ==========================================
 Param           Config field          Notes
 ==============  ====================  ==========================================
-``type``        ``network``           tcp / ws / grpc / h2 (default ``"tcp"``)
+``type``        ``network``           tcp / ws / grpc / h2 (default ``"tcp"``);
+                                       ``http`` is the same transport as ``h2``
 ``security``    ``security``          tls / reality / none (default ``"tls"``)
 ``path``        ``path``              URL-decoded
 ``host``        ``host``
@@ -25,23 +26,32 @@ Param           Config field          Notes
 ``pbk``         ``pbk``               reality public key
 ``sid``         ``sid``               reality shortId
 ``flow``        ``flow``              xtls flow
-==============  ====================  ==========================================
+``insecure``    ``tls_insecure``      also ``allow_insecure`` / ``allowinsecure``
+``pinSHA256``   ``certificate_pin``   also ``pin_sha256`` / ``pin-sha256``
+``headerType``  ``header_type``       TCP header obfuscation: ``http`` is
+                                       expressed, anything else is withheld
+================  ====================  ==========================================
 """
 
 from __future__ import annotations
 
 import logging
 from typing import ClassVar
-from urllib.parse import unquote, urlparse
+from urllib.parse import quote, urlparse
 
 from src.parsers.base import (
-    _ALLOWED_NETWORKS,
     _ALLOWED_SECURITIES,
     BaseParser,
     Config,
+    _rewrite_userinfo,
+    _safe_unquote,
     extract_remark,
+    is_known_tcp_header_type,
     is_valid_host,
+    normalize_tcp_header_type,
+    normalize_transport,
     parse_qs_single,
+    tls_verification_from_query,
 )
 
 logger = logging.getLogger(__name__)
@@ -87,7 +97,16 @@ class TrojanParser(BaseParser):
             if not is_valid_host(host):
                 return None
 
-            password = unquote(userinfo).strip()
+            decoded_userinfo = _safe_unquote(userinfo)
+            trimmed = decoded_userinfo.strip()
+            password = trimmed
+            # raw_link is published verbatim, so a normalized credential must
+            # be written back into it — otherwise the subscriber's client
+            # authenticates with the original "%20" tail the probe never
+            # tested (and dedup_key folds both spellings into one config).
+            userinfo_changed = trimmed != decoded_userinfo
+            if userinfo_changed:
+                userinfo = quote(trimmed, safe="")
             # Reject empty / whitespace-only passwords after percent-decoding
             # (e.g. ``trojan://%20@host:port`` decodes to a single space).  A
             # userinfo made of bare ":" separators carries no credential either.
@@ -106,16 +125,51 @@ class TrojanParser(BaseParser):
             # empty-string scheme — it must not silently drop TLS.
             security = (query.get("security") or "").strip().lower() or "tls"
             network = (query.get("type") or "").strip().lower() or "tcp"
-            if network not in _ALLOWED_NETWORKS:
-                logger.warning("trojan unknown network %r, reset to tcp.", network)
-                network = "tcp"
             if security not in _ALLOWED_SECURITIES:
-                logger.warning("trojan unknown security %r, reset to tls.", security)
-                security = "tls"
+                logger.warning(
+                    "trojan: unsupported security %r on %s — link dropped.",
+                    security,
+                    host,
+                )
+                return None
+            # Transport: `http` is the v2rayN spelling of the HTTP/2 transport
+            # (same as `h2`), NOT the TCP header obfuscation `headerType=http`
+            # asks for. An inexpressible transport is refused here, with a
+            # logged reason, instead of being parsed and dropped later.
+            normalized_network = normalize_transport(network)
+            if normalized_network is None:
+                logger.warning(
+                    "trojan: unsupported transport %r on %s — link dropped.",
+                    network,
+                    host,
+                )
+                return None
+            network = normalized_network
+            # Trojan carries the same TCP header field as vless; it is stored
+            # (see normalize_tcp_header_type), never silently dropped.
+            header_type = normalize_tcp_header_type(
+                query.get("headertype"),
+                network=network,
+            )
+            if header_type and not is_known_tcp_header_type(header_type):
+                logger.warning(
+                    "trojan: unknown TCP headerType %r on %s — kept, but the "
+                    "config will not be published (no writer can express it).",
+                    header_type,
+                    host,
+                )
 
             def _clean(key: str) -> str | None:
                 raw = query.get(key)
                 return raw.strip() if raw and raw.strip() else None
+
+            # See vless.py: allowInsecure / pinSHA256 are read like everywhere
+            # else, and INSECURE_L3_POLICY decides what happens to a config
+            # that asks to skip certificate verification — the Xray probe
+            # refuses it (dropped under the shipped xray_drop_unsupported) and
+            # neither twin publishes it. `certificate_pin` is the supported
+            # alternative. See SECURITY.md.
+            tls_insecure, certificate_pin = tls_verification_from_query(query)
 
             return Config(
                 protocol=self.protocol,
@@ -124,6 +178,7 @@ class TrojanParser(BaseParser):
                 uuid_or_password=password,
                 network=network,
                 security=security,
+                header_type=header_type,
                 path=((query.get("path") or query.get("servicename")) or "").strip()
                 or None,
                 host=_clean("host"),
@@ -133,8 +188,12 @@ class TrojanParser(BaseParser):
                 pbk=_clean("pbk"),
                 sid=_clean("sid"),
                 flow=_clean("flow"),
+                tls_insecure=tls_insecure,
+                certificate_pin=certificate_pin,
                 remark=extract_remark(parsed.fragment),
-                raw_link=stripped,
+                raw_link=_rewrite_userinfo(stripped, userinfo)
+                if userinfo_changed
+                else stripped,
             )
         except Exception:
             # Never raise on malformed input — fail soft to None.

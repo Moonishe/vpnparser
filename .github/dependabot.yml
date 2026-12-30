@@ -11,3 +11,19 @@ updates:
     directory: "/"
     schedule:
       interval: "weekly"
+    # Dependabot CANNOT regenerate requirements-dev.lock.
+    #
+    # `.lock` is not a manifest the pip ecosystem knows, so a dependabot PR
+    # only raises the `>=` floor in pyproject.toml and leaves CI installing
+    # the previously pinned versions — the new floor is then exercised nowhere,
+    # including the CI job that exists to try it before the lock is rebuilt.
+    # A `commands:` entry running pip-compile is NOT the fix: dependabot
+    # rejects an unknown command and fails the whole update run.
+    #
+    # The gap is closed from the other side, in two parts:
+    #   * tests/test_tooling_config.py::test_locked_versions_satisfy_the_declared_lower_bounds
+    #     fails the test job when a pyproject bound moves ahead of the lock, so
+    #     such a PR cannot land on a stale lock;
+    #   * .github/workflows/lock.yml runs `make lock` with the hash-locked
+    #     toolchain and opens/updates the PR that closes the gap, so the step is
+    #     owned by a schedule instead of by whoever remembers the CI error.

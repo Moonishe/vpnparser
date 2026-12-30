@@ -10,11 +10,14 @@ from src.aggregator.clash import config_to_clash_proxy
 from src.aggregator.output import generate_base64
 from src.parsers import PARSER_BY_SCHEME
 from src.parsers.base import (
+    _MAX_LINK_CHARS,
     BaseParser,
     Config,
     find_all_links,
     is_garbage_config,
+    parse_certificate_pin,
     parse_password_host_port,
+    parse_tls_verification_params,
     split_host_port,
 )
 from src.parsers.hysteria2 import Hysteria2Parser
@@ -120,7 +123,17 @@ def test_new_protocol_parsers_accept_valid_links() -> None:
     assert parsed["hy2"] and parsed["hy2"].protocol == "hysteria2"
     assert parsed["tuic"] and parsed["tuic"].network == "quic"
     assert parsed["shadowtls"] and parsed["shadowtls"].security == "tls"
+    assert parsed["shadowtls"].shadowtls_version == 3
     assert parsed["anytls"] and parsed["anytls"].security == "tls"
+    # A link that mentions no verification flag stores None ("the link said
+    # nothing"), never False ("verify my chain"). Storing False here made
+    # every plain anytls config override the operator's
+    # tls_verify_certificates setting and report self-signed servers dead.
+    assert parsed["anytls"].tls_insecure is None
+    # All four password-core protocols agree, so a plain link is never read as
+    # an explicit verification request anywhere.
+    for scheme in ("hy2", "tuic", "shadowtls", "anytls"):
+        assert parsed[scheme].tls_insecure is None, scheme
 
 
 def test_find_all_links_includes_all_supported_schemes() -> None:
@@ -172,7 +185,10 @@ def test_garbage_detection_filters_placeholders_without_false_positive_password_
     )
     good = Config(
         protocol="trojan",
-        address="example.net",
+        # A real public host: "example.net" is a reserved documentation name
+        # and is now rejected as a placeholder (see
+        # test_garbage_rejects_documentation_and_loopback_hosts).
+        address="real-server.net",
         port=443,
         uuid_or_password="not-a-uuid-password",
         remark="free password vpn",
@@ -208,13 +224,15 @@ def test_ss_parse_no_fragment() -> None:
     assert cfg.remark == ""
 
 
-def test_ss_parse_with_plugin_query() -> None:
-    """line 67: ?plugin= query param stripped from main."""
-    cfg = ShadowsocksParser().parse(
-        "ss://YWVzLTI1Ni1nY206cGFzcw@example.com:8388?plugin=obfs-local"
+def test_ss_parse_rejects_plugin_query() -> None:
+    parser = ShadowsocksParser()
+    assert (
+        parser.parse("ss://YWVzLTI1Ni1nY206cGFzcw@example.com:8388?plugin=obfs-local")
+        is None
     )
-    assert cfg is not None
-    assert cfg.address == "example.com"
+    assert (
+        parser.parse("ss://YWVzLTI1Ni1nY206cGFzcw@example.com:8388?plugin=") is not None
+    )
 
 
 def test_ss_parse_legacy_format() -> None:
@@ -811,6 +829,104 @@ def test_config_dedup_key_includes_hysteria2_obfs() -> None:
     assert plain.dedup_key != obfs.dedup_key
 
 
+def test_config_dedup_key_normalizes_fqdn_trailing_dot() -> None:
+    """``example.com.`` is a fully-qualified ``example.com`` — one config.
+
+    The trailing root dot survived into the key, so the same server reached
+    through the two spellings was published twice.
+    """
+    plain = Config("vless", "example.com", 443, _GOOD_UUID)
+    fqdn = Config("vless", "Example.COM.", 443, _GOOD_UUID)
+    assert fqdn.dedup_key == plain.dedup_key
+    # An IP literal spelled with a trailing dot collapses the same way.
+    assert (
+        Config("vless", "1.2.3.4.", 443, _GOOD_UUID).dedup_key
+        == Config("vless", "1.2.3.4", 443, _GOOD_UUID).dedup_key
+    )
+    # A value that is nothing but dots must not degrade to an empty address.
+    assert Config("vless", ".", 443, _GOOD_UUID).dedup_key[1] == "."
+
+
+def test_config_dedup_key_treats_tuic_uuid_as_case_insensitive() -> None:
+    """TUIC v5 is ``UUID:PASSWORD``: only the UUID folds case, not the password.
+
+    RFC 4122 UUID hex is case-insensitive, so two spellings of one uuid are one
+    credential. The password half is opaque and case-SENSITIVE, so folding it
+    would merge two different accounts.
+    """
+    uuid_upper = "AAAAAAAA-1111-4111-8111-AAAAAAAAAAAA"
+    lower = Config("tuic", "h.example", 443, f"{uuid_upper}:PassWord")
+    upper = Config("tuic", "h.example", 443, f"{uuid_upper.lower()}:PassWord")
+    assert lower.dedup_key == upper.dedup_key
+    assert Config("tuic", "h.example", 443, f"{uuid_upper}:Other").dedup_key != (
+        lower.dedup_key
+    )
+    # A v4 token is opaque: its case must NOT be folded.
+    assert (
+        Config("tuic", "h.example", 443, "Tok:en").dedup_key
+        != Config("tuic", "h.example", 443, "tok:en").dedup_key
+    )
+
+
+def test_config_dedup_key_uses_every_h2_host() -> None:
+    """h2 carries a host LIST, so every member selects the endpoint.
+
+    Hashing only the first member collapsed two configs that differ solely in
+    their second h2 host, and deduplicate() dropped one of them.
+    """
+
+    def cfg(host: str) -> Config:
+        return Config(
+            "vless",
+            "h.example",
+            443,
+            _GOOD_UUID,
+            network="h2",
+            host=host,
+        )
+
+    assert cfg("a.example").dedup_key != cfg("b.example").dedup_key
+    assert (
+        cfg("a.example,b.example").dedup_key
+        != cfg("a.example,b.example,c.example").dedup_key
+    )
+    # Order and duplicate separators are not part of the endpoint.
+    assert cfg("a.example;b.example").dedup_key == cfg("b.example, a.example").dedup_key
+    # Another transport takes a SINGLE host, so the first member is the key.
+    ws_first = Config(
+        "vless", "h.example", 443, _GOOD_UUID, network="ws", host="a.example"
+    )
+    ws_first_other = Config(
+        "vless", "h.example", 443, _GOOD_UUID, network="ws", host="b.example"
+    )
+    assert ws_first.dedup_key != ws_first_other.dedup_key
+
+
+def test_config_dedup_key_alpn_order_is_canonical() -> None:
+    """ALPN is a set: "h2,http/1.1" and "http/1.1,h2" are one endpoint."""
+    first = Config("vless", "h.example", 443, _GOOD_UUID, alpn="h2,http/1.1")
+    second = Config("vless", "h.example", 443, _GOOD_UUID, alpn="http/1.1,h2")
+    assert first.dedup_key == second.dedup_key
+    assert Config("vless", "h.example", 443, _GOOD_UUID, alpn="h2").dedup_key != (
+        first.dedup_key
+    )
+
+
+def test_config_dedup_key_rejects_non_ascii_port_spellings() -> None:
+    """``int()`` accepts unicode digits and "4_43"; a port may not.
+
+    Those spellings hashed exactly like the real port, so a config that no
+    client can dial collided with a working one.
+    """
+    real = Config("vless", "h.example", 443, _GOOD_UUID)
+    for spelling in ("٤٤٣", "4_43", True, [], "9" * 5000):
+        other = Config("vless", "h.example", spelling, _GOOD_UUID)  # type: ignore[arg-type]
+        assert other.dedup_key != real.dedup_key, spelling
+    # Whitespace and an integral float are padding, not a different number.
+    assert Config("vless", "h.example", " 443 ", _GOOD_UUID).dedup_key == real.dedup_key
+    assert Config("vless", "h.example", 443.0, _GOOD_UUID).dedup_key == real.dedup_key
+
+
 def test_config_to_dict_excludes_none_and_metadata() -> None:
     """line 74: to_dict skips None fields and latency_ms/country/is_alive."""
     cfg = Config(
@@ -1099,7 +1215,14 @@ def test_find_all_links_strips_sentence_trailing_dot() -> None:
 
 
 def test_ss_accepts_chacha20_poly1305_alias() -> None:
-    """chacha20-poly1305 is a common panel alias for chacha20-ietf-poly1305."""
+    """chacha20-poly1305 is a common panel alias for chacha20-ietf-poly1305.
+
+    It is accepted AND canonicalised: the stored method is the one every
+    consumer knows. Mihomo's sing-shadowsocks2 has no
+    ``chacha20-poly1305`` entry and answers "unknown method", which makes its
+    YAML provider reject the whole file — so storing the raw alias, as this
+    used to, broke every entry in the Clash twin over one config.
+    """
     import base64
 
     from src.parsers.shadowsocks import ShadowsocksParser
@@ -1107,7 +1230,12 @@ def test_ss_accepts_chacha20_poly1305_alias() -> None:
     userinfo = base64.b64encode(b"chacha20-poly1305:pw").decode()
     cfg = ShadowsocksParser().parse(f"ss://{userinfo}@example.com:8388#alias")
     assert cfg is not None
-    assert cfg.ss_method == "chacha20-poly1305"
+    assert cfg.ss_method == "chacha20-ietf-poly1305"
+    # The canonical spelling is what the Clash twin emits.
+    from src.aggregator.clash import config_to_clash_proxy
+
+    proxy = config_to_clash_proxy(cfg, set())
+    assert proxy is not None and proxy["cipher"] == "chacha20-ietf-poly1305"
 
 
 def test_uuid_validation_rejects_hybrid_hyphenation() -> None:
@@ -1179,3 +1307,108 @@ def test_safe_b64decode_rejects_shifted_garbage() -> None:
     import base64
 
     assert safe_b64decode(base64.b64encode(b"hello").decode()) == "hello"
+
+
+def test_find_all_links_rejects_oversized_link_and_keeps_next() -> None:
+    oversized = (
+        "vless://11111111-1111-4111-8111-111111111111@example.com:443#"
+        + "x" * _MAX_LINK_CHARS
+    )
+    valid = "trojan://secret@example.com:443#ok"
+    assert find_all_links(f"{oversized} {valid}") == [valid]
+
+
+def test_parse_tls_verification_params_is_strict() -> None:
+    standard = base64.b64encode(bytes(range(32))).decode("ascii")
+    urlsafe = base64.urlsafe_b64encode(bytes(range(32))).decode("ascii")
+    colon = ":".join(f"{value:02x}" for value in range(32))
+    digest = bytes(range(32)).hex()
+
+    assert parse_certificate_pin(standard) == digest
+    assert parse_certificate_pin(urlsafe) == digest
+    assert parse_certificate_pin(colon) == digest
+    assert parse_certificate_pin(digest.upper()) == digest
+    assert parse_certificate_pin(standard + "=") is None
+    assert parse_certificate_pin(urlsafe + "==") is None
+    assert parse_tls_verification_params({}) == (False, None)
+    assert parse_tls_verification_params(
+        {"insecure": "TRUE", "allow_insecure": "1"}
+    ) == (True, None)
+    assert parse_tls_verification_params(
+        {"pinSHA256": standard, "pin-sha256": colon}
+    ) == (False, digest)
+
+    for query in (
+        {"insecure": ""},
+        {"insecure": "maybe"},
+        {"insecure": "0", "allow_insecure": "1"},
+        {"pinSHA256": "abcd"},
+        {"pinSHA256": standard, "pin_sha256": urlsafe.replace("A", "B", 1)},
+        {"pinSHA256": ""},
+    ):
+        try:
+            parse_tls_verification_params(query)
+        except ValueError:
+            pass
+        else:
+            raise AssertionError(query)
+
+
+def test_config_dedup_key_normalizes_structural_aliases() -> None:
+    pin = ":".join(f"{value:02X}" for value in range(32))
+    digest = pin.replace(":", "").lower()
+    first = Config(
+        "hysteria2",
+        "example.com",
+        443,
+        "secret",
+        network="splithttp",
+        certificate_pin=pin,
+        hopping_port_range="500,443-450",
+    )
+    second = Config(
+        "hy2",
+        "EXAMPLE.COM",
+        443,
+        "secret",
+        network="xhttp",
+        certificate_pin=digest,
+        hopping_port_range="443-450,00500",
+    )
+    assert first.dedup_key == second.dedup_key
+
+    default_tuic = Config("tuic", "example.com", 443, "secret")
+    explicit_tuic = Config(
+        "tuic",
+        "example.com",
+        443,
+        "secret",
+        congestion_control="cubic",
+        udp_relay_mode="native",
+    )
+    assert default_tuic.dedup_key == explicit_tuic.dedup_key
+
+
+def test_find_all_links_enforces_the_exact_length_boundary() -> None:
+    base = "vless://11111111-1111-4111-8111-111111111111@example.com:443#"
+    exact = base + "x" * (_MAX_LINK_CHARS - len(base))
+    assert len(exact) == _MAX_LINK_CHARS
+    assert find_all_links(exact) == [exact]
+    assert find_all_links(exact + "x") == []
+
+
+def test_parse_qs_single_skips_empty_keys() -> None:
+    """Pairs with an empty key (``=value``, ``%20=1``) carry no parameter.
+
+    Repro: ``parse_qs_single("=value")`` stored ``{"": "value"}``.
+    An empty key is never read downstream, so keeping it only wastes
+    memory and risks confusion with a real parameter.
+    """
+    from src.parsers.base import parse_qs_single
+
+    assert parse_qs_single("=value") == {}
+    assert parse_qs_single("%20=1") == {}
+    assert parse_qs_single("=value&sni=a.com") == {"sni": "a.com"}
+    assert parse_qs_single("sni=a.com&=value") == {"sni": "a.com"}
+    # Normal pairs still work, first wins.
+    assert parse_qs_single("a=1&a=2") == {"a": "1"}

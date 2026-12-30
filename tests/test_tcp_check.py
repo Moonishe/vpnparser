@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import socket
+import time
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
@@ -12,7 +13,11 @@ import pytest
 from src.parsers.base import Config
 from src.validators import address_guard
 from src.validators.tcp_check import (
+    _NO_VERDICT_PIN,
+    _NO_VERDICT_PROXY,
+    _last_no_verdict_reason,
     _open_connection_direct,
+    _open_connection_via_socks,
     tcp_check,
     validate_configs_tcp,
 )
@@ -26,6 +31,29 @@ def _no_real_dns(monkeypatch: pytest.MonkeyPatch) -> None:
         return ["93.184.216.34"]
 
     monkeypatch.setattr(address_guard, "resolve_host_addresses", _resolve)
+
+
+#: Long enough to cross a whole tick of the coarsest clock any supported host
+#: has. Windows' ``time.monotonic()`` is ``GetTickCount64``/1000, so it moves in
+#: ~15.6 ms steps: a "short" sleep such as 2 ms can leave it completely
+#: unchanged, and a sub-millisecond budget then fits an arbitrary number of
+#: attempts. 50 ms guarantees at least one tick on Windows and is 50 000 ticks
+#: of headroom on a nanosecond-resolution clock.
+_WALL_CLOCK_TICK = 0.05
+
+
+def _burn_wall_clock() -> None:
+    """Advance the clock the per-config wall deadline is measured against.
+
+    The TCP stage reads ``asyncio.get_running_loop().time()`` inline, so there
+    is no clock object to substitute the way the TLS stage's ``time`` can be
+    substituted. A *blocking* sleep is the honest equivalent: the fake attempt
+    occupies the coroutine without yielding, and the clock the deadline
+    compares against really does move. ``await asyncio.sleep(...)`` was wrong on
+    two counts — it yielded (so ``asyncio.timeout`` could fire for its own
+    reasons) and, on Windows, it did not move a clock measured at 15.6 ms.
+    """
+    time.sleep(_WALL_CLOCK_TICK)
 
 
 # ===========================================================================
@@ -404,6 +432,57 @@ class TestValidateConfigsTcp:
         assert len(result) == 1
         # With 3 proxies and attempts=0, should try all 3
         assert len(used_proxies) == 3
+
+    @pytest.mark.asyncio
+    async def test_proxy_attempts_per_config_zero_has_no_hidden_cap(self) -> None:
+        configs = [Config("vless", "a.example", 443, "uuid")]
+        proxy_urls = [f"socks5://p{index}:1080" for index in range(15)]
+        used_proxies: list[str | None] = []
+
+        async def fake_tcp_check(
+            host, port, timeout=3.0, proxy_url=None, resolve_timeout=5.0, **_kw
+        ):
+            used_proxies.append(proxy_url)
+            return (proxy_url == proxy_urls[-1], 5.0)
+
+        with patch(
+            "src.validators.tcp_check.tcp_check",
+            new=fake_tcp_check,
+        ):
+            result = await validate_configs_tcp(
+                configs,
+                proxy_urls=proxy_urls,
+                proxy_attempts_per_config=0,
+            )
+        assert result == configs
+        assert used_proxies == proxy_urls
+
+    @pytest.mark.asyncio
+    async def test_proxy_pool_zero_has_wall_deadline(self, monkeypatch) -> None:
+        monkeypatch.setattr("src.validators.tcp_check._POOL_WALL_MIN_SECONDS", 0.01)
+        monkeypatch.setattr("src.validators.tcp_check._POOL_WALL_GRACE_SECONDS", 0.0)
+        cfg = Config("vless", "a.example", 443, "uuid")
+        proxy_urls = [f"socks5://p{index}:1080" for index in range(1000)]
+        calls = 0
+
+        async def _slow(*_args, **_kwargs):
+            nonlocal calls
+            calls += 1
+            _burn_wall_clock()
+            return (False, None)
+
+        with patch("src.validators.tcp_check.tcp_check", new=_slow):
+            result = await validate_configs_tcp(
+                [cfg],
+                proxy_urls=proxy_urls,
+                proxy_attempts_per_config=0,
+                timeout=0.001,
+            )
+        assert result == []
+        # One attempt is enough: it consumes the whole 10 ms budget, and the
+        # 1000-candidate sweep is abandoned instead of dialled.
+        assert calls == 1
+        assert cfg.is_alive is None
 
     @pytest.mark.asyncio
     async def test_first_proxy_succeeds(self) -> None:
@@ -915,3 +994,363 @@ class TestTcpCheckPinAddressFalse:
             assert probe.await_args.kwargs["pin_address"] is False
             await validate_configs_tcp([cfg], check_hostnames=True)
             assert probe.await_args.kwargs["pin_address"] is True
+
+
+@pytest.mark.asyncio
+async def test_socks_wrap_failure_closes_raw_socket() -> None:
+    raw_socket = MagicMock()
+    proxy = MagicMock()
+    proxy.connect = AsyncMock(return_value=raw_socket)
+    with (
+        patch(
+            "python_socks.async_.asyncio.Proxy.from_url",
+            return_value=proxy,
+        ),
+        patch(
+            "src.validators.tcp_check.asyncio.open_connection",
+            new=AsyncMock(side_effect=OSError("wrap failed")),
+        ),
+    ):
+        with pytest.raises(OSError, match="wrap failed"):
+            await _open_connection_via_socks(
+                "example.com", 443, "socks5://proxy.example:1080"
+            )
+    raw_socket.close.assert_called_once()
+
+
+@pytest.mark.asyncio
+async def test_tcp_check_tries_every_pinned_address() -> None:
+    attempts: list[str] = []
+
+    async def _direct(host: str, _port: int) -> tuple[MagicMock, MagicMock]:
+        attempts.append(host)
+        if host == "192.0.2.1":
+            raise OSError("first address unavailable")
+        return MagicMock(), MagicMock()
+
+    with (
+        patch(
+            "src.validators.tcp_check.resolve_pinned_addresses",
+            new=AsyncMock(return_value=["192.0.2.1", "93.184.216.34"]),
+        ),
+        patch(
+            "src.validators.tcp_check._open_connection_direct",
+            new=_direct,
+        ),
+    ):
+        alive, latency = await tcp_check("dual.example", 443)
+    assert alive is True
+    assert latency is not None
+    assert attempts == ["192.0.2.1", "93.184.216.34"]
+
+
+@pytest.mark.asyncio
+async def test_tcp_pool_deadline_expiry_produces_no_verdict(monkeypatch) -> None:
+    monkeypatch.setattr("src.validators.tcp_check._POOL_WALL_MIN_SECONDS", 0.0)
+    monkeypatch.setattr("src.validators.tcp_check._POOL_WALL_GRACE_SECONDS", 0.0)
+    cfg = Config("vless", "a.example", 443, "uuid")
+    calls = 0
+
+    async def _never_called(*_args: object, **_kwargs: object) -> tuple[bool, None]:
+        nonlocal calls
+        calls += 1
+        return False, None
+
+    with patch("src.validators.tcp_check.tcp_check", new=_never_called):
+        result = await validate_configs_tcp(
+            [cfg],
+            timeout=0.0,
+            proxy_urls=["socks5://p1:1080", "socks5://p2:1080"],
+            proxy_attempts_per_config=0,
+        )
+    assert result == []
+    assert calls == 0
+    assert cfg.is_alive is None
+
+
+@pytest.mark.asyncio
+async def test_tcp_no_verdict_does_not_retry_other_pool_entries() -> None:
+    cfg = Config("vless", "a.example", 443, "uuid")
+    used: list[str | None] = []
+
+    async def _no_verdict(
+        *_args: object, proxy_url: str | None = None, **_kwargs: object
+    ):
+        used.append(proxy_url)
+        return None, None
+
+    with patch("src.validators.tcp_check.tcp_check", new=_no_verdict):
+        result = await validate_configs_tcp(
+            [cfg],
+            proxy_urls=["socks5://p1:1080", "socks5://p2:1080"],
+            proxy_attempts_per_config=0,
+        )
+    assert result == []
+    assert used == ["socks5://p1:1080"]
+    assert cfg.is_alive is None
+
+
+async def test_finite_proxy_attempts_share_one_per_config_ceiling(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A FINITE ``proxy_attempts_per_config`` is bounded too.
+
+    The wall-clock ceiling existed only for the "try the whole pool" mode, so
+    the shipped multi-proxy settings (2-3 attempts per config) had none: N
+    candidates x (connect timeout + SOCKS grace) held a stage semaphore slot
+    for N*(timeout+5) seconds per config, and each of those seconds is a second
+    no other candidate is probed.
+    """
+    monkeypatch.setattr("src.validators.tcp_check._POOL_WALL_MIN_SECONDS", 0.0)
+    monkeypatch.setattr("src.validators.tcp_check._POOL_WALL_GRACE_SECONDS", 0.0)
+    cfg = Config("vless", "a.example", 443, "uuid")
+    proxy_urls = [f"socks5://p{index}:1080" for index in range(20)]
+    calls = 0
+
+    async def _slow(*_args: object, **_kwargs: object) -> tuple[bool, None]:
+        nonlocal calls
+        calls += 1
+        _burn_wall_clock()
+        return (False, None)
+
+    with patch("src.validators.tcp_check.tcp_check", new=_slow):
+        result = await validate_configs_tcp(
+            [cfg],
+            proxy_urls=proxy_urls,
+            proxy_attempts_per_config=20,
+            timeout=0.001,
+        )
+    # The ceiling is one attempt wide, and the clock the attempt burns is the
+    # loop's own, so the count is exact rather than "fewer than 20, somewhere
+    # between" — a range that a 1 ms budget on a 15.6 ms-resolution Windows
+    # clock could not guarantee.
+    assert calls == 1
+    # ...and exhausting it is a NO VERDICT, not a dead config.
+    assert result == []
+    assert cfg.is_alive is None
+
+
+async def test_finite_proxy_attempts_still_reach_a_late_proxy() -> None:
+    """The ceiling must not shrink a healthy multi-proxy sweep to one try."""
+    cfg = Config("vless", "a.example", 443, "uuid")
+    proxy_urls = ["socks5://p1:1080", "socks5://p2:1080", "socks5://p3:1080"]
+    used: list[str | None] = []
+
+    async def _second_proxy_works(
+        *_args: object, proxy_url: str | None = None, **_kwargs: object
+    ) -> tuple[bool, float]:
+        used.append(proxy_url)
+        return (proxy_url == "socks5://p2:1080", 5.0)
+
+    with patch("src.validators.tcp_check.tcp_check", new=_second_proxy_works):
+        result = await validate_configs_tcp(
+            [cfg],
+            proxy_urls=proxy_urls,
+            proxy_attempts_per_config=3,
+        )
+    assert result == [cfg]
+    assert used == ["socks5://p1:1080", "socks5://p2:1080"]
+
+
+async def test_single_proxy_attempt_keeps_the_unbounded_path() -> None:
+    """One candidate costs at most one attempt — no ceiling needed."""
+    cfg = Config("vless", "a.example", 443, "uuid")
+    calls = 0
+
+    async def _counting(*_args: object, **_kwargs: object) -> tuple[bool, float]:
+        nonlocal calls
+        calls += 1
+        _burn_wall_clock()
+        return (True, 1.0)
+
+    with patch("src.validators.tcp_check.tcp_check", new=_counting):
+        result = await validate_configs_tcp(
+            [cfg],
+            proxy_urls=["socks5://p1:1080"],
+            proxy_attempts_per_config=1,
+            timeout=0.001,
+        )
+    assert result == [cfg]
+    assert calls == 1
+
+
+@pytest.mark.asyncio
+async def test_tcp_cancellation_reaps_waiting_tasks(monkeypatch) -> None:
+    cfg = Config("vless", "slow.example", 443, "uuid")
+
+    async def _slow_check(*_args: object, **_kwargs: object) -> tuple[bool, None]:
+        await asyncio.sleep(10)
+        return True, 1.0
+
+    async def _cancel_wait(_fs: object, *, return_when: object = None) -> None:
+        raise asyncio.CancelledError
+
+    with (
+        patch("src.validators.tcp_check.tcp_check", new=_slow_check),
+        patch("src.validators.tcp_check.asyncio.wait", new=_cancel_wait),
+    ):
+        with pytest.raises(asyncio.CancelledError):
+            await validate_configs_tcp([cfg], max_alive=1, concurrency=1)
+    assert cfg.is_alive is None
+
+
+@pytest.mark.asyncio
+async def test_tcp_corrupt_proxy_baseline_does_not_crash() -> None:
+    """A non-numeric proxy latency baseline must not abort the TCP stage.
+
+    Reproduction: proxy_latency_ms={"socks5://1.2.3.4:1080": "bad"} raised
+    ValueError inside the per-config handler, which gather() captured as a
+    per-config exception and left the config with no verdict. Fail-closed to
+    zero so the raw measurement stands and the config is still judged.
+    """
+    from src.validators import tcp_check as tcp_module
+
+    async def _ok_check(*_args: object, **_kwargs: object) -> tuple[bool, float]:
+        return True, 100.0
+
+    cfg = Config("vless", "93.184.216.34", 443, "uuid")
+    with patch.object(tcp_module, "tcp_check", new=_ok_check):
+        result = await validate_configs_tcp(
+            [cfg],
+            proxy_urls=["socks5://1.2.3.4:1080"],
+            proxy_attempts_per_config=1,
+            proxy_latency_ms={"socks5://1.2.3.4:1080": "bad"},  # type: ignore[dict-item]
+        )
+    assert result == [cfg]
+    assert cfg.is_alive is True
+    assert cfg.latency_ms == 100.0
+
+
+@pytest.mark.asyncio
+async def test_tcp_non_finite_proxy_baseline_is_ignored() -> None:
+    """NaN/inf baselines are treated as zero (raw latency stands)."""
+    from src.validators import tcp_check as tcp_module
+
+    async def _ok_check(*_args: object, **_kwargs: object) -> tuple[bool, float]:
+        return True, 50.0
+
+    cfg = Config("vless", "93.184.216.34", 443, "uuid")
+    with patch.object(tcp_module, "tcp_check", new=_ok_check):
+        result = await validate_configs_tcp(
+            [cfg],
+            proxy_urls=["socks5://1.2.3.4:1080"],
+            proxy_attempts_per_config=1,
+            proxy_latency_ms={"socks5://1.2.3.4:1080": float("inf")},
+        )
+    assert result == [cfg]
+    assert cfg.latency_ms == 50.0
+
+
+# ===========================================================================
+# A failing SOCKS hop is not a verdict about the config
+# ===========================================================================
+
+
+@pytest.mark.asyncio
+async def test_proxy_connection_error_is_no_verdict_not_dead() -> None:
+    """The proxy refusing us says nothing about the destination server.
+
+    ``ProxyConnectionError`` subclasses ``OSError`` (and ``ProxyTimeoutError``
+    subclasses ``TimeoutError``), so both used to be caught by the ordinary
+    connect handlers and reported as ``is_alive=False``. The health history
+    then banned live configs after two runs because a free pool entry died.
+    """
+    from python_socks import ProxyConnectionError
+
+    async def _proxy_refused(*_args: object, **_kwargs: object) -> object:
+        raise ProxyConnectionError(111, "proxy refused the connection")
+
+    with patch(
+        "src.validators.tcp_check._open_connection_via_socks", new=_proxy_refused
+    ):
+        alive, latency = await tcp_check(
+            "93.184.216.34", 443, proxy_url="socks5://dead.example:1080"
+        )
+    assert alive is None
+    assert latency is None
+
+
+@pytest.mark.asyncio
+async def test_proxy_timeout_is_no_verdict_not_dead() -> None:
+    from python_socks import ProxyConnectionError, ProxyError, ProxyTimeoutError
+
+    async def _proxy_timed_out(*_args: object, **_kwargs: object) -> object:
+        raise ProxyTimeoutError("handshake timed out")
+
+    with (
+        patch(
+            "src.validators.tcp_check._open_connection_via_socks", new=_proxy_timed_out
+        ),
+        patch(
+            "src.validators.tcp_check._proxy_error_types",
+            new=lambda: (ProxyTimeoutError, ProxyConnectionError, ProxyError),
+        ),
+    ):
+        alive, _latency = await tcp_check(
+            "93.184.216.34", 443, proxy_url="socks5://slow.example:1080"
+        )
+    assert alive is None
+
+
+@pytest.mark.asyncio
+async def test_dead_destination_through_working_proxy_is_still_dead() -> None:
+    """A real refusal by the TARGET keeps the dead verdict (it is a verdict)."""
+
+    async def _refused(*_args: object, **_kwargs: object) -> object:
+        raise ConnectionRefusedError("target refused")
+
+    with patch("src.validators.tcp_check._open_connection_via_socks", new=_refused):
+        alive, latency = await tcp_check(
+            "93.184.216.34", 443, proxy_url="socks5://good.example:1080"
+        )
+    assert alive is False
+    assert latency is None
+
+
+@pytest.mark.asyncio
+async def test_pool_falls_through_a_failed_proxy_to_the_next_entry() -> None:
+    """One bad pool entry must not spend the config's whole verdict."""
+    cfg = Config("vless", "93.184.216.34", 443, "uuid")
+    used: list[str | None] = []
+
+    async def _check(
+        *_args: object, proxy_url: str | None = None, **_kwargs: object
+    ) -> tuple[bool | None, float | None]:
+        used.append(proxy_url)
+        if proxy_url == "socks5://p1:1080":
+            _last_no_verdict_reason.set(_NO_VERDICT_PROXY)
+            return None, None
+        return True, 5.0
+
+    with patch("src.validators.tcp_check.tcp_check", new=_check):
+        result = await validate_configs_tcp(
+            [cfg],
+            proxy_urls=["socks5://p1:1080", "socks5://p2:1080"],
+            proxy_attempts_per_config=0,
+        )
+    assert result == [cfg]
+    assert used == ["socks5://p1:1080", "socks5://p2:1080"]
+    assert cfg.is_alive is True
+
+
+@pytest.mark.asyncio
+async def test_pool_stops_on_a_pin_failure_instead_of_trying_every_entry() -> None:
+    """A DNS-pin failure is deterministic per host: retrying cannot help."""
+    cfg = Config("vless", "a.example", 443, "uuid")
+    calls = 0
+
+    async def _check(*_args: object, **_kwargs: object) -> tuple[None, None]:
+        nonlocal calls
+        calls += 1
+        _last_no_verdict_reason.set(_NO_VERDICT_PIN)
+        return None, None
+
+    with patch("src.validators.tcp_check.tcp_check", new=_check):
+        result = await validate_configs_tcp(
+            [cfg],
+            proxy_urls=["socks5://p1:1080", "socks5://p2:1080", "socks5://p3:1080"],
+            proxy_attempts_per_config=0,
+        )
+    assert result == []
+    assert calls == 1
+    assert cfg.is_alive is None

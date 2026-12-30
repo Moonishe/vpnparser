@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import inspect
 import logging
 import time
 from typing import Any
@@ -10,10 +11,15 @@ from src.parsers.base import Config
 from src.scheduler.context import PipelineContext
 from src.scheduler.health_history import HealthHistory
 from src.scheduler.stages.base import PipelineStage
-from src.scheduler.stages.liveness_pool import LivenessPoolMixin
-from src.scheduler.stages.liveness_stages import LivenessStagesMixin, _ProbeLog
+from src.scheduler.stages.liveness_pool import LivenessPoolMixin, PoolPrecheck
+from src.scheduler.stages.liveness_stages import (
+    LivenessStagesMixin,
+    _by_list_setting,
+    _ProbeLog,
+)
 from src.sources.list_types import normalize_list_type
 from src.validators.address_guard import clear_verdict_cache
+from src.validators.proxy_pool import proxy_url_is_usable
 
 logger = logging.getLogger(__name__)
 
@@ -45,13 +51,18 @@ class LivenessValidator(LivenessPoolMixin, LivenessStagesMixin, PipelineStage):
         #: Config keys already given a health verdict in this run — see the
         #: dedup comment where update() is called.
         self._health_update_seen: set[str] = set()
+        self._source_health_pending: list[tuple[list[Config], dict[str, Any]]] = []
+        self._defer_source_health = False
+        self._health_async_loaded = False
         #: Pool rebuild budget per run (max 3): free SOCKS lists burn out
         #: within minutes, so one refill per run was not enough — the second
         #: degraded list rode on corpses again. Counter, not a bool flag.
         self._pool_refetch_count: int = 0
+        self._pool_probe_health_trusted = True
         self._validator_proxy_urls_cache: list[str] | None = None
         self._proxy_health_history: Any | None = None
         self._proxy_health_file: str | None = None
+        self._pool_precheck = PoolPrecheck()
         self._init_proxy_health_history()
 
     #: Max pool rebuilds per run (refill + empty-list recovery share it).
@@ -107,9 +118,228 @@ class LivenessValidator(LivenessPoolMixin, LivenessStagesMixin, PipelineStage):
         threshold = self._as_int(raw, 1, minimum=1)
         return min(threshold, total)
 
+    def _pool_below_min_threshold(self, pool_cfg: dict[str, Any]) -> int:
+        # Mirrors the search defaults in LivenessPoolMixin so a config that
+        # omits min_proxies is compared against the same floor the search used.
+        max_proxies = self._as_int(pool_cfg.get("max_proxies"), 20, minimum=1)
+        return self._as_int(
+            pool_cfg.get("min_proxies"),
+            min(10, max_proxies),
+            minimum=1,
+        )
+
     def reset_proxy_cache(self) -> None:
         """Clear cached proxy URLs so they are re-fetched on the next run."""
         self._validator_proxy_urls_cache = None
+
+    async def _load_health_async(self) -> None:
+        if self._health_async_loaded:
+            return
+        loader = getattr(self.health, "load_async", None)
+        if loader is None:
+            return
+        result = loader()
+        if inspect.isawaitable(result):
+            await result
+        self._health_async_loaded = True
+
+    def _queue_source_health(
+        self,
+        configs: list[Config],
+        stats: dict[str, Any],
+    ) -> None:
+        if not configs:
+            return
+        self._source_health_pending.append((list(configs), stats))
+
+    def _invalidate_pool_probe_health(
+        self,
+        probe_log: _ProbeLog,
+        reason: str,
+    ) -> None:
+        self._pool_probe_health_trusted = False
+        probe_log.configs.clear()
+        probe_log.stats["pool_probe_health_discarded"] = reason
+
+    def _restore_pool_probe_health(self) -> None:
+        self._pool_probe_health_trusted = True
+
+    def _pool_collapsed(
+        self,
+        proxy_urls: list[str],
+        pool_cfg: dict[str, Any],
+        *,
+        previous_urls: list[str] | None = None,
+        precheck: PoolPrecheck | None = None,
+    ) -> bool:
+        """Whether a post-probe self-check left the pool genuinely unusable.
+
+        A single proxy dying is normal for a free SOCKS list and says nothing
+        about the endpoints that were just probed, so it must not discard the
+        run's verdicts. Only a real collapse does, and the contract is ordered —
+        the first clause that matches decides:
+
+        1. **Nothing usable is left**: ``proxy_urls`` holds no entry at all, so
+           the list has no proxy left to be probed through and the verdicts it
+           collected cannot speak for the endpoints.
+        2. **Only the operator proxy is left**: the self-check never dials
+           ``validator.proxy_url``, so it cannot speak for the free pool and an
+           operator proxy alone is not a pool death.
+        3. **The probed pool is gone**: at least one entry of it was actually
+           dialled and none of those is in the survivor list. Entries a rebuild
+           brought in are not survivors of the pool the probes ran through, so
+           their verdicts are void.
+        4. **Below the effective floor** ``min(configured min_proxies,
+           checkable)``: capping the operator floor by what the pool actually
+           held is what lets a one-to-three-proxy deployment keep its verdicts,
+           while an established pool — one that did reach ``min_proxies`` — is
+           still judged against that floor, so falling under it is a collapse.
+
+        ``previous_urls`` is the pool that entered the self-check;
+        ``precheck`` is that self-check's accounting (:class:`PoolPrecheck`).
+        The floor is capped by ``precheck.checkable``, not by the raw previous
+        size, because an entry the check could not attempt is neither a
+        survivor nor a death: counting it would shrink the floor and turn
+        "unknown" into a collapse. A measured ``checkable`` of zero (a pool the
+        check could not attempt at all) is knowledge and not a missing value:
+        its floor is zero, so only clause 1 can call it a collapse. Without a
+        ``precheck`` the previous list is taken at face value — every entry
+        counts as checkable, and an empty one leaves the configured floor
+        standing — which is all a caller that only knows the pool size can
+        honestly claim.
+
+        The explicit proxy is excluded from both counts — it is the one entry
+        the self-check never dials.
+        """
+        explicit = self._explicit_proxy_url()
+        survivors = [url for url in proxy_urls if url and url != explicit]
+        if not any(url for url in proxy_urls):
+            return True
+        if not survivors:
+            return False
+        previous = [url for url in (previous_urls or []) if url and url != explicit]
+        if precheck is not None:
+            checkable_urls = set(precheck.checkable_urls)
+            checkable = precheck.checkable
+        else:
+            checkable_urls = set(previous)
+            checkable = len(previous)
+        if checkable > 0 and not checkable_urls.intersection(survivors):
+            return True
+        floor = self._pool_below_min_threshold(pool_cfg)
+        if precheck is not None:
+            floor = min(floor, checkable)
+        elif previous:
+            floor = min(floor, len(previous))
+        return len(survivors) < floor
+
+    async def _finalize_pool_probe_health(
+        self,
+        label: str,
+        probe_log: _ProbeLog,
+    ) -> None:
+        pool_cfg = self._proxy_pool_config()
+        if (
+            not self._pool_probe_health_trusted
+            or not self._as_bool(pool_cfg.get("enabled"), False)
+            or not any(cfg.is_alive is False for cfg in probe_log.configs)
+        ):
+            return
+        cached = list(self._validator_proxy_urls_cache or [])
+        urls, _death_detected = await self._ensure_proxy_pool_available(label, cached)
+        # The self-check just overwrote the accounting, so the collapse rule
+        # reads it back from the instance rather than from a local captured
+        # before the call.
+        precheck = self._pool_precheck
+        # Only a collapsed pool invalidates the verdicts: the deaths it
+        # records are then the likely cause of every is_alive=False, and
+        # keeping them would ban healthy endpoints for a proxy outage.
+        if self._pool_collapsed(
+            urls,
+            pool_cfg,
+            previous_urls=cached,
+            precheck=precheck,
+        ):
+            logger.warning(
+                "%s pool collapse: %d/%d checkable proxies survived the "
+                "post-probe self-check (min_proxies=%d, %d of %d entries were "
+                "uncheckable) — the list's %d probe verdict(s) are discarded.",
+                label,
+                precheck.alive,
+                precheck.checkable,
+                self._pool_below_min_threshold(pool_cfg),
+                precheck.uncheckable,
+                precheck.attempted,
+                len(probe_log.configs),
+            )
+            self._invalidate_pool_probe_health(probe_log, "pool_died_during_probe")
+
+    def _flush_source_health(self) -> None:
+        if not self._source_health_pending:
+            return
+        pending = self._source_health_pending
+        self._source_health_pending = []
+        unique: list[Config] = []
+        seen: set[tuple[str, str]] = set()
+        for configs, _stats in pending:
+            for cfg in configs:
+                if cfg.is_alive is None:
+                    continue
+                # Keyed by (config, source), not by config alone: the same
+                # endpoint routinely arrives from several sources, and
+                # per-source health is what the ban/disable decisions read. A
+                # config-only key let the first source's copy suppress the
+                # rest, so a source that only ever republished a failing
+                # endpoint was never credited with the failure and never
+                # accumulated the bad runs needed to be disabled.
+                key = (
+                    HealthHistory.config_key(cfg),
+                    str(getattr(cfg, "source_name", "?") or "?"),
+                )
+                if key in seen:
+                    continue
+                seen.add(key)
+                unique.append(cfg)
+        if not unique:
+            return
+        if self._defer_source_health:
+            target_stats: dict[str, Any] = {
+                "lists": self.context.liveness_stats.get("lists", {}),
+            }
+        else:
+            target_stats = pending[-1][1]
+        if self._update_source_health_callback:
+            self._update_source_health_callback(unique, target_stats)
+        else:
+            self.health.update_sources(unique, target_stats)
+        source_stats: dict[str, dict[str, int]] = {}
+        for cfg in unique:
+            if cfg.is_alive is None:
+                continue
+            source = str(getattr(cfg, "source_name", "?") or "?")
+            if source.startswith("published-"):
+                continue
+            item = source_stats.setdefault(source, {"checked": 0, "alive": 0})
+            item["checked"] += 1
+            if cfg.is_alive:
+                item["alive"] += 1
+        target_stats["sources"] = source_stats
+        for configs, stats in pending:
+            calculator = getattr(self.health, "source_run_stats", None)
+            calculated = calculator(configs) if callable(calculator) else None
+            if not isinstance(calculated, dict):
+                calculated = {}
+                for cfg in configs:
+                    if cfg.is_alive is None:
+                        continue
+                    source = str(getattr(cfg, "source_name", "?") or "?")
+                    if source.startswith("published-"):
+                        continue
+                    item = calculated.setdefault(source, {"checked": 0, "alive": 0})
+                    item["checked"] += 1
+                    if cfg.is_alive:
+                        item["alive"] += 1
+            stats["sources"] = calculated
 
     def save_proxy_health_history(self) -> None:
         if self._proxy_health_history is None or not self._proxy_health_file:
@@ -140,21 +370,23 @@ class LivenessValidator(LivenessPoolMixin, LivenessStagesMixin, PipelineStage):
         self,
         configs_by_list: dict[str, list[Config]],
     ) -> dict[str, list[Config]]:
-        # Verdicts from a previous run must not ride into this one: the cache
-        # is keyed by host only, and a rebinding host could keep a stale
-        # "public" verdict across run boundaries in --continuous mode.
         clear_verdict_cache()
         self._health_update_seen = set()
+        self._source_health_pending = []
+        self._health_async_loaded = False
         self._pool_refetch_count = 0
+        await self._load_health_async()
         vcfg = self._section("validator")
         tcp_enabled = self._as_bool(vcfg.get("tcp_enabled"), False)
         tls_enabled = self._as_bool(vcfg.get("tls_enabled"), False)
         xray_enabled = self._as_bool(vcfg.get("xray_enabled"), False)
+        singbox_enabled = self._as_bool(vcfg.get("singbox_enabled"), False)
         pool_cfg = self._proxy_pool_config()
         self.context.liveness_stats = {
             "tcp_enabled": tcp_enabled,
             "tls_enabled": tls_enabled,
             "xray_enabled": xray_enabled,
+            "singbox_enabled": singbox_enabled,
             "fail_open_on_low_alive": self._as_bool(
                 vcfg.get("fail_open_on_low_alive"),
                 False,
@@ -163,8 +395,6 @@ class LivenessValidator(LivenessPoolMixin, LivenessStagesMixin, PipelineStage):
                 vcfg.get("drop_unchecked_after_tls"),
                 False,
             ),
-            # Defaults must mirror the ones used by the actual check calls below,
-            # otherwise run-summary.json reports settings that were never used.
             "proxy_pool_enabled": self._as_bool(pool_cfg.get("enabled"), False),
             "proxy_pool_required": self._as_bool(pool_cfg.get("required"), False),
             "proxy_pool_validate": self._as_bool(pool_cfg.get("validate"), True),
@@ -180,54 +410,77 @@ class LivenessValidator(LivenessPoolMixin, LivenessStagesMixin, PipelineStage):
             ),
             "check_hostnames": self._as_bool(vcfg.get("check_hostnames"), True),
             "resolve_timeout": self._as_float(
-                vcfg.get("resolve_timeout"), 5.0, minimum=0.1
+                vcfg.get("resolve_timeout"),
+                5.0,
+                minimum=0.1,
             ),
             "proxy_count": 0,
             "lists": {},
         }
-        if not tcp_enabled and not tls_enabled and not xray_enabled:
-            self.context.liveness_stats["status"] = "disabled"
-            logger.warning(
-                "Liveness validation fully disabled (tcp/tls/xray all off): no "
-                "config can be verified alive. Marking every config not-alive so "
-                "it is excluded from the subscription rather than published "
-                "unverified (fail-closed); the publish floor keeps the last good "
-                "subscription intact."
-            )
-            for _list_configs in configs_by_list.values():
-                for _cfg in _list_configs:
-                    _cfg.is_alive = False
-            return configs_by_list
-        self.context.liveness_stats["status"] = "enabled"
-
-        validated: dict[str, list[Config]] = {}
-        for list_type, configs in configs_by_list.items():
-            alive = await self.validate_configs(
-                list(configs),
-                label=list_type,
-                tcp_enabled=tcp_enabled,
-                tls_enabled=tls_enabled,
-                xray_enabled=xray_enabled,
-            )
-            if alive:
-                validated[list_type] = alive
-                # A collapsed-but-nonempty list is the same dead-pool signal
-                # as an empty one: 1 survivor out of hundreds means the pool
-                # died mid-run, not that the input is 99% dead. Recover now
-                # so the next list does not ride on corpses.
-                if self._pool_degraded(len(alive), len(configs)):
+        self._defer_source_health = True
+        try:
+            if (
+                not tcp_enabled
+                and not tls_enabled
+                and not xray_enabled
+                and not singbox_enabled
+            ):
+                self.context.liveness_stats["status"] = "disabled"
+                logger.warning(
+                    "Liveness validation fully disabled (tcp/tls/xray all off): "
+                    "no config can be verified alive. Marking every config "
+                    "not-alive so it is excluded from the subscription."
+                )
+                for list_configs in configs_by_list.values():
+                    for cfg in list_configs:
+                        cfg.is_alive = False
+                return configs_by_list
+            self.context.liveness_stats["status"] = "enabled"
+            validated: dict[str, list[Config]] = {}
+            for list_type, configs in configs_by_list.items():
+                alive = await self.validate_configs(
+                    list(configs),
+                    label=list_type,
+                    tcp_enabled=tcp_enabled,
+                    tls_enabled=tls_enabled,
+                    xray_enabled=xray_enabled,
+                    singbox_enabled=singbox_enabled,
+                )
+                # The degraded watchdog must measure survivors against the
+                # configs actually PROBED, not the raw input list: candidate
+                # caps and xray_max_alive legitimately cut 200 inputs down to
+                # 30 checks, and 30/30 alive is a healthy pool, not a collapse.
+                list_stats = self.context.liveness_stats.get("lists", {}).get(
+                    list_type, {}
+                )
+                checked = (
+                    list_stats.get("checked") if isinstance(list_stats, dict) else None
+                )
+                checked_count = (
+                    checked
+                    if isinstance(checked, int)
+                    and not isinstance(checked, bool)
+                    and checked > 0
+                    else len(configs)
+                )
+                if alive:
+                    validated[list_type] = alive
+                    if self._pool_degraded(len(alive), checked_count):
+                        await self._call_pool_watchdog(
+                            list_type,
+                            alive_count=len(alive),
+                            checked_count=checked_count,
+                        )
+                else:
                     await self._call_pool_watchdog(
                         list_type,
-                        alive_count=len(alive),
-                        checked_count=len(configs),
+                        alive_count=0,
+                        checked_count=checked_count,
                     )
-            else:
-                await self._call_pool_watchdog(
-                    list_type,
-                    alive_count=0,
-                    checked_count=len(configs),
-                )
-        return validated
+            return validated
+        finally:
+            self._flush_source_health()
+            self._defer_source_health = False
 
     async def _call_pool_watchdog(
         self,
@@ -248,7 +501,16 @@ class LivenessValidator(LivenessPoolMixin, LivenessStagesMixin, PipelineStage):
                 alive_count=alive_count,
                 checked_count=checked_count,
             )
-        except TypeError:
+        except TypeError as exc:
+            # Only a legacy one-arg signature is retried; any other TypeError
+            # (a bug inside the watchdog) must propagate, not be swallowed
+            # into a second, also-failing call.
+            msg = str(exc)
+            if (
+                "unexpected keyword argument" not in msg
+                and "positional argument" not in msg
+            ):
+                raise
             await self._pool_died_after_empty_list(label)
 
     async def validate_configs(
@@ -259,6 +521,7 @@ class LivenessValidator(LivenessPoolMixin, LivenessStagesMixin, PipelineStage):
         tcp_enabled: bool,
         tls_enabled: bool,
         xray_enabled: bool = False,
+        singbox_enabled: bool = False,
     ) -> list[Config]:
         """Validate one list and keep the health history in sync.
 
@@ -275,12 +538,20 @@ class LivenessValidator(LivenessPoolMixin, LivenessStagesMixin, PipelineStage):
             label: List label used for logging and per-list statistics.
             tcp_enabled: Run the TCP connect check.
             tls_enabled: Run the TLS handshake check.
-            xray_enabled: Run the Xray probe.
+            xray_enabled: Run the Xray protocol set.
+            singbox_enabled: Run the sing-box protocol set.
 
         Returns:
             The configs that survived every enabled check.
         """
+        await self._load_health_async()
+        if not singbox_enabled:
+            singbox_enabled = self._as_bool(
+                self._section("validator").get("singbox_enabled"),
+                False,
+            )
         probe_log = _ProbeLog()
+        self._pool_probe_health_trusted = True
         stage_started = time.monotonic()
         # Set inside the Xray branch once its health update consumed the
         # configs. That update registers every attempted config in
@@ -294,6 +565,7 @@ class LivenessValidator(LivenessPoolMixin, LivenessStagesMixin, PipelineStage):
                 tcp_enabled=tcp_enabled,
                 tls_enabled=tls_enabled,
                 xray_enabled=xray_enabled,
+                singbox_enabled=singbox_enabled,
                 probe_log=probe_log,
             )
         finally:
@@ -305,6 +577,7 @@ class LivenessValidator(LivenessPoolMixin, LivenessStagesMixin, PipelineStage):
                     time.monotonic() - stage_started,
                     1,
                 )
+            await self._finalize_pool_probe_health(label, probe_log)
             # Always record the TCP/TLS verdicts here. The old gate ran this
             # only when the Xray branch had not consumed the probe log, but
             # that branch records health for its own attempted subset only:
@@ -315,7 +588,9 @@ class LivenessValidator(LivenessPoolMixin, LivenessStagesMixin, PipelineStage):
             # via _health_update_seen, so a verdict the Xray branch already
             # recorded is skipped here, no matter which stages ran.
             self._record_probe_health(probe_log)
-        if self._xray_stage_consumed_probe_log or not probe_log.configs:
+            if not self._defer_source_health:
+                self._flush_source_health()
+        if self._xray_stage_consumed_probe_log:
             # The Xray branch applied the health-ban filter itself; only a
             # run whose verdicts came from TCP/TLS alone drops here.
             return result
@@ -324,6 +599,10 @@ class LivenessValidator(LivenessPoolMixin, LivenessStagesMixin, PipelineStage):
         # runs (mirrors the post-Xray filter): only configs the probes never
         # judged are still ban-filtered.
         fresh_alive_ids = {id(cfg) for cfg in probe_log.configs if cfg.is_alive}
+        # An EMPTY fresh_alive_ids is the no-verdict fail-open: nothing was
+        # proved, so there is no fresh evidence to exempt anyone and stale bans
+        # must still apply. Returning `result` unfiltered there republished
+        # every banned config whenever a fail-open produced no verdicts at all.
         return self._drop_banned(
             result,
             label=label,
@@ -347,7 +626,7 @@ class LivenessValidator(LivenessPoolMixin, LivenessStagesMixin, PipelineStage):
         Args:
             probe_log: Configs carrying a verdict from this validation.
         """
-        if not probe_log.configs:
+        if not probe_log.configs or not self._pool_probe_health_trusted:
             return
         seen_keys = self._health_update_seen
         unique_configs: list[Config] = []
@@ -369,10 +648,7 @@ class LivenessValidator(LivenessPoolMixin, LivenessStagesMixin, PipelineStage):
             self._update_health_callback(unique_configs)
         else:
             self.health.update(unique_configs)
-        if self._update_source_health_callback:
-            self._update_source_health_callback(unique_configs, probe_log.stats)
-        else:
-            self.health.update_sources(unique_configs, probe_log.stats)
+        self._queue_source_health(unique_configs, probe_log.stats)
 
     def _drop_banned(
         self,
@@ -434,6 +710,7 @@ class LivenessValidator(LivenessPoolMixin, LivenessStagesMixin, PipelineStage):
         tcp_enabled: bool,
         tls_enabled: bool,
         xray_enabled: bool = False,
+        singbox_enabled: bool = False,
         probe_log: _ProbeLog,
     ) -> list[Config]:
         """Run the enabled probe stages over one list.
@@ -481,30 +758,108 @@ class LivenessValidator(LivenessPoolMixin, LivenessStagesMixin, PipelineStage):
         }
         self.context.liveness_stats.setdefault("lists", {})[list_key] = list_stats
         probe_log.stats = list_stats
-        if pool_enabled and pool_required and not proxy_urls:
-            if not xray_enabled:
-                # Fail-closed: without the required proxy pool AND without Xray
-                # there is no validator left, so returning the unfiltered input
-                # would push unvalidated (likely dead) configs into the
-                # subscription. Returning nothing leaves the previously published
-                # file untouched (the empty-run path skips subscription publish).
-                list_stats["reason"] = "no_proxies"
-                logger.warning(
-                    "Liveness validation for %s skipped: proxy_pool.required=true "
-                    "but no proxies are available and Xray is disabled — dropping "
-                    "the list instead of publishing unvalidated configs.",
+        if pool_enabled:
+            proxy_urls, pool_death_detected = await self._ensure_proxy_pool_available(
+                label,
+                proxy_urls,
+            )
+            list_stats["proxy_count"] = len(proxy_urls)
+            if pool_death_detected:
+                list_stats["proxy_pool_recheck_required"] = True
+            if not proxy_urls and pool_death_detected:
+                self._invalidate_pool_probe_health(
+                    probe_log,
+                    "pool_unavailable_before_probe",
+                )
+                if not pool_required:
+                    self._restore_pool_probe_health()
+        # A list the operator opted OUT of the pool for is probed directly by
+        # design (docs/OPERATIONS.md: "absolute opt-out of the pool for that
+        # list"), so an empty pool is not a reason to drop it. This gate runs
+        # before the opt-out is read in _run_xray_stage, which made the opt-out
+        # ineffective exactly when the pool was down.
+        list_opted_out = False
+        if pool_enabled:
+            by_list = _by_list_setting(vcfg.get("xray_probe_via_proxies_by_list"))
+            specific = by_list.get(list_key) if by_list else None
+            if specific is not None:
+                list_opted_out = not self._as_bool(
+                    specific,
+                    self._as_bool(vcfg.get("xray_probe_via_proxies"), True),
+                )
+        if pool_enabled and pool_required and not proxy_urls and not list_opted_out:
+            list_stats.update(
+                {
+                    "reason": "no_proxies",
+                    "proxy_pool_empty": True,
+                    "checked": False,
+                    "filtered": True,
+                    "tcp_checked": 0,
+                    "tls_checked": 0,
+                    "xray_checked": 0,
+                    "xray_alive": 0,
+                },
+            )
+            logger.warning(
+                "%s liveness validation skipped: proxy_pool.required=true and "
+                "no working proxy is available; dropping the list instead of "
+                "publishing unvalidated configs, with no direct probe or "
+                "health verdict recorded.",
+                label,
+            )
+            return []
+        elif not proxy_urls:
+            # NOT gated on ``pool_enabled`` on purpose: the check below is
+            # about the operator's explicit ``proxy_url``, and it is just as
+            # much a leak when the free pool is switched off. With the pool
+            # disabled and only that proxy configured, excluding it left an
+            # empty list and every probe dialled the candidate straight from
+            # this host — the very IP the proxy was configured to hide.
+            if pool_enabled:
+                list_stats["proxy_pool_empty"] = True
+            # ``required: false`` means "validate directly when the free pool is
+            # empty", which is the operator's own choice. It is not a licence to
+            # probe directly when they DID configure a proxy and only the
+            # uncheckable rule removed it: an unparseable ``proxy_url`` used to
+            # stay in the pool, every probe then failed inside the SOCKS library
+            # before sending a packet, and the list died quietly as "all dead".
+            # Now that the entry is excluded, falling through here would dial
+            # every candidate from this host — leaking the very IP the proxy was
+            # configured to hide. Skip the list and name the fault instead.
+            explicit_proxy = self._explicit_proxy_url()
+            if explicit_proxy and not proxy_url_is_usable(explicit_proxy):
+                list_stats.update(
+                    {
+                        "reason": "no_proxies",
+                        "proxy_url_unusable": True,
+                        "checked": False,
+                        "filtered": True,
+                        "tcp_checked": 0,
+                        "tls_checked": 0,
+                        "xray_checked": 0,
+                        "xray_alive": 0,
+                    },
+                )
+                logger.error(
+                    "%s liveness validation skipped: validator.proxy_url is set "
+                    "but is not a usable SOCKS5 URL and no free proxy survived; "
+                    "dropping the list instead of probing directly from this "
+                    "host (a direct probe exposes it to every candidate).",
                     label,
                 )
                 return []
-            # The list *is* validated below (directly, without the pool), so
-            # ``reason`` must stay free for the real outcome: leaving
-            # "no_proxies" there told every run-summary reader that nothing was
-            # checked while TCP/TLS/Xray had run in full.
-            list_stats["proxy_pool_empty"] = True
+
+        if pool_enabled and 0 < len(proxy_urls) < self._pool_below_min_threshold(
+            pool_cfg
+        ):
+            min_proxies = self._pool_below_min_threshold(pool_cfg)
+            list_stats["proxy_pool_below_min"] = True
             logger.warning(
-                "%s proxy pool is empty; continuing with required direct Xray "
-                "validation and skipping proxy-network score.",
+                "%s proxy pool has %d/%d proxies (< min_proxies) — degraded; "
+                "validation continues with a partial pool.",
                 label,
+                len(proxy_urls),
+                min_proxies,
             )
 
         current = list(configs)
@@ -541,20 +896,20 @@ class LivenessValidator(LivenessPoolMixin, LivenessStagesMixin, PipelineStage):
 
         if tcp_enabled:
             current, fail_open_active, fail_open_result = await self._run_tcp_stage(
-                configs,
                 current,
                 label=label,
                 vcfg=vcfg,
                 proxy_urls=proxy_urls,
                 check_hostnames=check_hostnames,
                 resolve_timeout=resolve_timeout,
-                xray_enabled=xray_enabled,
+                xray_enabled=xray_enabled or singbox_enabled,
                 fail_open_on_low_alive=fail_open_on_low_alive,
                 list_stats=list_stats,
                 probe_log=probe_log,
             )
-            # Fail-open with no Xray stage left: the unfiltered input IS the
-            # final result (was: ``return configs`` / ``return before_tls``).
+            # Fail-open with no Xray stage left: the pre-filtered working
+            # list IS the final result (the fail-open relaxes the alive
+            # floor, never the health-ban pre-filter).
             if fail_open_result is not None:
                 return fail_open_result
 
@@ -566,7 +921,7 @@ class LivenessValidator(LivenessPoolMixin, LivenessStagesMixin, PipelineStage):
                 proxy_urls=proxy_urls,
                 check_hostnames=check_hostnames,
                 resolve_timeout=resolve_timeout,
-                xray_enabled=xray_enabled,
+                xray_enabled=xray_enabled or singbox_enabled,
                 fail_open_on_low_alive=fail_open_on_low_alive,
                 drop_unchecked_after_tls=drop_unchecked_after_tls,
                 fail_open_active=fail_open_active,
@@ -576,7 +931,7 @@ class LivenessValidator(LivenessPoolMixin, LivenessStagesMixin, PipelineStage):
             if fail_open_result is not None:
                 return fail_open_result
 
-        if xray_enabled and current:
+        if (xray_enabled or singbox_enabled) and current:
             current = await self._run_xray_stage(
                 current,
                 label=label,
@@ -586,6 +941,9 @@ class LivenessValidator(LivenessPoolMixin, LivenessStagesMixin, PipelineStage):
                 check_hostnames=check_hostnames,
                 resolve_timeout=resolve_timeout,
                 list_stats=list_stats,
+                xray_enabled=xray_enabled,
+                singbox_enabled=singbox_enabled,
+                probe_log=probe_log,
             )
 
         return current

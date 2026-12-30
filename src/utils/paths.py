@@ -21,6 +21,9 @@ from typing import Any
 
 logger = logging.getLogger(__name__)
 
+_HISTORY_LOCK_TIMEOUT_SECONDS = 10.0
+_HISTORY_LOCK_POLL_SECONDS = 0.05
+
 
 @contextlib.contextmanager
 def history_file_lock(target: Path) -> Iterator[None]:
@@ -47,7 +50,7 @@ def history_file_lock(target: Path) -> Iterator[None]:
         if sys.platform == "win32":  # pragma: no cover — Windows-only (msvcrt)
             import msvcrt
 
-            deadline = time.monotonic() + 10.0
+            deadline = time.monotonic() + _HISTORY_LOCK_TIMEOUT_SECONDS
             locked = False
             while True:
                 try:
@@ -58,12 +61,13 @@ def history_file_lock(target: Path) -> Iterator[None]:
                 except OSError:
                     if time.monotonic() >= deadline:
                         logger.warning(
-                            "History lock %s busy for 10s — proceeding "
+                            "History lock %s busy for %.1fs — proceeding "
                             "unlocked (a concurrent writer may race).",
                             lock_path,
+                            _HISTORY_LOCK_TIMEOUT_SECONDS,
                         )
                         break
-                    time.sleep(0.05)
+                    time.sleep(_HISTORY_LOCK_POLL_SECONDS)
             try:
                 yield
             finally:
@@ -74,61 +78,129 @@ def history_file_lock(target: Path) -> Iterator[None]:
         else:  # pragma: no cover — POSIX-only branch, unexercised on Windows
             import fcntl
 
-            fcntl.flock(fh.fileno(), fcntl.LOCK_EX)
+            deadline = time.monotonic() + _HISTORY_LOCK_TIMEOUT_SECONDS
+            locked = False
+            while True:
+                try:
+                    fcntl.flock(
+                        fh.fileno(),
+                        fcntl.LOCK_EX | fcntl.LOCK_NB,
+                    )
+                    locked = True
+                    break
+                except OSError:
+                    if time.monotonic() >= deadline:
+                        logger.warning(
+                            "History lock %s busy for %.1fs — proceeding "
+                            "unlocked (a concurrent writer may race).",
+                            lock_path,
+                            _HISTORY_LOCK_TIMEOUT_SECONDS,
+                        )
+                        break
+                    time.sleep(_HISTORY_LOCK_POLL_SECONDS)
             try:
                 yield
             finally:
-                fcntl.flock(fh.fileno(), fcntl.LOCK_UN)
+                if locked:
+                    with contextlib.suppress(OSError):
+                        fcntl.flock(fh.fileno(), fcntl.LOCK_UN)
 
 
-@lru_cache(maxsize=8)
-def _walk_for_anchor(anchor: str) -> Path:
-    """Walk up from the CWD looking for *anchor* (cached).
-
-    Split out of :func:`_find_project_root` so the cheap
-    ``VPNPARSER_PROJECT_ROOT`` env lookup stays uncached (a late
-    ``os.environ`` change is honoured) while the expensive ~50-stat walk
-    is still done once. Tests clear this cache, not the wrapper's.
-    """
-    cwd = Path.cwd()
-    for parent in [cwd, *cwd.parents]:
+@lru_cache(maxsize=64)
+def _walk_for_anchor(anchor: str, cwd: str | None = None) -> Path:
+    """Walk up from the selected CWD looking for *anchor* (cached)."""
+    start = Path(cwd).resolve() if cwd is not None else Path.cwd().resolve()
+    for parent in [start, *start.parents]:
         if (parent / anchor).exists():
             return parent
     logger.warning(
         "Could not locate project root (%s not found); using %s as base.",
         anchor,
-        cwd,
+        start,
     )
-    return cwd
+    return start
 
 
 def _find_project_root(anchor: str = "pyproject.toml") -> Path:
-    """Return the project root, in order of authority:
-
-    1. ``VPNPARSER_PROJECT_ROOT`` env — an explicit override for the
-       installed ``vpnparser`` console script, which otherwise resolves the
-       containment base from whatever directory it happens to be launched in.
-    2. Walk up from the current working directory looking for ``anchor``.
-    3. The current working directory when the anchor is not found.
-
-    The env override is read fresh on every call (an env lookup plus one
-    ``is_dir`` stat is cheap) — only the directory walk above is cached, so
-    a late ``os.environ`` change is honoured. An override pointing at a
-    missing path or a file is refused with a warning instead of silently
-    re-basing every path onto garbage. The test suite monkeypatches this
-    function attribute itself (conftest), which bypasses any cache, so
-    isolation is unaffected.
-    """
+    """Return the project root selected by the environment and anchor."""
     override = os.environ.get("VPNPARSER_PROJECT_ROOT") or ""
     if override.strip():
-        candidate = Path(override.strip()).resolve()
+        candidate = Path(override.strip()).expanduser().resolve()
         if candidate.is_dir():
             return candidate
         logger.warning(
             "VPNPARSER_PROJECT_ROOT=%r is not a directory; ignoring.",
             override.strip(),
         )
-    return _walk_for_anchor(anchor)
+    return _walk_for_anchor(anchor, str(Path.cwd()))
+
+
+def project_root(anchor: str = "pyproject.toml") -> Path:
+    """Return the single project-root resolver result."""
+    override = os.environ.get("VPNPARSER_PROJECT_ROOT") or ""
+    if override.strip():
+        candidate = Path(override.strip()).expanduser().resolve()
+        if candidate.is_dir():
+            return candidate
+    return _find_project_root(anchor)
+
+
+def resolve_project_root(anchor: str = "pyproject.toml") -> Path:
+    """Return the project root selected by :func:`project_root`."""
+    return project_root(anchor)
+
+
+def resolve_project_path(
+    path: str | Path,
+    *,
+    base_dir: str | Path | None = None,
+    must_exist: bool = False,
+    strict: bool = False,
+) -> Path:
+    """Resolve an operator or configuration path to an absolute path."""
+    if not isinstance(path, (str, Path)):
+        raise TypeError("path must be a string or pathlib.Path")
+    raw_text = str(path).strip()
+    if not raw_text:
+        raise ValueError("path must not be empty")
+    raw = Path(raw_text).expanduser()
+    if any(part == ".." for part in raw.parts):
+        raise ValueError(f"unsafe path contains '..' component: {path!r}")
+
+    base = (
+        Path(base_dir).expanduser().resolve()
+        if base_dir is not None
+        else project_root()
+    )
+    if raw.is_absolute():
+        resolved = raw.resolve()
+        if strict:
+            return resolve_safe_output_path(
+                resolved,
+                base,
+                must_exist=must_exist,
+                strict=True,
+            )
+        try:
+            resolved.relative_to(base.resolve())
+        except ValueError:
+            logger.warning(
+                "absolute project path %r is outside base directory %s — allowed "
+                "explicitly; ensure caller is trusted.",
+                path,
+                base,
+            )
+    else:
+        resolved = resolve_safe_output_path(
+            raw,
+            base,
+            must_exist=must_exist,
+            strict=True,
+        )
+
+    if must_exist and not resolved.is_file():
+        raise FileNotFoundError(f"required file does not exist: {resolved}")
+    return resolved
 
 
 def resolve_safe_output_path(
@@ -174,11 +246,26 @@ def resolve_safe_output_path(
             ``base_dir``.
         FileNotFoundError: If ``must_exist=True`` and the target is missing.
     """
+    if not isinstance(path, (str, Path)):
+        raise TypeError("path must be a string or pathlib.Path")
+    if not str(path).strip():
+        # An empty/whitespace path resolved to ``base_dir`` itself: settings
+        # validation accepted it as "inside the project" and
+        # ``write_text_atomic`` then failed with PermissionError replacing a
+        # directory (or, worse, wrote nothing while reporting success).
+        # ``resolve_project_path`` already refuses this input.
+        raise ValueError("path must not be empty")
+
     if base_dir is None:
-        base_dir = _find_project_root("pyproject.toml")
+        base_dir = project_root("pyproject.toml")
 
     base = Path(base_dir).resolve()
-    raw = Path(path)
+    # ``expanduser`` is what ``resolve_project_path`` (and therefore the
+    # runner's writer) does. Without it here, "~/out.txt" validated as a path
+    # INSIDE the project ("<base>/~/out.txt") while the writer expanded the
+    # tilde and wrote to the home directory — the containment check proving
+    # nothing about the file that was actually written.
+    raw = Path(str(path).strip()).expanduser()
 
     # Reject explicit traversal segments before resolving.
     if any(part == ".." for part in raw.parts):
@@ -212,6 +299,42 @@ def resolve_safe_output_path(
     return resolved
 
 
+def _ntfs_canonical(path: Path) -> str:
+    """Canonical, case-folded spelling of *path* for COLLISION detection only.
+
+    NTFS (and the Windows API generally) treats a trailing space or dot as
+    insignificant and compares names case-insensitively, so
+    ``output/subscription.txt `` and ``output/subscription.txt`` are ONE file.
+    ``Path.resolve()`` only normalizes that when the file already exists, so on
+    a clean tree the settings collision check saw two different strings and let
+    a second artifact silently overwrite the first — the exact failure
+    ``_reject_output_path_collisions`` exists to prevent.
+
+    Off Windows the filesystem is case-sensitive, so the path is returned
+    unchanged there: folding case would report a false collision between two
+    genuinely distinct files.
+    """
+    text = str(path)
+    if os.name != "nt":
+        return text
+    return text.rstrip(" .").casefold()
+
+
+def resolve_safe_config_path(
+    path: str | Path,
+    base_dir: str | Path | None = None,
+    *,
+    must_exist: bool = False,
+) -> Path:
+    """Resolve a path originating in configuration with strict containment."""
+    return resolve_safe_output_path(
+        path,
+        base_dir,
+        must_exist=must_exist,
+        strict=True,
+    )
+
+
 def validate_safe_output_path(
     path: str | Path,
     base_dir: str | Path | None = None,
@@ -231,7 +354,7 @@ def validate_safe_output_path(
     try:
         resolve_safe_output_path(path, base_dir, must_exist=must_exist, strict=strict)
         return True
-    except (ValueError, FileNotFoundError) as exc:
+    except (ValueError, FileNotFoundError, TypeError) as exc:
         logger.warning("Rejected unsafe path %r: %s", path, exc)
         return False
 
@@ -268,7 +391,12 @@ def safe_open(
 
 
 def write_text_atomic(
-    path: str | Path, content: str, *, encoding: str = "utf-8"
+    path: str | Path,
+    content: str,
+    *,
+    encoding: str = "utf-8",
+    base_dir: str | Path | None = None,
+    strict: bool = False,
 ) -> None:
     """Write *content* to *path* atomically (temp file + ``os.replace``).
 
@@ -282,12 +410,17 @@ def write_text_atomic(
 
     Raises:
         OSError: If the write fails; the temp file is cleaned up.
+        BaseException: Whatever the write raised, re-raised unchanged — the
+            temp file is cleaned up for *every* exception, including
+            ``KeyboardInterrupt``/``CancelledError``, so a cancelled write
+            never leaves a ``.tmp`` sibling behind for the next run to trip
+            over.
     """
     # Enforce the same containment rules as every other writer: reject path
     # traversal ('..') and relative paths that escape the base directory.
     # Absolute paths outside the base are allowed with a warning (operator-
     # supplied output locations, pytest tmp_path), matching resolve_safe_output_path.
-    target = resolve_safe_output_path(path)
+    target = resolve_safe_output_path(path, base_dir, strict=strict)
     target.parent.mkdir(parents=True, exist_ok=True)
     fd, tmp = tempfile.mkstemp(dir=target.parent, suffix=".tmp")
     try:
@@ -300,7 +433,10 @@ def write_text_atomic(
             fh.flush()
             os.fsync(fh.fileno())
         os.replace(tmp, str(target))
-    except Exception:
+    except BaseException:
+        # BaseException, not Exception: a Ctrl-C or a cancelled task arriving
+        # between mkstemp and os.replace is exactly the case the temp file
+        # exists for, and `except Exception` let the .tmp survive it.
         with contextlib.suppress(Exception):
             os.unlink(tmp)
         raise

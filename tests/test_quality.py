@@ -236,6 +236,43 @@ def test_zero_fraction_restores_absolute_floor(tmp_path: Path) -> None:
     result = runner._quality.apply({"blacklist": configs})
     # Absolute behavior: floor is exactly stability_min_alive=10 → enforced.
     assert len(result["blacklist"]) == 10
+    assert (
+        runner._context.liveness_stats["quality"]["stability_enforce_floor"][
+            "blacklist"
+        ]
+        == 10
+    )
+
+
+def test_zero_absolute_and_fraction_keep_unstable_configs(tmp_path: Path) -> None:
+    runner = _stability_runner(
+        tmp_path,
+        "quality:\n"
+        "  health_history_enabled: true\n"
+        "  min_consecutive_passes: 2\n"
+        "  stability_min_alive: 0\n"
+        "  stability_enforce_fraction: 0\n"
+        "  stability_exempt_first_pass: false\n",
+    )
+    configs = [_cfg(f"h{i}.example") for i in range(6)]
+    for cfg in configs[:2]:
+        runner._quality.health.update([cfg])
+        runner._quality.health.update([cfg])
+    for cfg in configs[2:]:
+        runner._quality.health.update([cfg])
+
+    result = runner._quality.apply({"blacklist": configs})
+
+    assert len(result["blacklist"]) == 6
+    assert (
+        runner._context.liveness_stats["quality"]["blacklist"]["stability_dropped"] == 0
+    )
+    assert (
+        runner._context.liveness_stats["quality"]["stability_enforce_floor"][
+            "blacklist"
+        ]
+        == 0
+    )
 
 
 # ---------------------------------------------------------------------------

@@ -5,10 +5,10 @@
 1. **Fetch**    — ``SourceManager.fetch_all()`` pulls files from configured sources.
 2. **Parse**    — ``_parse_all_by_list()`` extracts proxy links and turns them into
                    ``Config`` objects grouped by source ``list_type`` (list type).
-3. **Filter**   — garbage/placeholder filter -> dedup -> sample -> country filter.
+3. **Filter**   — garbage/placeholder filter -> country filter -> dedup -> sample.
 4. **Aggregate**— interleave blacklist+whitelist -> sort -> per-country limit.
 5. **Write**    — ``write_subscription()`` emits combined, mix, and split files.
-6. **Publish**  — (optional) commit outputs to a GitHub repo via Contents API.
+6. **Publish**  — (optional) commit one validated output batch to GitHub.
 
 Each stage is wrapped so a failure is logged and, where possible, the pipeline
 continues with whatever data survived the previous stage.
@@ -17,24 +17,32 @@ continues with whatever data survived the previous stage.
 from __future__ import annotations
 
 import asyncio
+import base64
+import binascii
 import contextlib
+import hashlib
+import inspect
 import json
 import logging
 import os
+import posixpath
 import time
 from collections import Counter
-from collections.abc import Iterable
+from collections.abc import Iterable, Mapping
+from dataclasses import dataclass, field
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
 
-from src.aggregator.output import _safe_raw_link, is_watermark_vmess
+import yaml
+
+from src.aggregator.output import is_publishable, is_watermark_vmess
 from src.parsers.base import Config
-from src.publisher.github import GitHubPublishError
+from src.publisher.github import GitHubPublishError, PublishOutcome
 from src.scheduler.context import PipelineContext, PipelineState
 from src.scheduler.health_history import HealthHistory
 from src.scheduler.settings import Settings, load_settings, load_settings_strict
-from src.scheduler.stages.aggregate import Aggregator
+from src.scheduler.stages.aggregate import DEFAULT_MAX_CONFIGS_IN_OUTPUT, Aggregator
 from src.scheduler.stages.fetch import SourceFetcher
 from src.scheduler.stages.filter import (
     DedupFilter,
@@ -44,8 +52,14 @@ from src.scheduler.stages.liveness import LivenessValidator
 from src.scheduler.stages.parse import LinkParser
 from src.scheduler.stages.quality import QualityFilter
 from src.scheduler.stages.write import OutputWriter
+from src.scheduler.stats_history import canonical_liveness_counts
 from src.sources.list_types import normalize_list_type
-from src.utils.paths import resolve_safe_output_path, write_text_atomic
+from src.utils.net import redact_proxy_url
+from src.utils.paths import (
+    project_root,
+    resolve_safe_output_path,
+    write_text_atomic,
+)
 
 
 def _canonical_output_path(p: str) -> str:
@@ -78,7 +92,134 @@ def _canonical_output_path(p: str) -> str:
 
 logger = logging.getLogger(__name__)
 
+_PUBLISH_PATH_PREFIX = "output/"
 _TCP_SKIP_PROTOCOLS = {"tuic", "hysteria2"}
+_PUBLISH_SETUP_LOG_LIMIT = 300
+
+#: Below this many checked configs a list is too small to call degraded: a
+#: 10-config list with zero alive is a bad draw, not a dead probe pool.
+#: Shared by the zero-alive and the near-zero-rate rule so the two cannot
+#: disagree about which sample sizes are worth reporting.
+_DEGRADED_MIN_CHECKED = 50
+
+#: Alive rate at or below which a large sweep counts as a probe-infrastructure
+#: collapse (mirrors ``quality.source_bad_alive_rate``). The boundary is
+#: INCLUSIVE: 1 survivor out of 50 is exactly 2%, and reading that as healthy
+#: is how a dead pool got reported as an "ok" run.
+_DEGRADED_MAX_ALIVE_RATE = 0.02
+
+#: Recorded outputs that aggregate several lists instead of being one list's
+#: own slice. They cannot be "a list that stopped contributing", so they never
+#: count as an empty contributor for the same-content rule below.
+_NON_LIST_OUTPUT_NAMES = frozenset({"combined", "mix", "clash"})
+
+#: The three primary outputs the same-content rule names: the combined
+#: subscription, the mix and the blacklist split. Their collapse onto one file
+#: is the visible symptom of a list that stopped contributing (docs:
+#: "Degraded runs and same-content outputs").
+_PRIMARY_OUTPUT_NAMES = frozenset({"combined", "blacklist", "mix"})
+
+#: The one timestamp format both the run summary and the commit message use.
+#: The summary already used ``gmtime``; the commit message used local time, so
+#: the same run produced a UTC ``generated_at`` next to a commit stamped in the
+#: runner's own timezone (a scheduled runner in UTC-5 was five hours "later"
+#: than the summary of the very same files). Explicit UTC everywhere: operator
+#: tooling and the git log must be able to line the two up.
+_UTC_TIME_FORMAT = "%Y-%m-%d %H:%M:%S UTC"
+_UTC_SUMMARY_TIME_FORMAT = "%Y-%m-%dT%H:%M:%SZ"
+
+
+def _utc_now() -> str:
+    """Current UTC time in the shared run-summary format."""
+    return time.strftime(_UTC_SUMMARY_TIME_FORMAT, time.gmtime())
+
+
+def _utc_commit_timestamp() -> str:
+    """Current UTC time in the shared commit-message format."""
+    return time.strftime(_UTC_TIME_FORMAT, time.gmtime())
+
+
+def _validation_totals(liveness_stats: Mapping[str, Any]) -> tuple[int, int]:
+    """Run-level ``(alive, checked)`` over every list the stage verified.
+
+    The lists are **disjoint** at this point: :meth:`_parse_all_by_list` keys them
+    by the *source* list type, so a config belongs to exactly one of them and
+    summing does not double-count. (The per-country location files are produced
+    later, in the write stage, and never reach the liveness stage.)
+
+    It is a count of configs, not of **servers**: deduplication runs *after*
+    liveness, so the same server reached through two source lists is two Config
+    objects and is counted twice. A total above the published config count is
+    therefore possible and is not a bug in this arithmetic — it is two lists
+    naming one server.
+
+    Both numbers come from the canonical per-list counts, i.e. from the check
+    that actually ran — xray, else singbox, else tls, else tcp — instead of
+    being read out of one backend's counters. That is the whole point of a
+    run-level total: a run with ``xray_enabled: false`` used to report
+    ``alive=0`` forever because the only numbers available were the xray ones,
+    which is how "everything is dead" and "nothing was checked" looked alike.
+    """
+    lists = liveness_stats.get("lists")
+    if not isinstance(lists, dict):
+        return 0, 0
+    alive_total = 0
+    checked_total = 0
+    for item in lists.values():
+        if not isinstance(item, dict):
+            continue
+        alive = item.get("alive")
+        checked = item.get("checked")
+        # Both numbers or neither: a half-populated entry would add to one total
+        # and not the other, which can push ``alive_pct`` above 100 and turns a
+        # malformed stats blob into a plausible-looking number. A bool is an int
+        # subclass and is not a count.
+        if (
+            isinstance(alive, int)
+            and not isinstance(alive, bool)
+            and isinstance(checked, int)
+            and not isinstance(checked, bool)
+        ):
+            alive_total += max(0, alive)
+            checked_total += max(0, checked)
+    return alive_total, checked_total
+
+
+def _combined_output_is_empty(combined_count: int | None) -> bool:
+    """Whether this run is known to have produced an empty combined output.
+
+    ``None`` (the count was not passed, e.g. a direct :meth:`publish_files`
+    call) counts as populated, so the operator is only warned when the run
+    itself reported zero. The empty-slice guard does not consult this: it is
+    unconditional and decides by reading the files.
+    """
+    return combined_count is not None and combined_count <= 0
+
+
+def _bounded_error_detail(exc: BaseException) -> str:
+    """Return a bounded, proxy-credential-scrubbed message for *exc*."""
+    detail = redact_proxy_url(str(exc)).strip() or type(exc).__name__
+    if len(detail) > _PUBLISH_SETUP_LOG_LIMIT:
+        detail = f"{detail[: _PUBLISH_SETUP_LOG_LIMIT - 1]}…"
+    return detail
+
+
+@dataclass
+class _PublishPlan:
+    paths: list[str] = field(default_factory=list)
+    subscription_paths: set[str] = field(default_factory=set)
+    metadata_paths: set[str] = field(default_factory=set)
+    withheld: list[str] = field(default_factory=list)
+    invalid: list[str] = field(default_factory=list)
+    requested: bool = False
+    #: The subscription this run publishes. Kept so validation can tell an
+    #: aliased Clash target from a real twin (they would otherwise share one
+    #: canonical path and the Clash predicate would bless the clobbered file).
+    combined_output_file: str = ""
+
+    @property
+    def valid(self) -> bool:
+        return not self.invalid
 
 
 class PipelineRunner:
@@ -89,13 +230,20 @@ class PipelineRunner:
         settings_path: str = "config/settings.yaml",
         sources_path: str = "config/sources.json",
         github_token: str | None = None,
+        output_file: str | None = None,
     ) -> None:
-        self.settings_path = settings_path
-        self.sources_path = sources_path
+        root = Path(project_root()).resolve()
+        self.project_root = root
+        self.settings_path = str(self._resolve_project_path(settings_path, root))
+        self.sources_path = str(self._resolve_project_path(sources_path, root))
         self.github_token = github_token or os.environ.get("GITHUB_TOKEN")
-        self._settings = Settings(load_settings(settings_path))
-        # Public attribute retained for compatibility with tests/debug code.
+        self._settings = Settings(load_settings(self.settings_path))
         self.settings: dict[str, Any] = self._settings._data
+        configured_output = self._settings.section("publisher").get("output_file")
+        raw_output = output_file or configured_output or "output/subscription.txt"
+        self.output_file = str(self._resolve_project_path(str(raw_output), root))
+        self._output_explicit = output_file is not None
+        self._active_output_file = self.output_file
         self._context = PipelineContext(
             settings=self._settings,
             github_token=self.github_token,
@@ -106,31 +254,17 @@ class PipelineRunner:
         self._shared_publisher: Any | None = None
         self._liveness_stats: dict[str, Any] = {}
         self._output_stats: dict[str, Any] = {}
-        # Fetch outcome of THIS run (what run-summary.json "sources" reports).
-        # Captured in _fetch_sources and reset per run: the context attribute
-        # the fetch stage writes is overwritten too late for fast-track runs —
-        # clearing it in _prepare_run_state used to wipe it before the summary
-        # was written (every run reported "sources": {} and the Telegram
-        # broken-source alert never fired).
         self._run_source_stats: dict[str, Any] = {}
-        # Subscription slices dropped by the per-file publish floor this run:
-        # {file path: config count}. Surfaced in run-summary.json so an
-        # operator can see WHY a file did not update.
         self._publish_floor_applied: dict[str, int] = {}
-        # Configured splits skipped as link-less by this run's fast-track
-        # input load (see _published_source_results). Reset at each entry
-        # point (not in _prepare_run_state: the splits are read BEFORE the
-        # pipeline body resets per-run state) and surfaced in run-summary.json
-        # via _degraded_reasons so a partial revalidation is visible.
         self._partial_rerun_skipped: list[str] = []
-        # Paths of outputs written as empty this run (watermark placeholder, so
-        # they are NOT 0 bytes). The per-file publish floor skips these so they
-        # do not overwrite a previously working published slice.
         self._empty_output_files: set[str] = set()
         self._health_history: HealthHistory | None = None
         self._proxy_health_history: Any | None = None
         self._proxy_health_file: str | None = None
         self._last_summary_path: str | None = None
+        self._publish_outcome = PublishOutcome()
+        self._publish_ok = False
+        self._last_publish_call_completed = False
         self._fetcher = SourceFetcher()
         self._parser = LinkParser(self._context)
         self._preprocessor = PreprocessFilter(self._context)
@@ -148,10 +282,16 @@ class PipelineRunner:
         )
         self._quality = QualityFilter(self._context, health=self._health_history)
         self._state = PipelineState()
-        # Delegate proxy health history to the LivenessValidator (single source
-        # of truth) so _save_proxy_health_history() actually persists it.
         self._proxy_health_history = self._liveness._proxy_health_history
         self._proxy_health_file = self._liveness._proxy_health_file
+
+    @property
+    def publish_outcome(self) -> PublishOutcome:
+        return self._publish_outcome
+
+    @property
+    def last_publish_outcome(self) -> PublishOutcome:
+        return self._publish_outcome
 
     # --- settings ---
 
@@ -166,13 +306,19 @@ class PipelineRunner:
         that exists *and* parses: a truncated commit or invalid YAML would
         otherwise silently produce the same fail-open run via ``{}``.
 
+        Relative paths resolve against the project root first (CWD fallback)
+        so running the CLI from outside the repo still finds config/settings.yaml.
+
         Raises:
             FileNotFoundError: If the configured settings file does not exist.
             SettingsParseError: If the file exists but does not parse into a
                 non-empty mapping.
         """
+        path = self.settings_path
+        if not Path(path).is_absolute():
+            path = self._resolve_settings_path(path)
         # Strict load covers both "missing" and "exists but broken".
-        load_settings_strict(self.settings_path)
+        load_settings_strict(path, validate_paths=True)
 
     def _section(self, key: str) -> dict[str, Any]:
         """Return a settings section (empty dict if missing)."""
@@ -193,24 +339,29 @@ class PipelineRunner:
         # ``max_configs_in_output: true`` typo used to become limit 1 and
         # ``false`` unlimited — exactly the fail-mode Settings.as_int guards
         # (the aggregate stage already uses it).
-        value = Settings.as_int(
-            self._section("aggregator").get("max_configs_in_output"),
-            500,
-        )
+        raw = self._section("aggregator").get("max_configs_in_output")
+        value = Settings.as_int(raw, DEFAULT_MAX_CONFIGS_IN_OUTPUT)
         if value < 0:
+            # A negative cap is not a cap. It used to be clamped to 0, which is
+            # this codebase's "unlimited" spelling — so one typo (``-1``) turned
+            # the hard per-file cap off and let every config into every file.
+            # 0 stays the one documented unlimited value; anything negative
+            # falls back to the default, and the strict settings schema refuses
+            # it outright before a run starts.
             logger.warning(
-                "aggregator.max_configs_in_output=%r is negative; using 0 "
-                "(unlimited) is ambiguous — clamping to 0.",
-                self._section("aggregator").get("max_configs_in_output"),
+                "aggregator.max_configs_in_output=%r is negative; using the "
+                "default %d (0 is the only 'unlimited' spelling).",
+                raw,
+                DEFAULT_MAX_CONFIGS_IN_OUTPUT,
             )
-            return 0
+            return DEFAULT_MAX_CONFIGS_IN_OUTPUT
         return value
 
     # --- main entry point ---
 
     async def run(
         self,
-        output_file: str = "output/subscription.txt",
+        output_file: str | None = None,
         publish: bool = False,
     ) -> int:
         """Run the full pipeline. Returns the number of configs written to output.
@@ -227,12 +378,13 @@ class PipelineRunner:
         """
         self._require_settings_file()
         self._partial_rerun_skipped = []
+        selected_output = self._select_output_file(output_file)
         results = await self._fetch_sources()
-        return await self._pipeline(results, output_file, publish)
+        return await self._pipeline(results, selected_output, publish)
 
     async def rerun_published(
         self,
-        output_file: str = "output/subscription.txt",
+        output_file: str | None = None,
         publish: bool = False,
     ) -> int:
         """Re-validate the currently published set without refetching sources.
@@ -253,17 +405,27 @@ class PipelineRunner:
         """
         self._require_settings_file()
         self._partial_rerun_skipped = []
+        # A fast-track run never fetches, so _fetch_sources() will not refresh
+        # the snapshot. Clear it here and not in _prepare_run_state(), which on
+        # the full-run path runs AFTER fetch: a reused runner would otherwise
+        # report the previous run's per-source totals and error list as this
+        # run's fetch outcome and fire phantom "source failed" alerts.
+        self._run_source_stats = {}
+        selected_output = self._select_output_file(output_file)
         # Blocking file IO off the event loop: published splits are read here.
-        results = await asyncio.to_thread(self._published_source_results, output_file)
+        results = await asyncio.to_thread(
+            self._published_source_results,
+            selected_output,
+        )
         if not results:
             # Revalidating "nothing" must not fall through to an empty-run
             # publish that would wipe the live subscription.
             msg = (
                 "rerun_published found no readable published split files "
-                f"next to {output_file} — nothing to revalidate."
+                f"next to {selected_output} — nothing to revalidate."
             )
             raise FileNotFoundError(msg)
-        return await self._pipeline(results, output_file, publish)
+        return await self._pipeline(results, selected_output, publish)
 
     def _prepare_run_state(self) -> float:
         """Reset per-run state shared by full and fast-track runs."""
@@ -272,6 +434,11 @@ class PipelineRunner:
         self._output_stats = {}
         self._empty_output_files = set()
         self._publish_floor_applied = {}
+        # NOTE: _run_source_stats is deliberately NOT reset here. It is the
+        # per-run snapshot _fetch_sources() captures, and fetch runs BEFORE
+        # _prepare_run_state(); clearing it here threw away the current run's
+        # source totals and error list. The fast-track path, which never
+        # fetches, clears it in rerun_published() instead.
         # The stage context outlives a single run: stale ``location_*`` entries
         # would leak into this run's summary via _write_location_outputs(), and
         # stale liveness stats would leak the *previous* run's validation block
@@ -279,6 +446,10 @@ class PipelineRunner:
         self._context.output_stats.clear()
         self._context.liveness_stats.clear()
         self._context.source_stats.clear()
+        # Same reason as the three above: the previous run's
+        # certificate-verification/transport policy counts must not be
+        # reported as this run's (continuous mode reuses the runner).
+        self._context.tls_policy.clear()
         # PipelineState is equally reusable (continuous mode reuses the runner):
         # stale parsed/preprocessed/validated maps would leak the previous
         # run's configs into an empty run's summary and publish set.
@@ -288,10 +459,116 @@ class PipelineRunner:
         self._state.aggregated.clear()
         self._state.output_files.clear()
         self._publish_ok = False
+        self._publish_outcome = PublishOutcome()
+        self._last_publish_call_completed = False
         self._last_summary_path = None
         self._liveness.reset_proxy_cache()
         logger.info("Pipeline started.")
         return start
+
+    @staticmethod
+    def _resolve_project_path(path: str, root: Path) -> Path:
+        raw = Path(path).expanduser()
+        if not raw.is_absolute():
+            raw = root / raw
+        return raw.resolve()
+
+    @classmethod
+    def _same_output_path(cls, left: str, right: str) -> bool:
+        """Whether two output paths name the same file after resolution.
+
+        Compared on resolved paths, not strings: ``./output/subscription.txt``
+        and ``output/subscription.txt`` are the same file and the alias is
+        what makes one artifact silently overwrite another.
+        """
+        return cls._resolve_project_path(
+            str(left), project_root()
+        ) == cls._resolve_project_path(str(right), project_root())
+
+    def _clash_output_target(self) -> str | None:
+        """Configured Clash output path, or ``None`` when the twin is off."""
+        configured = self._section("publisher").get("clash_output_file")
+        text = str(configured or "").strip()
+        return text or None
+
+    def _select_output_file(self, output_file: str | None) -> str:
+        raw = self.output_file if output_file is None else output_file
+        # An empty / whitespace-only target is a caller mistake (a CLI flag
+        # that expanded to nothing, a blank CI matrix value). It used to travel
+        # the whole pipeline and only surface as an OSError from the final
+        # atomic replace, after every source had been fetched and probed. Fail
+        # before any of that work, with a message that names the cause.
+        if not str(raw).strip():
+            msg = (
+                "output file path is empty — pass a target file or configure "
+                "publisher.output_file in settings.yaml"
+            )
+            raise ValueError(msg)
+        selected = str(self._resolve_project_path(str(raw), self.project_root))
+        self._reject_run_file_collision(selected)
+        self._active_output_file = selected
+        return selected
+
+    def _reject_run_file_collision(self, output_file: str) -> None:
+        """Refuse an output target that aliases another file this run writes.
+
+        Settings validation only sees the paths CONFIGURED there; a ``--output``
+        override is invisible to it, and the runner's own guard covered the
+        Clash twin alone. A ``--output`` pointing at ``run-summary.json`` or at
+        the health history therefore either overwrote that file with the
+        subscription or was overwritten by it, and the run still exited 0.
+        Checked before anything is written, so the refusal costs no work.
+
+        Raises:
+            ValueError: naming the file the target would clobber.
+        """
+        publisher = self._section("publisher")
+        # ``clash_output_file`` is deliberately NOT here: that alias is handled
+        # in :meth:`_pipeline`, which skips the Clash write and lets the rest
+        # of the run finish. Aborting the whole run over it would be a
+        # regression for an operator who can still get a good base64
+        # subscription out of that configuration.
+        rivals: list[tuple[str, object]] = [
+            ("publisher.mix_output_file", publisher.get("mix_output_file")),
+            ("publisher.status_output_file", publisher.get("status_output_file")),
+        ]
+        splits = publisher.get("split_output_files")
+        if isinstance(splits, dict):
+            rivals.extend(
+                (f"publisher.split_output_files.{key}", value)
+                for key, value in splits.items()
+            )
+        # The two health histories live OUTSIDE the publisher section, so the
+        # earlier guard never saw them: ``--output output/quality-health.json``
+        # let the subscription overwrite a file the run keeps appending to, and
+        # the run still exited 0. ``status_output_file`` above is the
+        # run-summary, so that target is already covered.
+        quality = self._section("quality")
+        rivals.append(
+            ("quality.health_history_file", quality.get("health_history_file"))
+        )
+        pool = self._section("validator").get("proxy_pool")
+        health = pool.get("health") if isinstance(pool, dict) else None
+        if isinstance(health, dict):
+            rivals.append(
+                (
+                    "validator.proxy_pool.health.health_history_file",
+                    health.get("health_history_file"),
+                )
+            )
+        for location, value in rivals:
+            text = str(value or "").strip()
+            if text and self._same_output_path(text, output_file):
+                msg = (
+                    f"output file {output_file!r} resolves to the same file as "
+                    f"{location} — one artifact would overwrite the other"
+                )
+                raise ValueError(msg)
+
+    @staticmethod
+    def _resolve_settings_path(settings_path: str) -> str:
+        root = Path(project_root()).resolve()
+        return str(PipelineRunner._resolve_project_path(settings_path, root))
 
     async def _pipeline(
         self,
@@ -299,7 +576,42 @@ class PipelineRunner:
         output_file: str,
         publish: bool,
     ) -> int:
-        """Shared body for full and fast-track runs, from parse to publish."""
+        """Shared body for full and fast-track runs, from parse to publish.
+
+        The health histories are persisted in ``finally``: they are written at
+        the end of the happy path only, so a crash or a cancellation after a
+        long validation sweep discarded every verdict of that run — the ban
+        streaks, the alive rates and the source health it had just measured.
+        Saving twice is harmless (the second merge is a no-op).
+        """
+        try:
+            return await self._pipeline_body(results, output_file, publish)
+        finally:
+            # A cancellation arriving during a save must not skip the other
+            # one: the verdicts of this run are the only thing kept from it.
+            # Both saves are attempted and a BaseException (CancelledError is
+            # not an Exception) is re-raised only afterwards — a second Ctrl-C
+            # used to abort the loop before the proxy-health file was written.
+            pending: BaseException | None = None
+            for name, save in (
+                ("health history", self._write_health_history),
+                ("proxy health history", self._save_proxy_health_history),
+            ):
+                try:
+                    await asyncio.to_thread(save)
+                except Exception:
+                    logger.exception("Could not persist %s after the run.", name)
+                except BaseException as exc:
+                    pending = pending or exc
+            if pending is not None:
+                raise pending
+
+    async def _pipeline_body(
+        self,
+        results: list[Any],
+        output_file: str,
+        publish: bool,
+    ) -> int:
         start = self._prepare_run_state()
 
         if not results:
@@ -328,7 +640,7 @@ class PipelineRunner:
                 publish=publish,
             )
 
-        # 3. Preprocess each list type: garbage -> sample -> dedup -> country.
+        # 3. Preprocess each list type: garbage -> country -> dedup -> sample.
         #    Sorting is deferred to step 4 (combined) and step 7 (splits) so
         #    each config is sorted exactly once, not twice.  This gives a fair
         #    share to each list in the combined output (blacklist + whitelist
@@ -347,9 +659,10 @@ class PipelineRunner:
                 publish=publish,
             )
 
-        preprocessed_by_list = await self._validate_liveness_by_list(
+        validated_by_list = await self._validate_liveness_by_list(
             preprocessed_by_list,
         )
+        preprocessed_by_list = validated_by_list
         if not preprocessed_by_list:
             logger.warning("No configs survived liveness validation.")
             return await self._finish_empty_run(
@@ -382,6 +695,12 @@ class PipelineRunner:
             "Combined after dedup+country-balance: %d configs.",
             len(combined),
         )
+        # Certificate-verification / transport policy outcome for this pool,
+        # counted and logged ONCE before anything is written (the writers apply
+        # the same gate per config). The run summary carries the numbers, so
+        # "how many configs were published with a verification bypass" is a
+        # number an operator can read rather than a log line to grep.
+        self._writer.record_tls_policy(combined)
 
         # 5. Write combined output (blocking file IO off the event loop).
         count = await asyncio.to_thread(self._write_output, combined, output_file)
@@ -390,20 +709,43 @@ class PipelineRunner:
         output_files = [output_file]
         split_output_files = self._split_output_files(output_file)
 
-        # Blocking file IO off the event loop (see _write_output above).
-        clash_file = await asyncio.to_thread(self._writer._write_clash_output, combined)
-        if clash_file:
-            output_files.append(clash_file)
-            # Copied (not recomputed): the writer counted exactly the set the
-            # YAML keeps (alive + expressible). Recomputing here with the
-            # base64 predicate would count inexpressible configs the file
-            # does not hold. _finish_empty_run already records it the same
-            # way, so both summary shapes stay comparable.
-            clash_stats = self._writer.context.output_stats.get("clash")
-            if isinstance(clash_stats, dict):
-                self._output_stats["clash"] = clash_stats
-            else:
-                self._record_output_stats("clash", clash_file, combined)
+        # An output-path alias is refused BEFORE anything is written. Settings
+        # validation rejects a collision between two CONFIGURED paths, but the
+        # runner's own default (publisher.output_file absent) and a --output
+        # override are invisible to it — and checking after the write (as this
+        # did) still let the Clash document land on top of the base64
+        # subscription, because the publish validator then classified the
+        # clobbered file as the Clash output and accepted the YAML.
+        clash_target = self._clash_output_target()
+        clash_aliases_output = clash_target is not None and self._same_output_path(
+            clash_target,
+            output_file,
+        )
+        if clash_aliases_output:
+            logger.error(
+                "Refusing to write the Clash output: it resolves to the same "
+                "file as the main subscription (%s). The base64 subscription "
+                "would be overwritten with a YAML document.",
+                output_file,
+            )
+        else:
+            # Blocking file IO off the event loop (see _write_output above).
+            clash_file = await asyncio.to_thread(
+                self._writer._write_clash_output,
+                combined,
+            )
+            if clash_file:
+                output_files.append(clash_file)
+                # Copied (not recomputed): the writer counted exactly the set the
+                # YAML keeps (alive + expressible). Recomputing here with the
+                # base64 predicate would count inexpressible configs the file
+                # does not hold. _finish_empty_run already records it the same
+                # way, so both summary shapes stay comparable.
+                clash_stats = self._writer.context.output_stats.get("clash")
+                if isinstance(clash_stats, dict):
+                    self._output_stats["clash"] = clash_stats
+                else:
+                    self._record_output_stats("clash", clash_file, combined)
 
         mix_output_file = self._mix_output_file(output_file, split_output_files)
         if mix_output_file:
@@ -464,72 +806,69 @@ class PipelineRunner:
         )
         output_files.extend(location_output_files)
 
-        # A run with every validator disabled writes watermark-only files and
-        # still follows the success path (it is not an "empty run": configs
-        # were parsed and then deliberately excluded) — reporting "ok" there
-        # hid the misconfiguration. The summary carries the diagnostic status.
         run_status = (
             "validation_disabled"
             if self._liveness_stats.get("status") == "disabled"
             else "ok"
         )
-        # Blocking file IO off the event loop: summary/health/stats are tens
-        # of thousands of records of JSON.
-        summary_file = await asyncio.to_thread(self._write_run_summary, run_status)
-        if summary_file:
-            output_files.append(summary_file)
-        # health-history.json is written locally (Telegram report and the
-        # workflow cache read it) but deliberately NOT published: at 69k
-        # records it exceeds the Contents API's practical body size, so the
-        # single PUT failed on every run — the failure surfaced as
-        # EXIT_PUBLISH_FAILED for the whole batch. The Actions cache
-        # (update.yml) persists it instead.
         await asyncio.to_thread(self._write_health_history)
         output_files.extend(
-            await asyncio.to_thread(self._write_stats_history, run_status)
-        )
-
-        await asyncio.to_thread(self._save_proxy_health_history)
-
-        # 7. Publish (optional).
-        if publish:
-            # Floor: never overwrite a working subscription with a near-empty
-            # one. When fewer than min_publish_configs configs survived, drop the
-            # subscription files (combined/mix/split/location/clash) from the
-            # publish set and keep the last good published subscription; metadata
-            # (summary, stats, health) is still published so tooling sees the
-            # degraded status.
-            min_publish = self._min_publish_configs()
-            if count < min_publish:
-                logger.warning(
-                    "Only %d configs survived validation, below "
-                    "publisher.min_publish_configs=%d. Keeping the previously "
-                    "published subscription files rather than overwriting a "
-                    "working subscription with a near-empty one.",
-                    count,
-                    min_publish,
-                )
-                subscription_paths: list[str] = list(
-                    self._configured_subscription_output_paths(output_file)
-                )
-                subscription_paths.extend(location_output_files)
-                if clash_file:
-                    subscription_paths.append(clash_file)
-                output_files = [
-                    f for f in output_files if f not in set(subscription_paths)
-                ]
-            self._publish_ok = await self._publish_files(
-                output_files,
-                combined_output_file=output_file,
+            await asyncio.to_thread(
+                self._write_stats_history,
+                run_status,
+                validated_by_list,
             )
-            if not self._publish_ok and summary_file:
-                # The local run-summary was written with "ok" before the publish
-                # result existed; with a failed publish the repo copy may hold
-                # the optimistic status until a later run refreshes it. Rewrite
-                # the local copy truthfully so local tooling and the next run
-                # see the failure (blocking IO off the event loop).
+        )
+        await asyncio.to_thread(self._save_proxy_health_history)
+        # Blocking file IO off the event loop, like every other file-touching
+        # step in this method: _make_publish_plan resolves paths and stats
+        # them, and _validate_publish_plan re-reads and fully decodes the
+        # subscription (base64) and parses the Clash twin (YAML). With an
+        # unlimited output that stalls the loop long enough to delay every
+        # other coroutine — probe timeouts and heartbeats included.
+        plan = await asyncio.to_thread(
+            self._make_publish_plan,
+            output_files,
+            output_file,
+            combined_count=count,
+            extra_subscription_paths=location_output_files,
+            requested=publish,
+        )
+        summary_file = await asyncio.to_thread(
+            self._write_run_summary,
+            run_status,
+            plan,
+        )
+        if summary_file and not plan.invalid:
+            plan.paths.append(summary_file)
+            plan.metadata_paths.add(_canonical_output_path(summary_file))
+            await asyncio.to_thread(self._validate_publish_plan, plan)
+            if plan.invalid:
+                plan.paths = []
+        elif summary_file:
+            plan.paths = []
+
+        if publish:
+            self._record_publish_result(
+                await self._publish_files(
+                    plan.paths,
+                    combined_output_file=output_file,
+                    plan=plan,
+                )
+            )
+            if summary_file:
+                await self._finalize_publish_summary(summary_file, plan)
+        else:
+            self._publish_outcome = PublishOutcome(
+                requested=False,
+                succeeded=True,
+                no_publish=True,
+            )
+            if summary_file:
                 await asyncio.to_thread(
-                    self._rewrite_summary_status, summary_file, "publish_failed"
+                    self._rewrite_summary_publish,
+                    summary_file,
+                    self._publish_outcome,
                 )
 
         elapsed = time.monotonic() - start
@@ -556,9 +895,10 @@ class PipelineRunner:
             if list_type not in ("blacklist", "whitelist"):
                 continue
             try:
-                raw = resolve_safe_output_path(path).read_text(
-                    encoding="utf-8",
-                )
+                raw = resolve_safe_output_path(
+                    path,
+                    base_dir=self.project_root,
+                ).read_text(encoding="utf-8")
             except Exception as exc:
                 logger.warning("Published %s file unreadable: %s", list_type, exc)
                 unreadable.append(list_type)
@@ -597,8 +937,8 @@ class PipelineRunner:
         # a link-less split means the repo itself holds no configs for that
         # list — a steady state when a list yields nothing alive): refusing
         # would fail every hourly run and let the live lists go stale too.
-        # The per-file publish floor still withholds the empty slices, and
-        # the skip is recorded in the run summary as degraded. The required
+        # The empty-slice publish guard withholds the empty slices, and the
+        # skip is recorded in the run summary as degraded. The required
         # set derives from the configured splits instead of a hardcoded pair:
         # a deployment with only one split made the fast-track permanently
         # unusable.
@@ -672,7 +1012,29 @@ class PipelineRunner:
         """Optionally run TCP/TLS/Xray liveness checks for each list type."""
         result = await self._liveness.validate_by_list(configs_by_list)
         self._liveness_stats = self._context.liveness_stats
+        self._set_canonical_liveness_stats(result)
         return result
+
+    def _set_canonical_liveness_stats(
+        self,
+        final_configs_by_list: Mapping[str, list[Config]] | None = None,
+    ) -> None:
+        lists = self._liveness_stats.get("lists")
+        if not isinstance(lists, dict):
+            return
+        for list_name, item in lists.items():
+            if not isinstance(item, dict):
+                continue
+            final_configs = None
+            if final_configs_by_list is not None:
+                final_configs = final_configs_by_list.get(str(list_name), [])
+            alive, checked = canonical_liveness_counts(
+                self._liveness_stats,
+                item,
+                final_configs,
+            )
+            item["alive"] = alive
+            item["checked"] = checked
 
     # --- stage 3+5: aggregate (split into dedup + sort/limit) ---
 
@@ -731,7 +1093,7 @@ class PipelineRunner:
         *,
         label: str,
     ) -> list[Config]:
-        """Preprocess configs: garbage -> sample -> dedup -> country filter."""
+        """Preprocess configs: garbage -> country -> dedup -> sample (see filter.py)."""
         return self._preprocessor.preprocess(configs, label=label)
 
     def _whitelist_balance(self, configs: list[Config], max_total: int) -> list[Config]:
@@ -810,10 +1172,43 @@ class PipelineRunner:
         combined_canon = _canonical_output_path(combined_output_file)
         for key, path in raw.items():
             list_type = normalize_list_type(key)
-            if list_type == "mixed" or not path:
+            if list_type == "mixed":
+                # The schema accepts this key (mixed is a valid list type), so
+                # an operator who wrote it got no error and no output: a
+                # "mixed" split is the combined file, configured separately via
+                # mix_output_file. Say so instead of dropping it silently.
+                logger.warning(
+                    "split_output_files: ignoring key %r — 'mixed' is the "
+                    "combined subscription, not a split; use "
+                    "publisher.mix_output_file for the mixed output.",
+                    key,
+                )
+                continue
+            if not path:
+                # The other four collision cases here all warn; this one used to
+                # be the only silent one, so `split_output_files: {blacklist: }`
+                # produced no file and no message. The strict schema rejects an
+                # empty value, so this is only reachable through the lenient
+                # constructor every tool/helper uses — still worth saying.
+                logger.warning(
+                    "split_output_files: ignoring key '%s' — it has no path.",
+                    key,
+                )
                 continue
             path_str = str(path)
             if _canonical_output_path(path_str) == combined_canon:
+                # A split that aliases the combined output would be written
+                # twice and the second write would clobber the first. The
+                # same-list-type and same-path collisions below both warn,
+                # so this one must as well — silently dropping it left the
+                # operator with no output and no reason.
+                logger.warning(
+                    "split_output_files: key '%s' points to the combined "
+                    "output '%s' — ignoring to prevent overwriting. Fix: use "
+                    "a distinct output path.",
+                    key,
+                    path_str,
+                )
                 continue
             if list_type in result:
                 logger.warning(
@@ -965,14 +1360,24 @@ class PipelineRunner:
         """Write empty subscription artifacts and optionally publish.
 
         Subscription artifacts become watermark-only placeholders on an empty
-        run.  With ``publisher.min_publish_configs`` > 0 (default 10) those
-        placeholders are written *locally* but are NOT published: the floor
-        must live in code because the workflow's "<10" check runs in a later
-        step, after publication — a network-failure run used to wipe the live
-        subscription while CI could only mourn it.  Metadata (run summary,
-        stats history, health history) still goes out so tooling sees the
-        empty status; the previously published subscription stays untouched
-        until a run with real content replaces it.
+        run — they are still written LOCALLY, because the workflow's verify
+        step and any local tooling read them, and because a stale file from the
+        previous run must not be left behind. None of them is PUBLISHED, and
+        that no longer depends on ``publisher.min_publish_configs``: the
+        empty-slice guard is unconditional, so an empty or watermark-only
+        subscription, split, mix or combined output is never published over a
+        file that holds working configs (see
+        :meth:`_filter_empty_subscription_slices`). The floor used to have to
+        live in code as well, because the workflow's "<10" check runs in a
+        later step, after publication — a network-failure run used to wipe the
+        live subscription while CI could only mourn it.
+
+        Metadata (run summary, stats history, health history) still goes out so
+        tooling sees the empty status, and the retired per-country location
+        files are still published: a location file is emptied precisely to
+        retire a country that disappeared remotely, which no other artifact
+        does. The previously published subscription stays untouched until a run
+        with real content replaces it.
         """
         # Blocking file IO off the event loop (see _pipeline).
         await asyncio.to_thread(self._write_empty_output, output_file)
@@ -989,9 +1394,21 @@ class PipelineRunner:
         # Keep run-summary outputs in sync with the empty files we just wrote.
         self._record_output_stats("combined", output_file, [])
         clash_output_file = self._writer._clash_output_file()
-        if clash_output_file:
+        # Same alias guard as the populated path: emptying the Clash output
+        # would put `proxies: []` on top of the subscription just written
+        # above, and the publish validator would then accept the YAML.
+        if clash_output_file and not self._same_output_path(
+            clash_output_file,
+            output_file,
+        ):
             await asyncio.to_thread(self._writer._write_empty_clash_output)
             self._record_output_stats("clash", clash_output_file, [])
+        elif clash_output_file:
+            logger.error(
+                "Skipping the empty Clash output: it resolves to the main "
+                "subscription (%s).",
+                output_file,
+            )
         split_output_files = self._split_output_files(output_file)
         for list_type, split_file in split_output_files.items():
             self._record_output_stats(list_type, split_file, [])
@@ -999,50 +1416,55 @@ class PipelineRunner:
         if mix_output_file:
             self._record_output_stats("mix", mix_output_file, [])
 
-        summary_file = await asyncio.to_thread(self._write_run_summary, status)
         await asyncio.to_thread(self._write_health_history)
         await asyncio.to_thread(self._save_proxy_health_history)
         stats_files = await asyncio.to_thread(self._write_stats_history, status)
+        publish_paths = [
+            *self._subscription_paths_for_plan(output_file, location_files),
+        ]
+        publish_paths.extend(stats_files)
+        plan = await asyncio.to_thread(
+            self._make_publish_plan,
+            publish_paths,
+            output_file,
+            combined_count=0,
+            extra_subscription_paths=location_files,
+            requested=publish,
+        )
+        summary_file = await asyncio.to_thread(
+            self._write_run_summary,
+            status,
+            plan,
+        )
+        if summary_file and not plan.invalid:
+            plan.paths.append(summary_file)
+            plan.metadata_paths.add(_canonical_output_path(summary_file))
+            await asyncio.to_thread(self._validate_publish_plan, plan)
+            if plan.invalid:
+                plan.paths = []
+        elif summary_file:
+            plan.paths = []
         if publish:
-            subscription_paths = self._configured_subscription_output_paths(
-                output_file,
-            )
-            subscription_paths.extend(location_files)
-            if clash_output_file:
-                subscription_paths.append(clash_output_file)
-            publish_paths = list(subscription_paths)
-            publish_paths.extend(stats_files)
-            if summary_file:
-                publish_paths.append(summary_file)
-            # health-history.json stays local-only: see the note in _pipeline.
-
-            # Single source of truth with _pipeline (negative → default 10).
-            min_publish = self._min_publish_configs()
-            min_publish = max(0, min_publish)
-            if min_publish > 0:
-                logger.warning(
-                    "Empty run (%s): keeping the previously published "
-                    "subscription files in the repository — %d watermark-only "
-                    "placeholder(s) were written locally but must not wipe a "
-                    "working subscription on what is usually an "
-                    "infrastructure failure.",
-                    status,
-                    len(subscription_paths),
+            self._record_publish_result(
+                await self._publish_files(
+                    plan.paths,
+                    combined_output_file=output_file,
+                    plan=plan,
                 )
-                publish_paths = [
-                    path for path in publish_paths if path not in subscription_paths
-                ]
-
-            # Record the outcome like the main path does: an empty run whose
-            # publish failed leaves the previous, non-empty subscription live
-            # in the repository, which is the one case that must never look green.
-            self._publish_ok = await self._publish_files(
-                publish_paths,
-                combined_output_file=output_file,
             )
-            if not self._publish_ok and summary_file:
+            if summary_file:
+                await self._finalize_publish_summary(summary_file, plan)
+        else:
+            self._publish_outcome = PublishOutcome(
+                requested=False,
+                succeeded=True,
+                no_publish=True,
+            )
+            if summary_file:
                 await asyncio.to_thread(
-                    self._rewrite_summary_status, summary_file, "publish_failed"
+                    self._rewrite_summary_publish,
+                    summary_file,
+                    self._publish_outcome,
                 )
         return 0
 
@@ -1089,29 +1511,50 @@ class PipelineRunner:
         output_file: str,
         configs: list[Config],
     ) -> None:
-        """Store exact output counts/countries before raw links lose metadata."""
+        """Store exact output counts/countries before raw links lose metadata.
+
+        Membership is :func:`~src.aggregator.output.is_publishable` — the very
+        predicate the writer used to fill the file — and the operator's
+        ``allow_insecure_tls`` decision is read from the writer rather than
+        defaulted. That matters because :meth:`_validate_base64_output`
+        compares the decoded line count of the file against this number and
+        rejects the whole batch on a mismatch: a summary that disagreed with the
+        writer did not merely mis-report, it emptied ``plan.paths`` and
+        invalidated the run summary too. The two ways it used to disagree were
+        an unapplied :func:`~src.parsers.base.publish_gate` (a config the twins
+        withhold was still counted) and a control-character check run on the
+        bare ``raw_link`` while the writer had already capped and country-stamped
+        it (a link published with the injected character chopped off was counted
+        as dropped).
+
+        The predicate is called directly, with the operator's
+        ``allow_insecure_tls`` read from the writer, rather than through a local
+        wrapper: there is exactly one membership rule in the codebase
+        (:func:`~src.aggregator.output.published_link`, reached through
+        :func:`~src.aggregator.output.is_publishable`) and every call site that
+        reports on a written file spells it out, so no second spelling can drift.
+        """
+        allow_insecure_tls = self._writer.allow_insecure_tls
         country_counts = Counter(
             str(cfg.country).upper()
             for cfg in configs
-            if cfg.is_alive is not False
-            and _safe_raw_link(cfg.raw_link)
+            if is_publishable(cfg, allow_insecure_tls=allow_insecure_tls)
             and getattr(cfg, "country", None)
         )
-        # Count with the same predicate the writer applies (dead configs and
-        # control-character links are skipped): a summary that reports more
-        # configs than the file holds reads as a healthy run after a fail-open
-        # validation.
         self._output_stats[name] = {
-            "file": output_file,
+            "file": self._repo_path_for(output_file) or output_file,
             "count": sum(
                 1
                 for cfg in configs
-                if cfg.is_alive is not False and _safe_raw_link(cfg.raw_link)
+                if is_publishable(cfg, allow_insecure_tls=allow_insecure_tls)
             ),
             "countries": dict(country_counts.most_common()),
         }
 
-    def _degraded_reasons(self) -> list[str]:
+    def _degraded_reasons(
+        self,
+        same_content: list[list[str]] | None = None,
+    ) -> list[str]:
         """One-line reasons a run's alive pool collapsed in some list.
 
         A full Xray sweep that leaves every candidate dead is almost always a
@@ -1120,6 +1563,21 @@ class PipelineRunner:
         reporting a healthy "ok" run with an empty subscription. Fast-track
         runs also report configured splits skipped as link-less, so a partial
         revalidation never looks like a full one.
+
+        Both collapse rules share one sample-size floor
+        (:data:`_DEGRADED_MIN_CHECKED`) and one rate boundary
+        (:data:`_DEGRADED_MAX_ALIVE_RATE`, inclusive). They used to disagree:
+        the zero-alive rule fired from 50 checked configs while the rate rule
+        needed 100, so 1-2 survivors out of 50-99 configs — the exact shape of
+        a dead pool — was reported as a healthy run.
+
+        A mixed ``xray_enabled`` + ``singbox_enabled`` run keeps the generic
+        "checked" label: the canonical counts are the SUM of both backends, so
+        calling that number "Xray-checked" would name the wrong probe.
+
+        Args:
+            same_content: Groups from :meth:`_identical_output_groups`, already
+                computed by the summary writer on the same pass.
         """
         reasons: list[str] = []
         for skipped in self._partial_rerun_skipped:
@@ -1132,25 +1590,289 @@ class PipelineRunner:
             for list_name, stats in lists.items():
                 if not isinstance(stats, dict):
                     continue
-                checked = int(stats.get("xray_checked") or 0)
-                alive = int(stats.get("xray_alive") or 0)
-                if checked >= 50 and alive == 0:
+                alive, checked = canonical_liveness_counts(
+                    self._liveness_stats,
+                    stats,
+                )
+                singbox_enabled = bool(self._liveness_stats.get("singbox_enabled"))
+                uses_xray = (
+                    bool(self._liveness_stats.get("xray_enabled"))
+                    and not singbox_enabled
+                ) or (not singbox_enabled and bool(stats.get("xray_checked")))
+                checked_label = "Xray-checked" if uses_xray else "checked"
+                if checked < _DEGRADED_MIN_CHECKED:
+                    continue
+                if alive == 0:
                     reasons.append(
-                        f"{list_name}: 0 alive from {checked} Xray-checked configs",
+                        f"{list_name}: 0 alive from {checked} {checked_label} configs",
                     )
-                elif checked >= 100 and alive / checked < 0.02:
+                elif alive / checked <= _DEGRADED_MAX_ALIVE_RATE:
                     # A collapse to near-zero is the same probe-infrastructure
-                    # signature as a collapse to zero: 1/100 alive reported a
-                    # healthy "ok" run while the pool had died under it. The
-                    # 2% floor mirrors source_bad_alive_rate.
+                    # signature as a collapse to zero. The 2% floor mirrors
+                    # source_bad_alive_rate and is inclusive, so 1/50 counts.
                     reasons.append(
                         f"{list_name}: alive rate {alive}/{checked} "
-                        f"({alive / checked:.1%}) below 2% — suspected "
+                        f"({alive / checked:.1%}) below "
+                        f"{_DEGRADED_MAX_ALIVE_RATE:.0%} — suspected "
                         "probe-infrastructure failure",
                     )
+        reasons.extend(self._degeneration_reasons(same_content))
         return reasons
 
-    def _write_run_summary(self, status: str) -> str | None:
+    def _output_content_digests(self) -> dict[str, str]:
+        """Digest the bytes of every recorded output file, keyed by canonical path.
+
+        Reads the files that are already on disk; a missing/unreadable file is
+        skipped rather than treated as "identical to everything else". Blocking
+        IO — callers run it via ``asyncio.to_thread``.
+        """
+        digests: dict[str, str] = {}
+        for entry in self._output_stats.values():
+            if not isinstance(entry, dict):
+                continue
+            raw_file = entry.get("file")
+            if not isinstance(raw_file, str) or not raw_file:
+                continue
+            try:
+                path = resolve_safe_output_path(raw_file, base_dir=self.project_root)
+                digest = hashlib.sha256(path.read_bytes()).hexdigest()
+            except (OSError, ValueError):
+                continue
+            digests[_canonical_output_path(raw_file)] = digest
+        return digests
+
+    def _identical_output_groups(self) -> list[list[str]]:
+        """Return groups of two or more byte-identical subscription outputs.
+
+        Identity is a starting point, not a verdict: once one list stops
+        contributing the combined file, the surviving split and the mix can all
+        end up byte-identical while every count in the summary still looks
+        healthy — but two outputs can also legitimately hold the same configs
+        (one alive config reaching both a split and its country file). Every
+        group is therefore reported; :meth:`_same_content_degradation` decides
+        which ones are degeneration and which are informational.
+        """
+        by_digest: dict[str, list[str]] = {}
+        repo_by_canonical: dict[str, str] = {}
+        for entry in self._output_stats.values():
+            if not isinstance(entry, dict):
+                continue
+            raw_file = entry.get("file")
+            if isinstance(raw_file, str) and raw_file:
+                repo_by_canonical.setdefault(
+                    _canonical_output_path(raw_file),
+                    self._repo_path_for(raw_file) or raw_file,
+                )
+        for canonical, digest in self._output_content_digests().items():
+            by_digest.setdefault(digest, []).append(canonical)
+        return [
+            sorted(repo_by_canonical.get(path, path) for path in group)
+            for group in by_digest.values()
+            if len(group) > 1
+        ]
+
+    def _recorded_outputs_by_path(self) -> dict[str, tuple[str, int | None]]:
+        """Map every canonical output path to its recorded name and count.
+
+        The count is ``None`` when the entry carries no numeric one — an
+        unreadable count is NOT zero configs (see
+        :meth:`_recorded_output_count`), and the same-content rule must not
+        read it as an empty contributor.
+        """
+        recorded: dict[str, tuple[str, int | None]] = {}
+        for name, entry in self._output_stats.items():
+            if not isinstance(entry, dict):
+                continue
+            raw_file = entry.get("file")
+            if not isinstance(raw_file, str) or not raw_file:
+                continue
+            recorded.setdefault(
+                _canonical_output_path(raw_file),
+                (name, self._recorded_output_count(name)),
+            )
+        return recorded
+
+    def _empty_list_contributors(self) -> list[str]:
+        """Recorded list slices (configured splits) that produced nothing.
+
+        Per-country location outputs are deliberately NOT contributors: an
+        empty ``subscription-FI.txt`` means that country yielded no config, not
+        that a list stopped contributing, and treating it as one would flag
+        every run that has a country with no survivors.
+        """
+        empty: list[str] = []
+        for name, entry in sorted(self._output_stats.items()):
+            if not isinstance(entry, dict):
+                continue
+            if name in _NON_LIST_OUTPUT_NAMES or name.startswith("location_"):
+                continue
+            if self._recorded_output_count(name) == 0:
+                empty.append(name)
+        return empty
+
+    def _describe_same_content(self, group: list[str]) -> str:
+        """Render a byte-identical group as ``path (N configs)`` entries.
+
+        Counts travel with the paths because they are what separates a
+        one-config coincidence from a whole list duplicated onto another file.
+        """
+        recorded = self._recorded_outputs_by_path()
+        parts: list[str] = []
+        for path in group:
+            _, count = recorded.get(_canonical_output_path(path), ("", None))
+            if count is None:
+                parts.append(f"{path} (count unknown)")
+                continue
+            parts.append(f"{path} ({count} {'config' if count == 1 else 'configs'})")
+        return ", ".join(parts)
+
+    def _same_content_counts(self, groups: list[list[str]]) -> dict[str, int]:
+        """Recorded config count per path of every byte-identical group.
+
+        ``same_content_outputs`` answers WHICH files are identical; this
+        answers how big they are. A path without a recorded count is omitted
+        rather than reported as zero — an unreadable count is not an empty
+        output.
+        """
+        recorded = self._recorded_outputs_by_path()
+        counts: dict[str, int] = {}
+        for group in groups:
+            for path in group:
+                count = recorded.get(_canonical_output_path(path), ("", None))[1]
+                if count is not None:
+                    counts[path] = count
+        return dict(sorted(counts.items()))
+
+    def _same_content_degradation(self, group: list[str]) -> str | None:
+        """Return why a byte-identical output group is degeneration, or ``None``.
+
+        ``None`` means identity alone proves nothing: every member recorded at
+        least one config, so the group is informational (see
+        :meth:`_degeneration_reasons` for the rules and the reasoning).
+
+        Args:
+            group: Repo-relative paths from :meth:`_identical_output_groups`,
+                two or more byte-identical outputs.
+        """
+        recorded = self._recorded_outputs_by_path()
+        members: list[tuple[str, str, int | None]] = []
+        for path in group:
+            name, count = recorded.get(_canonical_output_path(path), ("?", None))
+            members.append((path, name, count))
+        joined = ", ".join(path for path, _, _ in members)
+        empty = [member for member in members if member[2] == 0]
+        if empty and len(empty) != len(members):
+            names = ", ".join(sorted({name for _, name, _ in empty}))
+            return (
+                f"outputs are byte-identical: {joined} — {names} recorded 0 "
+                "configs, yet its file carries the same bytes as a populated "
+                "output: an empty slice was duplicated onto populated output"
+            )
+        empty_lists = self._empty_list_contributors()
+        if {name for _, name, _ in members} >= _PRIMARY_OUTPUT_NAMES and empty_lists:
+            return (
+                f"outputs are byte-identical: {joined} — combined, blacklist "
+                "and mix collapsed onto one file while "
+                f"{', '.join(empty_lists)} produced nothing: a list has stopped "
+                "contributing to these files"
+            )
+        return None
+
+    def _degeneration_reasons(
+        self,
+        same_content: list[list[str]] | None = None,
+    ) -> list[str]:
+        """Report an output degeneration and an empty whitelist slice.
+
+        Byte identity is a SIGNAL, not a verdict. A group of byte-identical
+        outputs only proves that a list stopped contributing when an output
+        that contributed NOTHING is one of the files: a run whose blacklist
+        split and whose ``subscription-US.txt`` each hold the same single alive
+        config is healthy, and calling that degeneration put ``degraded: true``
+        and "a list has stopped contributing" on a good run. The rules, applied
+        to each group in the order below:
+
+        1. An output recorded with 0 configs shares its bytes with an output
+           that has some — impossible unless the empty file was never emptied
+           (a failed write, a stale copy, one path written twice). Degraded:
+           an empty contributor duplicated onto populated output.
+        2. ``combined``, ``blacklist`` and ``mix`` all hold the same bytes
+           while a list slice recorded 0 configs — the primary outputs
+           collapsed onto the surviving list. Degraded.
+        3. Otherwise every member recorded at least one config, so the identity
+           is INFORMATIONAL: two slices legitimately holding the same configs
+           (a one-country run, a run with a single alive config, one list
+           duplicated by the mix). Logged with the counts, reported in
+           ``same_content_outputs`` / ``same_content_counts``, never degraded.
+
+        Withholding is never evidence on its own: ``min_publish_configs``
+        withholds every small slice as a matter of course, which is most of
+        what the old blanket rule fired on.
+
+        Args:
+            same_content: Groups from :meth:`_identical_output_groups`. The
+                caller that already computed them (the summary writer) passes
+                them in, because grouping hashes every output file and this runs
+                on the same pass.
+
+        Scoped to populated runs on purpose: on an empty run every file is a
+        watermark-only placeholder, so they are all byte-identical by
+        construction and the run ``status`` already says the pipeline produced
+        nothing. Reporting it as degeneration too would drown that signal.
+        """
+        if self._recorded_output_count("combined") == 0:
+            return []
+        reasons: list[str] = []
+        groups = (
+            same_content
+            if same_content is not None
+            else self._identical_output_groups()
+        )
+        informational: list[str] = []
+        for group in groups:
+            reason = self._same_content_degradation(group)
+            if reason is None:
+                informational.append(self._describe_same_content(group))
+                continue
+            reasons.append(reason)
+        if informational:
+            logger.info(
+                "Byte-identical outputs, informational only — every output in "
+                "the group holds at least one config, so no list stopped "
+                "contributing: %s.",
+                "; ".join(informational),
+            )
+        if self._recorded_output_count("whitelist") == 0:
+            reasons.append(
+                "whitelist: output slice is empty (0 configs) — the whitelist "
+                "list produced nothing this run",
+            )
+        return reasons
+
+    def _recorded_output_count(self, name: str) -> int | None:
+        """Config count recorded for one output, or ``None`` when not recorded.
+
+        A MISSING count is unknown, not zero: every recorded entry gets its
+        count from :meth:`_record_output_stats`, so an entry without one was
+        never measured, and reading it as "0 configs" made the same-content
+        rule call a perfectly populated output an empty contributor.
+        """
+        entry = self._output_stats.get(name)
+        if not isinstance(entry, dict):
+            return None
+        raw = entry.get("count")
+        if raw is None:
+            return None
+        try:
+            return int(raw)
+        except (TypeError, ValueError):
+            return None
+
+    def _write_run_summary(
+        self,
+        status: str,
+        publish_plan: _PublishPlan | None = None,
+    ) -> str | None:
         """Write machine-readable run metadata for Telegram and debugging.
 
         On success the path is also recorded in ``self._last_summary_path`` so
@@ -1167,37 +1889,133 @@ class PipelineRunner:
             )
             return None
 
+        self._set_canonical_liveness_stats()
         # Never publish working SOCKS5 proxy URLs in the summary output.
         # Internal liveness stats keep the raw URLs for debugging only.
         validation = dict(self._liveness_stats)
         validation.pop("proxy_urls", None)
-        degraded_reasons = self._degraded_reasons()
+        # Run-level alive/checked/alive%, summed over the disjoint source lists
+        # and taken from whichever check actually ran (see _validation_totals).
+        # A dashboard or a CI gate can read one number instead of re-deriving the
+        # backend logic from `lists`. Added ONLY when the liveness stage produced
+        # something: an empty `validation` is how "this run never reached
+        # validation" is spelled, and the Telegram formatter reports exactly that
+        # — filling the block in unconditionally turned every early-exit run into
+        # "проверка выключена" (the operator disabled validation), which is the
+        # opposite of what happened. `alive_pct` is None rather than 0 when
+        # nothing was checked, so a validation-disabled run cannot be read as
+        # "0% alive" either.
+        if validation:
+            alive_total, checked_total = _validation_totals(validation)
+            validation["alive_total"] = alive_total
+            validation["checked_total"] = checked_total
+            # Clamped: the two totals come from independent per-list numbers, and
+            # a backend that reports survivors without incrementing its own
+            # checked counter (a fail-open survivor is exactly that) can make the
+            # sum exceed the denominator. A percentage above 100 is a bug report,
+            # not a number an operator can act on; `min` keeps the field a
+            # percentage and leaves the raw totals (which disagree) visible beside
+            # it.
+            validation["alive_pct"] = (
+                min(100.0, round(100.0 * alive_total / checked_total, 1))
+                if checked_total
+                else None
+            )
+        # One hashing pass feeds both the degraded reasons and the summary
+        # field; an empty run skips it entirely (see _degeneration_reasons).
+        same_content = (
+            self._identical_output_groups()
+            if self._recorded_output_count("combined") != 0
+            else []
+        )
+        degraded_reasons = self._degraded_reasons(same_content)
+        summary_outputs: dict[str, Any] = {}
+        for name, entry in self._output_stats.items():
+            if isinstance(entry, dict):
+                normalized = dict(entry)
+                raw_file = normalized.get("file")
+                if isinstance(raw_file, str):
+                    normalized["file"] = self._repo_path_for(raw_file) or raw_file
+                summary_outputs[name] = normalized
+            else:
+                summary_outputs[name] = entry
         payload: dict[str, Any] = {
             "status": status,
-            "generated_at": time.strftime(
-                "%Y-%m-%dT%H:%M:%SZ",
-                time.gmtime(),
-            ),
-            "outputs": self._output_stats,
-            # Failed sources are invisible in ``outputs``: a dead source only
-            # shows up as a smaller subscription, so record the fetch outcome.
-            # Per-run snapshot (see _run_source_stats): reading the context
-            # attribute here reported {} for every run — _prepare_run_state
-            # had already cleared it by the time the summary was written.
+            "generated_at": _utc_now(),
+            "outputs": summary_outputs,
             "sources": dict(self._run_source_stats),
-            # Subscription slices withheld by the per-file publish floor, with
-            # the counts that triggered the withholding.
             "publish_floor_applied": dict(self._publish_floor_applied),
             "validation": validation,
+            "settings_file": self._repo_path_for(self.settings_path)
+            or Path(self.settings_path).name,
+            "telegram": {
+                key: value
+                for key, value in self._section("telegram").items()
+                if key in {"alert_min_alive", "enabled"}
+            },
         }
+        # Certificate-verification / transport policy outcome, recorded by the
+        # write stage over the pool it published. Only present once a pool
+        # existed to decide about, so an empty run's summary is unchanged.
+        tls_policy = self._context.tls_policy
+        if tls_policy:
+            payload["tls_policy"] = dict(tls_policy)
+        if publish_plan is not None:
+            payload["publish"] = {
+                "requested": publish_plan.requested,
+                "succeeded": None,
+                "failed": False,
+                "state": "planned",
+                "changed": [],
+                "unchanged": [],
+                "metadata_only": False,
+                "withheld": [
+                    self._repo_path_for(path) or path for path in publish_plan.withheld
+                ],
+                "published": [],
+                "failed_paths": [
+                    self._repo_path_for(path) or path for path in publish_plan.invalid
+                ],
+                "no_publish": not publish_plan.requested,
+                "phase": "planned",
+            }
+        else:
+            payload["publish"] = {
+                "requested": False,
+                "succeeded": None,
+                "failed": False,
+                "state": "planned",
+                "changed": [],
+                "unchanged": [],
+                "metadata_only": False,
+                "withheld": [],
+                "published": [],
+                "failed_paths": [],
+                "no_publish": True,
+                "phase": "planned",
+            }
         # One-glance health: a run whose alive pool collapsed in one list
         # while the pipeline still "works" used to look identical to a good
         # run in every machine-readable artifact.
         if degraded_reasons:
             payload["degraded"] = True
             payload["degraded_reasons"] = degraded_reasons
+        # Same-content groups make a combined/blacklist/mix degeneration
+        # machine-readable instead of only a warning line: every file still
+        # has plausible counts, they are simply the same bytes. The groups
+        # themselves are informational — `degraded` above is what says one is
+        # a degeneration — and the counts ship with them so an operator can
+        # tell a one-config coincidence from a duplicated list.
+        if same_content:
+            payload["same_content_outputs"] = same_content
+            payload["same_content_counts"] = self._same_content_counts(same_content)
+        if "publish" in payload:
+            payload["publish_outcome"] = payload["publish"]
         try:
-            path = resolve_safe_output_path(output_file)
+            path = resolve_safe_output_path(
+                output_file,
+                base_dir=self.project_root,
+            )
         except ValueError:
             logger.exception("Unsafe run summary path %r rejected", output_file)
             return None
@@ -1216,11 +2034,22 @@ class PipelineRunner:
 
     # --- stage 5: write ---
 
-    def _write_stats_history(self, status: str) -> list[str]:
+    def _write_stats_history(
+        self,
+        status: str,
+        final_configs_by_list: Mapping[str, list[Config]] | None = None,
+    ) -> list[str]:
         """Append this run to the trend history and redraw the SVG badge.
 
         Both files are published with the subscriptions, so the badge in the
         README and the Telegram diff-alert survive run boundaries.
+
+        The badge is rendered from the history only AFTER the JSON write is
+        confirmed: ``append_run_stats`` returns ``(history, None)`` when the
+        write failed, and publishing an SVG built from that in-memory list
+        would put a badge in the README that disagrees with the persisted
+        history until some later run happened to fix it. In that case nothing
+        from the trend pair is published — no badge, no history.
         """
         if not self._liveness_stats:
             # Early-fail runs (no sources / no configs / no countries) never
@@ -1228,6 +2057,7 @@ class PipelineRunner:
             # fetch hiccup without saying anything about the proxies.
             return []
         try:
+            self._set_canonical_liveness_stats(final_configs_by_list)
             from src.scheduler.stats_history import (
                 DEFAULT_STATS_HISTORY_FILE,
                 DEFAULT_TREND_SVG_FILE,
@@ -1244,13 +2074,47 @@ class PipelineRunner:
             svg_file = DEFAULT_TREND_SVG_FILE
             status_output = self._status_output_file()
             if status_output:
-                parent = Path(status_output).parent
+                status_path = self._resolve_project_path(
+                    str(status_output),
+                    self.project_root,
+                )
+                parent = status_path.parent
                 history_file = str(parent / "stats-history.json")
                 svg_file = str(parent / "alive-trend.svg")
-            entry = run_stats_entry(self._liveness_stats, status)
+            entry = run_stats_entry(
+                self._liveness_stats,
+                status,
+                final_configs_by_list=final_configs_by_list,
+            )
             history, history_path = append_run_stats(entry, history_file)
+            if history is None or history_path is None:
+                # history is None: the path could not be resolved, so there is
+                # no trend to render from a phantom list.
+                # history_path is None: the JSON append FAILED but the history
+                # was still returned. Rendering and publishing an SVG from it
+                # shipped a badge that disagrees with the persisted history
+                # until the next successful run.
+                if history is not None:
+                    logger.warning(
+                        "Stats history was not persisted; skipping the trend "
+                        "render so the published badge matches the history file."
+                    )
+                return []
             svg_path = render_trend_svg(history, svg_file)
-            return [path for path in (history_path, svg_path) if path]
+            if svg_path is None:
+                # The trend pair is published atomically: a README badge from
+                # the previous run disagrees with a freshly published history.
+                # render_trend_svg returns None on any render/write failure.
+                logger.warning(
+                    "Trend SVG was not rendered; withholding stats history so "
+                    "the published badge matches the history file."
+                )
+                return []
+            return [
+                self._repo_path_for(path) or path
+                for path in (history_path, svg_path)
+                if path
+            ]
         except Exception as exc:
             logger.warning("Stats history write failed: %s", exc)
             return []
@@ -1279,10 +2143,14 @@ class PipelineRunner:
         ``await asyncio.to_thread(...)``.
         """
         try:
-            path = resolve_safe_output_path(output_file)
+            path = resolve_safe_output_path(
+                output_file,
+                base_dir=self.project_root,
+            )
         except ValueError:
             logger.exception("Unsafe run summary path %r rejected", output_file)
             return
+
         try:
             payload = json.loads(path.read_text(encoding="utf-8"))
             if isinstance(payload, dict):
@@ -1299,127 +2167,952 @@ class PipelineRunner:
         except Exception as exc:
             logger.warning("Could not rewrite run summary %s: %s", output_file, exc)
 
+    def _rewrite_summary_publish(
+        self,
+        output_file: str,
+        outcome: PublishOutcome,
+    ) -> bool:
+        try:
+            path = resolve_safe_output_path(
+                output_file,
+                base_dir=self.project_root,
+            )
+            payload = json.loads(path.read_text(encoding="utf-8"))
+            if isinstance(payload, dict):
+                outcome_payload = outcome.as_dict()
+                payload["publish"] = outcome_payload
+                payload["publish_outcome"] = outcome_payload
+                if outcome.failed:
+                    payload["status"] = "publish_failed"
+                write_text_atomic(
+                    path,
+                    json.dumps(
+                        payload,
+                        ensure_ascii=False,
+                        indent=2,
+                        sort_keys=True,
+                    ),
+                )
+                return True
+        except Exception as exc:
+            logger.warning("Could not update run summary publish state: %s", exc)
+        return False
+
+    def _mark_summary_sync_failed(self, summary_file: str) -> None:
+        previous = self._publish_outcome
+        repo_path = self._repo_path_for(summary_file) or str(summary_file)
+        failed_paths = list(dict.fromkeys([*previous.failed_paths, repo_path]))
+        self._publish_outcome = PublishOutcome(
+            requested=previous.requested,
+            succeeded=False,
+            failed=True,
+            changed=list(previous.changed),
+            unchanged=list(previous.unchanged),
+            metadata_only=previous.metadata_only,
+            withheld=list(previous.withheld),
+            published=list(previous.published),
+            failed_paths=failed_paths,
+            no_publish=previous.no_publish,
+        )
+        self._publish_ok = False
+        logger.error(
+            "Final run-summary synchronization failed; subscription artifacts "
+            "were not retried and the publish outcome remains failed."
+        )
+
+    async def _publish_final_summary(self, summary_file: str) -> PublishOutcome:
+        repo_path = self._repo_path_for(summary_file)
+        if repo_path is None:
+            return PublishOutcome(
+                requested=True,
+                succeeded=False,
+                failed=True,
+                failed_paths=[summary_file],
+            )
+        try:
+            path = resolve_safe_output_path(
+                summary_file,
+                base_dir=self.project_root,
+            )
+            content = await asyncio.to_thread(path.read_text, encoding="utf-8")
+            payload = json.loads(content)
+            publish_payload = (
+                payload.get("publish") if isinstance(payload, dict) else None
+            )
+            publish_succeeded = (
+                publish_payload.get("succeeded")
+                if isinstance(publish_payload, dict)
+                else None
+            )
+            publish_state = (
+                publish_payload.get("state")
+                if isinstance(publish_payload, dict)
+                else None
+            )
+            if (
+                not isinstance(publish_payload, dict)
+                or not isinstance(publish_succeeded, bool)
+                or not isinstance(publish_state, str)
+                or publish_state == "planned"
+                or (publish_succeeded is False and publish_state != "failed")
+                or (publish_succeeded is True and publish_state == "failed")
+            ):
+                # Said out loud: a summary written by an older release has no
+                # ``state`` key, and the follow-up then degrades to a silent
+                # no-op — the one failure here an operator cannot explain from
+                # the run log.
+                logger.warning(
+                    "Run summary %s has no settled publish state (%s) — "
+                    "skipping the final follow-up publish.",
+                    repo_path,
+                    (
+                        "missing"
+                        if not isinstance(publish_payload, dict)
+                        else f"state={publish_state!r}, succeeded={publish_succeeded!r}"
+                    ),
+                )
+                return PublishOutcome(
+                    requested=True,
+                    succeeded=False,
+                    failed=True,
+                    failed_paths=[repo_path],
+                )
+        except (OSError, UnicodeError, ValueError) as exc:
+            logger.error(
+                "Could not prepare final run-summary follow-up (%s).",
+                type(exc).__name__,
+            )
+            return PublishOutcome(
+                requested=True,
+                succeeded=False,
+                failed=True,
+                failed_paths=[repo_path],
+            )
+
+        try:
+            async with contextlib.AsyncExitStack() as stack:
+                publisher = await self._enter_shared_publisher(stack)
+                if publisher is None:
+                    ok = await self._publish(summary_file, repo_path=repo_path)
+                    return PublishOutcome.from_bool(
+                        bool(ok),
+                        requested=True,
+                        paths=[repo_path],
+                    )
+
+                batch_method = getattr(publisher, "publish_files", None)
+                if callable(batch_method):
+                    kwargs: dict[str, Any] = {}
+                    try:
+                        parameters: Mapping[str, inspect.Parameter] = inspect.signature(
+                            batch_method
+                        ).parameters
+                    except (TypeError, ValueError):
+                        parameters = {}
+                    if "metadata_paths" in parameters or any(
+                        parameter.kind is inspect.Parameter.VAR_KEYWORD
+                        for parameter in parameters.values()
+                    ):
+                        kwargs = {
+                            "metadata_paths": {repo_path},
+                            "subscription_paths": set(),
+                        }
+                    raw_outcome = batch_method(
+                        {repo_path: content},
+                        "finalize run summary",
+                        **kwargs,
+                    )
+                    if inspect.isawaitable(raw_outcome):
+                        raw_outcome = await raw_outcome
+                else:
+                    file_method = getattr(publisher, "publish_file", None)
+                    if not callable(file_method):
+                        return PublishOutcome(
+                            requested=True,
+                            succeeded=False,
+                            failed=True,
+                            failed_paths=[repo_path],
+                        )
+                    raw_outcome = file_method(
+                        repo_path,
+                        content,
+                        "finalize run summary",
+                    )
+                    if inspect.isawaitable(raw_outcome):
+                        raw_outcome = await raw_outcome
+
+                if isinstance(raw_outcome, PublishOutcome):
+                    return raw_outcome
+                if isinstance(raw_outcome, bool):
+                    return PublishOutcome.from_bool(
+                        raw_outcome,
+                        requested=True,
+                        paths=[repo_path],
+                    )
+                return PublishOutcome(
+                    requested=True,
+                    succeeded=False,
+                    failed=True,
+                    failed_paths=[repo_path],
+                )
+        except Exception as exc:
+            logger.error(
+                "Final run-summary follow-up publish failed (%s).",
+                type(exc).__name__,
+            )
+            return PublishOutcome(
+                requested=True,
+                succeeded=False,
+                failed=True,
+                failed_paths=[repo_path],
+            )
+
+    async def _finalize_publish_summary(
+        self,
+        summary_file: str,
+        plan: _PublishPlan | None,
+    ) -> None:
+        rewritten = await asyncio.to_thread(
+            self._rewrite_summary_publish,
+            summary_file,
+            self._publish_outcome,
+        )
+        if not rewritten:
+            if self._publish_outcome.succeeded:
+                self._mark_summary_sync_failed(summary_file)
+            return
+        if (
+            not self._last_publish_call_completed
+            or not self._publish_outcome.requested
+            or plan is None
+            or plan.invalid
+            or not plan.requested
+        ):
+            return
+        summary_norm = _canonical_output_path(summary_file)
+        if not any(_canonical_output_path(path) == summary_norm for path in plan.paths):
+            return
+
+        follow_up = await self._publish_final_summary(summary_file)
+        if follow_up.succeeded:
+            logger.info("Published finalized run summary in bounded follow-up.")
+            return
+        self._mark_summary_sync_failed(summary_file)
+        await asyncio.to_thread(
+            self._rewrite_summary_publish,
+            summary_file,
+            self._publish_outcome,
+        )
+
     # --- stage 6: publish ---
+
+    def _subscription_paths_for_plan(
+        self,
+        combined_output_file: str,
+        extra: Iterable[str] = (),
+    ) -> list[str]:
+        paths = self._configured_subscription_output_paths(combined_output_file)
+        paths.extend(extra)
+        clash = self._writer._clash_output_file()
+        if clash:
+            paths.append(clash)
+        return self._unique_publish_paths(paths)
+
+    def _expected_output_count(self, path: str) -> int | None:
+        target = _canonical_output_path(path)
+        for entry in self._output_stats.values():
+            if not isinstance(entry, dict):
+                continue
+            raw_file = entry.get("file")
+            if not isinstance(raw_file, str):
+                continue
+            if _canonical_output_path(raw_file) != target:
+                continue
+            try:
+                return int(entry.get("count", 0))
+            except (TypeError, ValueError):
+                return None
+        return None
+
+    def _validate_base64_output(self, path: str, expected: int | None) -> str | None:
+        try:
+            resolved = resolve_safe_output_path(path, base_dir=self.project_root)
+            raw = resolved.read_text(encoding="utf-8").strip()
+            if not raw:
+                return "empty output file"
+            if "://" in raw:
+                return "plain-text fallback is not publishable"
+            decoded = base64.b64decode("".join(raw.split()), validate=True).decode(
+                "utf-8",
+            )
+        except (OSError, UnicodeError, ValueError, binascii.Error) as exc:
+            return f"invalid base64 subscription: {exc}"
+        count = 0
+        for line in decoded.splitlines():
+            value = line.strip()
+            if not value or is_watermark_vmess(value):
+                continue
+            if "://" not in value:
+                return "decoded subscription contains a non-link line"
+            count += 1
+        if expected is not None and count != expected:
+            return f"decoded count {count} != recorded count {expected}"
+        return None
+
+    def _validate_clash_output(self, path: str, expected: int | None) -> str | None:
+        try:
+            resolved = resolve_safe_output_path(path, base_dir=self.project_root)
+            data = yaml.safe_load(resolved.read_text(encoding="utf-8"))
+        except (OSError, UnicodeError, yaml.YAMLError) as exc:
+            return f"invalid Clash YAML: {exc}"
+        if not isinstance(data, dict) or not isinstance(data.get("proxies"), list):
+            return "Clash YAML has no proxies list"
+        if any(not isinstance(item, dict) for item in data["proxies"]):
+            return "Clash YAML contains a non-mapping proxy"
+        if expected is not None and len(data["proxies"]) != expected:
+            return f"Clash count {len(data['proxies'])} != recorded count {expected}"
+        return None
+
+    def _validate_publish_plan(self, plan: _PublishPlan) -> None:
+        if plan.requested:
+            for path in plan.paths:
+                repo_path = self._repo_path_for(path)
+                if repo_path is None or not repo_path.lower().startswith(
+                    _PUBLISH_PATH_PREFIX
+                ):
+                    if path not in plan.invalid:
+                        plan.invalid.append(path)
+                    logger.error(
+                        "Publish path %s is outside the output/ allowlist.",
+                        path,
+                    )
+        summary_path = self._status_output_file()
+        summary_norm = _canonical_output_path(summary_path) if summary_path else ""
+        for path in plan.paths:
+            norm = _canonical_output_path(path)
+            if norm in plan.subscription_paths:
+                clash_norm = _canonical_output_path(
+                    self._writer._clash_output_file() or "",
+                )
+                combined_norm = _canonical_output_path(plan.combined_output_file)
+                if clash_norm and clash_norm == combined_norm:
+                    # The Clash target and the subscription are the same file.
+                    # Classifying the single path by the Clash predicate made a
+                    # `proxies:` document sitting on top of the base64
+                    # subscription validate as a perfectly good Clash twin, so
+                    # the broken state published cleanly. Refuse instead.
+                    if path not in plan.invalid:
+                        plan.invalid.append(path)
+                    logger.error(
+                        "Clash output resolves to the main subscription (%s); "
+                        "refusing to publish an aliased output path.",
+                        path,
+                    )
+                    continue
+                expected = self._expected_output_count(path)
+                error = (
+                    self._validate_clash_output(path, expected)
+                    if norm == clash_norm
+                    else self._validate_base64_output(path, expected)
+                )
+            elif norm == summary_norm:
+                try:
+                    payload = json.loads(
+                        resolve_safe_output_path(
+                            path,
+                            base_dir=self.project_root,
+                        ).read_text(encoding="utf-8"),
+                    )
+                    if not isinstance(payload, dict):
+                        error = "run summary is not an object"
+                    else:
+                        error = None
+                except (OSError, UnicodeError, json.JSONDecodeError) as exc:
+                    error = f"invalid run summary: {exc}"
+            else:
+                error = None
+            if error:
+                plan.invalid.append(path)
+                logger.error("Output validation rejected %s: %s", path, error)
+
+    def _make_publish_plan(
+        self,
+        output_files: list[str],
+        combined_output_file: str,
+        *,
+        combined_count: int | None = None,
+        extra_subscription_paths: Iterable[str] = (),
+        requested: bool = True,
+    ) -> _PublishPlan:
+        original = self._unique_publish_paths(output_files)
+        subscription = self._subscription_paths_for_plan(
+            combined_output_file,
+            extra_subscription_paths,
+        )
+        subscription_norms = {_canonical_output_path(path) for path in subscription}
+        plan = _PublishPlan(
+            paths=list(original),
+            subscription_paths=subscription_norms,
+            metadata_paths=set(),
+            requested=requested,
+            combined_output_file=str(combined_output_file),
+        )
+        plan.metadata_paths = {
+            _canonical_output_path(path) for path in original
+        } - subscription_norms
+        if self._min_publish_configs() > 0:
+            if (
+                combined_count is not None
+                and combined_count < self._min_publish_configs()
+            ):
+                plan.paths = [
+                    path
+                    for path in plan.paths
+                    if _canonical_output_path(path) not in subscription_norms
+                ]
+                logger.warning(
+                    "Only %d configs survived validation, below "
+                    "publisher.min_publish_configs=%d; subscription outputs "
+                    "are withheld.",
+                    combined_count,
+                    self._min_publish_configs(),
+                )
+            plan.paths = self._filter_below_floor_subscription_slices(
+                plan.paths,
+                combined_output_file,
+            )
+        # Empty-slice protection is NOT part of the count floor, and not
+        # conditional on anything else either. It used to live inside the
+        # `min_publish_configs > 0` branch, so the documented opt-out
+        # (`min_publish_configs: 0` = "publish whatever this run produced") also
+        # switched OFF the guard that keeps a watermark-only split/mix from
+        # overwriting a working published file; and it was then exempted again
+        # for a fully empty run, which is the case where EVERY artifact is a
+        # placeholder. `min_publish_configs: 0` now disables the numeric count
+        # floor and nothing else: an output holding no publishable config is
+        # never published over a file that does hold some.
+        if _combined_output_is_empty(combined_count):
+            logger.warning(
+                "This run produced no publishable config: every subscription "
+                "artifact is an empty placeholder and NONE of them is "
+                "published, whatever publisher.min_publish_configs says. Only "
+                "metadata (run summary, stats/health history) is published, "
+                "and the previously published subscription stays live.",
+            )
+        plan.paths = self._filter_empty_subscription_slices(
+            plan.paths,
+            combined_output_file,
+        )
+        fallback_paths = {
+            _canonical_output_path(path)
+            for path in self._writer.context.output_stats.get("_fallback_paths", [])
+        }
+        if fallback_paths:
+            logger.warning(
+                "%d output file(s) fell back to plain-text format; withheld "
+                "from publish: %s",
+                len(fallback_paths),
+                sorted(fallback_paths),
+            )
+            plan.paths = [
+                path
+                for path in plan.paths
+                if _canonical_output_path(path) not in fallback_paths
+            ]
+        plan.withheld = [
+            path
+            for path in original
+            if _canonical_output_path(path) in subscription_norms
+            and _canonical_output_path(path)
+            not in {_canonical_output_path(item) for item in plan.paths}
+        ]
+        self._validate_publish_plan(plan)
+        if plan.invalid:
+            plan.paths = []
+        return plan
+
+    def _outcome_with_plan(
+        self,
+        outcome: PublishOutcome,
+        plan: _PublishPlan | None,
+    ) -> PublishOutcome:
+        if plan is not None:
+            outcome.withheld = list(
+                dict.fromkeys(
+                    [
+                        *(
+                            self._repo_path_for(path) or path
+                            for path in outcome.withheld
+                        ),
+                        *(self._repo_path_for(path) or path for path in plan.withheld),
+                    ],
+                ),
+            )
+            outcome.failed_paths = [
+                self._repo_path_for(path) or path for path in outcome.failed_paths
+            ]
+        if outcome.failed:
+            return outcome
+        subscription_changed = (
+            any(
+                _canonical_output_path(path) in plan.subscription_paths
+                for path in outcome.changed
+            )
+            if plan is not None
+            else False
+        )
+        if outcome.changed and not subscription_changed:
+            outcome.metadata_only = True
+        return outcome
+
+    def _record_publish_result(self, result: bool | PublishOutcome) -> bool:
+        if isinstance(result, PublishOutcome):
+            self._publish_outcome = result
+        else:
+            self._publish_ok = bool(result)
+            if result and not self._publish_outcome.requested:
+                self._publish_outcome = PublishOutcome(
+                    requested=True,
+                    succeeded=True,
+                )
+            elif not result and not self._publish_outcome.failed:
+                self._publish_outcome = PublishOutcome(
+                    requested=True,
+                    succeeded=False,
+                    failed=True,
+                )
+        self._publish_ok = self._publish_outcome.succeeded
+        return self._publish_ok
+
+    async def publish_files(
+        self,
+        output_files: list[str],
+        *,
+        combined_output_file: str | None = None,
+        plan: _PublishPlan | None = None,
+    ) -> PublishOutcome:
+        selected_plan = plan
+        if selected_plan is None and combined_output_file is not None:
+            selected_plan = self._make_publish_plan(
+                output_files,
+                combined_output_file,
+                requested=True,
+            )
+        await self._publish_files(
+            output_files,
+            combined_output_file=combined_output_file,
+            plan=selected_plan,
+        )
+        return self._publish_outcome
+
+    def _record_publish_setup_failure(
+        self,
+        exc: BaseException,
+        paths: list[str],
+        plan: _PublishPlan | None = None,
+    ) -> bool:
+        """Turn a publisher setup failure into a failed publish outcome.
+
+        Opening the publisher is where the api_base validation and the SSRF
+        preflight (a real DNS lookup) run. Letting their ``ValueError`` — or any
+        other entry failure — escape the publish step crashed the whole run:
+        ``main.py`` reported exit 1 ("pipeline crashed") and the run summary
+        kept the optimistic pre-publish state even though every stage had
+        already succeeded. A publisher we could not even open is a publish
+        failure, not a pipeline crash: exit 3 plus truthful state. A deliberate
+        security rejection stays a failure and never becomes a silent success.
+        """
+        logger.error(
+            "GitHub publisher setup failed (%s): %s",
+            type(exc).__name__,
+            _bounded_error_detail(exc),
+        )
+        outcome = PublishOutcome(
+            requested=True,
+            succeeded=False,
+            failed=True,
+            failed_paths=list(paths),
+            withheld=list(plan.withheld) if plan is not None else [],
+        )
+        self._publish_outcome = self._outcome_with_plan(outcome, plan)
+        self._publish_ok = False
+        self._last_publish_call_completed = False
+        return False
+
+    async def _publish_files_legacy(
+        self,
+        output_files: list[str],
+        combined_output_file: str | None,
+    ) -> bool:
+        self._last_publish_call_completed = False
+        pcfg = self._section("publisher")
+        configured = pcfg.get("output_file")
+        if (
+            combined_output_file is not None
+            and configured
+            and str(configured) != combined_output_file
+        ):
+            logger.warning(
+                "publisher.output_file %r only renames the combined "
+                "subscription inside the repository — locally it is still "
+                "written to %r (--output), and the repo copy of that path is "
+                "never refreshed.",
+                str(configured),
+                combined_output_file,
+            )
+        targets = self._unique_publish_paths(output_files)
+        if not targets:
+            self._publish_outcome = PublishOutcome(requested=True, succeeded=True)
+            self._publish_ok = True
+            return True
+        published: list[str] = []
+        failed: list[str] = []
+        async with contextlib.AsyncExitStack() as stack:
+            try:
+                self._shared_publisher = await self._enter_shared_publisher(stack)
+            except Exception as exc:
+                self._shared_publisher = None
+                return self._record_publish_setup_failure(exc, targets)
+            try:
+                for output_file in targets:
+                    repo_path = self._repo_path_for(output_file)
+                    if repo_path is None:
+                        failed.append(output_file)
+                        continue
+                    self._last_publish_call_completed = True
+                    try:
+                        ok = bool(await self._publish(output_file, repo_path=repo_path))
+                    except (GitHubPublishError, ValueError):
+                        ok = False
+                    if ok:
+                        published.append(repo_path)
+                    else:
+                        failed.append(repo_path)
+            finally:
+                self._shared_publisher = None
+        outcome = PublishOutcome(
+            requested=True,
+            succeeded=not failed,
+            failed=bool(failed),
+            changed=published,
+            published=published,
+            failed_paths=failed,
+        )
+        self._publish_outcome = outcome
+        self._publish_ok = outcome.succeeded
+        return outcome.succeeded
 
     async def _publish_files(
         self,
         output_files: list[str],
         *,
         combined_output_file: str | None = None,
+        plan: _PublishPlan | None = None,
     ) -> bool:
-        """Publish multiple output files, preserving each repo path.
-        Returns True if all files were published successfully."""
-        pcfg = self._section("publisher")
-        configured_combined_path = pcfg.get("output_file")
-        if (
-            combined_output_file is not None
-            and configured_combined_path
-            and str(configured_combined_path) != combined_output_file
-        ):
-            logger.warning(
-                "publisher.output_file %r only renames the combined "
-                "subscription inside the repository — locally it is still "
-                "written to %r (--output), and the repo copy of that path is "
-                "never refreshed. Fix: run with --output %s or drop "
-                "publisher.output_file.",
-                str(configured_combined_path),
-                combined_output_file,
-                configured_combined_path,
+        """Publish a prepared batch and retain its typed outcome."""
+        self._last_publish_call_completed = False
+        if plan is None:
+            pcfg = self._section("publisher")
+            _owner, _repo = self._publish_owner_repo(pcfg)
+            custom_publish = (
+                getattr(self._publish, "__func__", None) is not PipelineRunner._publish
             )
-
-        # Per-file floor: a subscription slice (split/mix) that came out empty
-        # must not overwrite a previously published, working file.  The combined
-        # floor above already drops every subscription file when the *whole* run
-        # is too small; this guards the opposite case, where the combined output
-        # is fine but an individual slice is empty — a transient gap, not a
-        # global degradation, so the last good slice is kept on the remote.
-        # This is a sub-case of the combined publish floor, so it is also
-        # disabled when min_publish_configs == 0 (the operator opt-out that
-        # publishes everything, including empty slices, on purpose).
-        if combined_output_file is not None and self._min_publish_configs() > 0:
-            output_files = self._filter_empty_subscription_slices(
-                output_files, combined_output_file
+            if not self.github_token or not _owner or not _repo or custom_publish:
+                return await self._publish_files_legacy(
+                    output_files,
+                    combined_output_file,
+                )
+            plan = _PublishPlan(
+                paths=self._unique_publish_paths(output_files),
+                requested=True,
+                combined_output_file=str(combined_output_file)
+                if combined_output_file
+                else "",
             )
-            output_files = self._filter_below_floor_subscription_slices(
-                output_files, combined_output_file
+        selected_plan = plan
+        targets = self._unique_publish_paths(
+            selected_plan.paths if selected_plan is not None else output_files,
+        )
+        if selected_plan is not None and selected_plan.invalid:
+            outcome = PublishOutcome(
+                requested=True,
+                succeeded=False,
+                failed=True,
+                withheld=list(selected_plan.withheld),
+                failed_paths=list(selected_plan.invalid),
             )
-
-        # A file written in the plain-text fallback format (write_subscription
-        # crashed) must NOT be published as if it were the base64
-        # subscription the repo promises — the fallback file is local-only
-        # insurance, the published copy keeps the last good format.
-        # The writer records RESOLVED absolute paths; the publish set holds
-        # configured relative paths. Canonical form: resolve() both to a
-        # common anchor so the filter actually matches (normpath alone could
-        # never equate "output/x.txt" with "/abs/.../output/x.txt"). The
-        # canonicalisation is extracted to a module-level sync helper —
-        # ASYNC240 only fires inside async functions, and this is pure I/O
-        # on run-local paths with no concurrent hazard.
-        fallback_paths = {
-            _canonical_output_path(p)
-            for p in self._writer.context.output_stats.get("_fallback_paths", [])
-        }
-        if fallback_paths:
-            logger.warning(
-                "%d output file(s) fell back to plain-text format; excluded "
-                "from publish (the repo keeps the last good format): %s",
-                len(fallback_paths),
-                sorted(fallback_paths),
+            self._publish_outcome = self._outcome_with_plan(outcome, selected_plan)
+            self._publish_ok = False
+            logger.error(
+                "Publish blocked by local output validation: %s",
+                ", ".join(selected_plan.invalid),
             )
-            output_files = [
-                f
-                for f in output_files
-                if _canonical_output_path(f) not in fallback_paths
-            ]
-
-        targets = self._unique_publish_paths(output_files)
+            return False
         if not targets:
-            # "Nothing to publish" is a normal outcome (an empty run with the
-            # publish floor active filters every file) — it returns True so it
-            # is not confused with EXIT_PUBLISH_FAILED. It is logged so a
-            # caller diagnosing a missing update can tell "skipped on purpose"
-            # from "published".
-            logger.info("Nothing to publish — every candidate was filtered out.")
-            return True
+            outcome = self._outcome_with_plan(
+                PublishOutcome(
+                    requested=True,
+                    succeeded=True,
+                    withheld=selected_plan.withheld if selected_plan else [],
+                    metadata_only=bool(
+                        selected_plan and selected_plan.withheld and selected_plan.paths
+                    ),
+                    no_publish=not selected_plan.paths if selected_plan else True,
+                ),
+                selected_plan,
+            )
+            self._publish_outcome = outcome
+            self._publish_ok = outcome.succeeded
+            if outcome.metadata_only:
+                logger.info(
+                    "Publish withheld all subscription outputs; metadata-only outcome."
+                )
+            else:
+                logger.info("Publish no-op: no output candidates.")
+            return outcome.succeeded
 
-        all_ok = True
-        # One publisher (and therefore one HTTPS connection to the API) for the
-        # whole batch: a fresh httpx.AsyncClient per file re-parses the CA
-        # bundle and re-handshakes, which costs ~0.2s of blocked event loop per
-        # output — over ten seconds for a run with per-country files.
-        async with contextlib.AsyncExitStack() as stack:
-            self._shared_publisher = await self._enter_shared_publisher(stack)
+        content_by_path: dict[str, str] = {}
+        repo_paths: dict[str, str] = {}
+        for output_file in targets:
+            repo_path = self._repo_path_for(output_file)
+            if repo_path is None or not repo_path.lower().startswith(
+                _PUBLISH_PATH_PREFIX
+            ):
+                outcome = PublishOutcome(
+                    requested=True,
+                    succeeded=False,
+                    failed=True,
+                    failed_paths=[output_file],
+                    withheld=selected_plan.withheld if selected_plan else [],
+                )
+                self._publish_outcome = self._outcome_with_plan(outcome, selected_plan)
+                self._publish_ok = False
+                return False
             try:
-                for output_file in targets:
-                    repo_path = self._repo_path_for(output_file)
-                    if repo_path is None:
-                        logger.error(
-                            "Cannot derive a repo-relative path for %r "
-                            "(absolute or outside the project); refusing to "
-                            "publish it as a garbage commit path. Fix: run "
-                            "with a relative --output.",
-                            output_file,
+                safe_path = resolve_safe_output_path(
+                    output_file,
+                    base_dir=self.project_root,
+                )
+                content_by_path[repo_path] = await asyncio.to_thread(
+                    safe_path.read_text,
+                    encoding="utf-8",
+                )
+            except Exception:
+                logger.exception("Cannot read output file %s for publish", output_file)
+                outcome = PublishOutcome(
+                    requested=True,
+                    succeeded=False,
+                    failed=True,
+                    failed_paths=[output_file],
+                    withheld=selected_plan.withheld if selected_plan else [],
+                )
+                self._publish_outcome = self._outcome_with_plan(outcome, selected_plan)
+                self._publish_ok = False
+                return False
+            repo_paths[output_file] = repo_path
+
+        pcfg = self._section("publisher")
+        commit_message = str(
+            pcfg.get("commit_message", "auto-update configs [{timestamp}]"),
+        ).replace("{timestamp}", _utc_commit_timestamp())
+        subscription_repo_paths = {
+            self._repo_path_for(path) or path
+            for path in (selected_plan.paths if selected_plan else targets)
+            if _canonical_output_path(path)
+            in (selected_plan.subscription_paths if selected_plan else set())
+        }
+        metadata_repo_paths = {
+            self._repo_path_for(path) or path
+            for path in (selected_plan.paths if selected_plan else targets)
+            if _canonical_output_path(path)
+            not in (selected_plan.subscription_paths if selected_plan else set())
+        }
+        outcome = PublishOutcome()
+        async with contextlib.AsyncExitStack() as stack:
+            try:
+                self._shared_publisher = await self._enter_shared_publisher(stack)
+            except Exception as exc:
+                self._shared_publisher = None
+                return self._record_publish_setup_failure(
+                    exc,
+                    list(content_by_path),
+                    selected_plan,
+                )
+            publisher = self._shared_publisher
+            try:
+                if publisher is None:
+                    custom_publish = (
+                        getattr(self._publish, "__func__", None)
+                        is not PipelineRunner._publish
+                    )
+                    if custom_publish:
+                        legacy_published: list[str] = []
+                        legacy_failed: list[str] = []
+                        for local_path, repo_path in repo_paths.items():
+                            self._last_publish_call_completed = True
+                            try:
+                                ok = bool(
+                                    await self._publish(
+                                        local_path,
+                                        repo_path=repo_path,
+                                    )
+                                )
+
+                            except (GitHubPublishError, ValueError):
+                                ok = False
+                            if ok:
+                                legacy_published.append(repo_path)
+                            else:
+                                legacy_failed.append(repo_path)
+                        outcome = PublishOutcome(
+                            requested=True,
+                            succeeded=not legacy_failed,
+                            failed=bool(legacy_failed),
+                            changed=legacy_published,
+                            published=legacy_published,
+                            failed_paths=legacy_failed,
                         )
-                        all_ok = False
-                        continue
-                    try:
-                        if not await self._publish(output_file, repo_path=repo_path):
-                            all_ok = False
-                    except GitHubPublishError:
-                        # Deliberate batch abort (rate-limit beyond cap):
-                        # remaining files are not attempted, but the caller
-                        # must see False (→ publish_failed + exit 3), not a
-                        # crash (exit 1).
-                        logger.warning(
-                            "Publish batch aborted by rate-limit cap; "
-                            "%s not attempted further.",
-                            output_file,
+                    else:
+                        outcome = PublishOutcome(
+                            requested=True,
+                            succeeded=False,
+                            failed=True,
+                            failed_paths=list(content_by_path),
+                            withheld=selected_plan.withheld if selected_plan else [],
                         )
-                        all_ok = False
-                        break
+                else:
+                    batch_method = getattr(publisher, "publish_files", None)
+                    raw_outcome: PublishOutcome | bool | None = None
+                    if batch_method is None:
+                        published: list[str] = []
+                        failed: list[str] = []
+                        for local_path, repo_path in repo_paths.items():
+                            self._last_publish_call_completed = True
+                            try:
+                                ok = bool(
+                                    await self._publish(
+                                        local_path,
+                                        repo_path=repo_path,
+                                    )
+                                )
+
+                            except (GitHubPublishError, ValueError):
+                                ok = False
+                            if ok:
+                                published.append(repo_path)
+                            else:
+                                failed.append(repo_path)
+                        outcome = PublishOutcome(
+                            requested=True,
+                            succeeded=not failed,
+                            failed=bool(failed),
+                            changed=published,
+                            published=published,
+                            failed_paths=failed,
+                        )
+                        raw_outcome = outcome
+                    elif not inspect.iscoroutinefunction(batch_method):
+                        raw_outcome = None
+                    else:
+                        try:
+                            parameters = dict(
+                                inspect.signature(batch_method).parameters,
+                            )
+                        except (TypeError, ValueError):
+                            parameters = {}
+                        accepts_classification = "metadata_paths" in parameters or any(
+                            parameter.kind is inspect.Parameter.VAR_KEYWORD
+                            for parameter in parameters.values()
+                        )
+                        self._last_publish_call_completed = True
+                        try:
+                            if accepts_classification:
+                                raw_outcome = await batch_method(
+                                    content_by_path,
+                                    commit_message,
+                                    metadata_paths=metadata_repo_paths,
+                                    subscription_paths=subscription_repo_paths,
+                                )
+                            else:
+                                raw_outcome = await batch_method(
+                                    content_by_path,
+                                    commit_message,
+                                )
+                        except (GitHubPublishError, ValueError) as exc:
+                            logger.error("GitHub batch publish failed: %s", exc)
+                            outcome = PublishOutcome(
+                                requested=True,
+                                succeeded=False,
+                                failed=True,
+                                failed_paths=list(content_by_path),
+                            )
+                            raw_outcome = outcome
+                        except Exception as exc:
+                            logger.exception("GitHub batch publish failed: %s", exc)
+                            outcome = PublishOutcome(
+                                requested=True,
+                                succeeded=False,
+                                failed=True,
+                                failed_paths=list(content_by_path),
+                            )
+                            raw_outcome = outcome
+                    if isinstance(raw_outcome, PublishOutcome):
+                        outcome = raw_outcome
+                    elif raw_outcome is not None:
+                        outcome = PublishOutcome.from_bool(
+                            bool(raw_outcome),
+                            paths=list(content_by_path),
+                        )
+                    else:
+                        published = []
+                        failed = []
+                        for local_path, repo_path in repo_paths.items():
+                            self._last_publish_call_completed = True
+                            try:
+                                ok = bool(
+                                    await self._publish(
+                                        local_path,
+                                        repo_path=repo_path,
+                                    )
+                                )
+
+                            except (GitHubPublishError, ValueError):
+                                ok = False
+                            if ok:
+                                published.append(repo_path)
+                            else:
+                                failed.append(repo_path)
+                        outcome = PublishOutcome(
+                            requested=True,
+                            succeeded=not failed,
+                            failed=bool(failed),
+                            changed=published,
+                            published=published,
+                            failed_paths=failed,
+                        )
             finally:
                 self._shared_publisher = None
-        return all_ok
+        outcome = self._outcome_with_plan(outcome, selected_plan)
+        self._publish_outcome = outcome
+        self._publish_ok = outcome.succeeded
+        if outcome.failed:
+            logger.error(
+                "Publish failed atomically; %d path(s) failed: %s",
+                len(outcome.failed_paths),
+                ", ".join(outcome.failed_paths),
+            )
+        elif outcome.metadata_only:
+            logger.info(
+                "Publish completed metadata-only; subscription files were withheld."
+            )
+        elif not outcome.changed:
+            logger.info("Publish no-op; all requested files were unchanged.")
+        else:
+            logger.info(
+                "Published %d changed file(s) in one commit.",
+                len(outcome.published),
+            )
+        return outcome.succeeded
 
     def _repo_path_for(self, output_file: str) -> str | None:
         """Return the repository path for a local output file.
@@ -1433,86 +3126,177 @@ class PipelineRunner:
         rejected otherwise.
         """
         candidate = output_file.replace("\\", "/")
-        if candidate.startswith("/"):
+        if candidate.startswith("/") or (len(candidate) > 1 and candidate[1] == ":"):
             try:
                 candidate = str(
-                    Path(candidate)
-                    .resolve()
-                    .relative_to(
-                        Path(resolve_safe_output_path(".")).resolve(),
-                    ),
-                )
-            except (ValueError, OSError):
-                return None
-        elif len(candidate) > 1 and candidate[1] == ":":
-            # Windows drive-letter path: resolve and strip the project root.
-            try:
-                candidate = str(
-                    Path(output_file)
-                    .resolve()
-                    .relative_to(
-                        Path(resolve_safe_output_path(".")).resolve(),
-                    ),
+                    Path(output_file).resolve().relative_to(self.project_root),
                 )
             except (ValueError, OSError):
                 return None
         if (
             not candidate
             or candidate.startswith(("..", "/"))
+            or any(part == ".." for part in candidate.split("/"))
             or Path(candidate).is_absolute()
         ):
+            return None
+        candidate = posixpath.normpath(candidate)
+        if candidate in {"", "."} or candidate.startswith("../"):
             return None
         # The Contents API path is always forward-slashed.
         return candidate.replace("\\", "/")
 
-    @staticmethod
-    def _is_empty_output_file(path: str) -> bool:
+    def _is_empty_output_file(self, path: str) -> bool:
         """Return True when *path* exists and holds no content (an empty slice)."""
         try:
-            # Resolve like the writer (project root, not CWD): a 0-byte check
-            # against CWD misses the file when running outside the repo and
-            # the empty slice then publishes over a working subscription.
             resolved: Path
             try:
-                resolved = resolve_safe_output_path(path)
+                resolved = resolve_safe_output_path(path, base_dir=self.project_root)
             except ValueError:
                 resolved = Path(path)
-            return resolved.exists() and resolved.stat().st_size == 0
+            return resolved.stat().st_size == 0
         except OSError:
             return False
+
+    def _publishable_link_count(self, path: str) -> int | None:
+        """Return how many publishable links an output file holds.
+
+        Decodes the base64 subscription and counts the lines that carry a link
+        (``://``) and are not the display-only watermark — the same set
+        :meth:`_validate_base64_output` treats as configs. A body whose lines
+        carry no link therefore counts as zero: withholding that one file keeps
+        the metadata publishable, where failing the whole plan on it (what the
+        validator does) would also block the run summary. The Clash twin is read
+        as YAML and answered with the length of its ``proxies`` list.
+
+        Returns:
+            The number of publishable configs, or ``None`` when the file cannot
+            be read or decoded at all. ``None`` is deliberately NOT zero: a
+            broken file is the publish validator's business to reject, while
+            zero means "readable and provably empty".
+        """
+        try:
+            resolved: Path
+            try:
+                resolved = resolve_safe_output_path(path, base_dir=self.project_root)
+            except ValueError:
+                resolved = Path(path)
+            raw = resolved.read_text(encoding="utf-8")
+        except (OSError, UnicodeError, ValueError):
+            return None
+        stripped = raw.strip()
+        if not stripped:
+            return 0
+        if _canonical_output_path(path) == _canonical_output_path(
+            str(self._writer._clash_output_file() or ""),
+        ):
+            try:
+                data = yaml.safe_load(stripped)
+            except yaml.YAMLError:
+                return None
+            proxies = data.get("proxies") if isinstance(data, dict) else None
+            return len(proxies) if isinstance(proxies, list) else None
+        if "://" in stripped:
+            # A plain-text fallback: not a publishable subscription, but the
+            # format is the fallback filter's and the validator's business, not
+            # evidence that the file is an empty placeholder.
+            return None
+        try:
+            decoded = base64.b64decode("".join(stripped.split()), validate=True).decode(
+                "utf-8",
+            )
+        except (binascii.Error, UnicodeError, ValueError):
+            return None
+        return sum(
+            1
+            for line in decoded.splitlines()
+            if "://" in line and not is_watermark_vmess(line.strip())
+        )
+
+    def _holds_no_publishable_config(self, path: str) -> bool:
+        """Whether *path* is readable and provably free of publishable configs.
+
+        A watermark-only subscription is the placeholder shape every writer
+        produces for an empty slice, and it is NOT empty on disk — the recorded
+        empty-output set and a byte-size check both miss it. Reading the file is
+        what lets the guard see a combined output that the fail-closed
+        dedup/sort stages emptied on a run that did have configs.
+        """
+        return self._publishable_link_count(path) == 0
 
     def _filter_empty_subscription_slices(
         self,
         output_files: list[str],
         combined_output_file: str,
     ) -> list[str]:
-        """Drop empty subscription slices so they don't overwrite a working file.
+        """Drop empty/watermark-only subscription outputs, unconditionally.
 
-        The combined floor already drops every subscription file when the whole
-        run is too small; this guards the opposite case, where the combined
-        output is fine but an individual slice (split/mix) is empty — a transient
-        gap.  Such an empty slice must not publish over a previously working
-        published file, so it is skipped.
+        The combined floor above drops every subscription file when the whole
+        run is too small; this guards the opposite cases, where a file that was
+        written anyway holds NOTHING publishable:
+
+        * an individual slice (split/mix/location) came back empty — a
+          transient gap;
+        * the whole run was empty, so every artifact is a placeholder;
+        * the fail-closed dedup / sort / country-balance stages returned nothing
+          (or crashed) on a run that had configs, so the combined was written
+          through the normal writer and holds only the watermark — it is
+          non-empty on disk, which is exactly why the recorded-empty set and a
+          byte-size check cannot see it.
+
+        In every one of those cases the file must not replace a previously
+        working published one, so the check reads the file itself. It is NOT
+        part of the count floor and runs whatever ``publisher.min_publish_configs``
+        says: a watermark-only subscription carries zero configs whatever the
+        floor is, and publishing one over a working file is strictly worse than
+        keeping the previous file. ``min_publish_configs: 0`` therefore opts
+        out of the numeric count floor ONLY — it can no longer retire a list by
+        publishing an empty placeholder for it.
+
+        Location files stay exempt: a per-country file is deliberately emptied
+        to retire a country that disappeared REMOTELY, and the published copy
+        of a vanished country would otherwise keep serving the previous run's
+        configs forever (a published location file is only replaced when the
+        same path is written again).
         """
         sub_slices = {
             _canonical_output_path(p)
             for p in self._configured_subscription_output_paths(combined_output_file)
         }
-        sub_slices.discard(_canonical_output_path(combined_output_file))
-        if not sub_slices:
-            return output_files
+        sub_slices.update(self._empty_output_files)
+        clash_output_file = self._writer._clash_output_file()
+        if clash_output_file:
+            sub_slices.add(_canonical_output_path(str(clash_output_file)))
+        location_norms = {
+            _canonical_output_path(str(entry.get("file")))
+            for key, entry in self._output_stats.items()
+            if isinstance(entry, dict)
+            and isinstance(entry.get("file"), str)
+            and (
+                str(key).startswith("location_")
+                or "location" in str(entry["file"]).lower()
+            )
+        }
         filtered: list[str] = []
         for f in output_files:
             norm = _canonical_output_path(f)
+            if norm not in sub_slices or norm in location_norms:
+                filtered.append(f)
+                continue
             # An empty slice was written as a watermark placeholder (non-zero
-            # bytes), so key off the recorded empty set, with a 0-byte check as
-            # a secondary safety net.
-            is_empty = norm in self._empty_output_files or self._is_empty_output_file(f)
-            if norm in sub_slices and is_empty:
+            # bytes), so key off the recorded empty set, with the file content
+            # as the authority: 0 bytes, and a base64 body whose only links are
+            # the display watermark, are both "nothing publishable".
+            is_empty = (
+                norm in self._empty_output_files
+                or self._is_empty_output_file(f)
+                or self._holds_no_publishable_config(f)
+            )
+            if is_empty:
                 logger.warning(
-                    "Skipping publish of empty subscription slice %s "
-                    "(combined floor passed) to avoid overwriting a "
-                    "working published file.",
+                    "Withholding %s: it holds no publishable config, so "
+                    "publishing it would replace a working file with an empty "
+                    "placeholder.",
                     f,
                 )
                 continue
@@ -1571,13 +3355,29 @@ class PipelineRunner:
             )
             if p and p != combined_norm
         )
+        location_norms = {
+            norm
+            for norm in floored_paths
+            if any(
+                str(key).startswith("location_")
+                or "location" in str(entry.get("file", "")).lower()
+                for key, entry in (self._output_stats or {}).items()
+                if isinstance(entry, dict)
+                and _canonical_output_path(str(entry.get("file", ""))) == norm
+            )
+        }
         if not floored_paths:
             return output_files
         filtered: list[str] = []
         for f in output_files:
             norm = _canonical_output_path(f)
             count = counts.get(norm)
-            if norm in floored_paths and count is not None and 0 < count < min_publish:
+            if (
+                norm in floored_paths
+                and count is not None
+                and count < min_publish
+                and (norm not in location_norms or count > 0)
+            ):
                 self._publish_floor_applied[str(f)] = count
                 logger.warning(
                     "Skipping publish of %s: %d config(s) below the per-file "
@@ -1724,7 +3524,7 @@ class PipelineRunner:
 
         commit_message = commit_tpl.replace(
             "{timestamp}",
-            time.strftime("%Y-%m-%d %H:%M:%S"),
+            _utc_commit_timestamp(),
         )
 
         try:

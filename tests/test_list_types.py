@@ -44,6 +44,13 @@ def test_normalize_list_type_unknown_falls_back_to_mixed() -> None:
     assert normalize_list_type("something_else") == "mixed"
 
 
+def test_normalize_list_type_strict_rejects_unknown() -> None:
+    import pytest
+
+    with pytest.raises(ValueError, match="unknown list_type"):
+        normalize_list_type("unknown", strict=True)
+
+
 def test_infer_source_list_type_explicit_list_type() -> None:
     """'list_type' key is used when present."""
     result = infer_source_list_type({"list_type": "blacklist"})
@@ -113,3 +120,12 @@ def test_infer_source_list_type_black_checked_before_white() -> None:
     """When both 'black' and 'white' appear, blacklist wins (checked first)."""
     result = infer_source_list_type({"name": "black-and-white-list"})
     assert result == "blacklist"
+
+
+def test_lookup_ignores_non_string_keys() -> None:
+    """An int key normalizing to 'mixed' must not shadow a real override."""
+    from src.sources.list_types import lookup_by_list
+
+    assert lookup_by_list({123: "secret"}, "mixed") is None
+    assert lookup_by_list({123: "secret", "mixed": "real"}, "mixed") == "real"
+    assert lookup_by_list(None, "mixed") is None

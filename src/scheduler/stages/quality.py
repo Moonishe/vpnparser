@@ -5,6 +5,7 @@ from __future__ import annotations
 import logging
 from typing import Any
 
+from src.aggregator.merger import _numeric_value, quality_sort_key
 from src.parsers.base import Config
 from src.scheduler.context import PipelineContext
 from src.scheduler.health_history import HealthHistory
@@ -90,11 +91,14 @@ class QualityFilter(PipelineStage):
             fast: list[Config] = []
             slow: list[Config] = []
             for cfg in configs:
-                if (
-                    drop_slow
-                    and cfg.latency_ms is not None
-                    and cfg.latency_ms > max_latency
-                ):
+                # ``_numeric_value`` is the same tolerance the sort keys use:
+                # a non-numeric latency (a hand-built Config, a corrupted
+                # summary) used to raise TypeError out of this comparison and
+                # abort the whole quality stage — after every probe had
+                # already run. Non-numeric and NaN mean "no usable number",
+                # so the config is not classified as slow.
+                latency = _numeric_value(cfg.latency_ms)
+                if drop_slow and latency is not None and latency > max_latency:
                     slow.append(cfg)
                 else:
                     fast.append(cfg)
@@ -117,13 +121,7 @@ class QualityFilter(PipelineStage):
             else:
                 for cfg in fast:
                     cfg.quality_score = self.health.score(cfg)
-            kept.sort(
-                key=lambda cfg: (
-                    -float(getattr(cfg, "quality_score", 0) or 0),
-                    cfg.latency_ms is None,
-                    float(cfg.latency_ms if cfg.latency_ms is not None else 10**9),
-                ),
-            )
+            kept.sort(key=quality_sort_key)
             stability_dropped = 0
             # The streak lives in the health history; without it (or when
             # the required streak cannot fit the recent-verdict window) the
@@ -159,27 +157,32 @@ class QualityFilter(PipelineStage):
                         )
                     )
                 ]
-                enforce_floor = max(
-                    stability_min_alive,
-                    int(len(kept) * stability_enforce_fraction),
+                enforce_floor = (
+                    max(
+                        stability_min_alive,
+                        int(len(kept) * stability_enforce_fraction),
+                    )
+                    if stability_min_alive > 0
+                    else 0
                 )
                 quality_stats.setdefault("stability_enforce_floor", {})[list_type] = (
                     enforce_floor
                 )
-                if len(stable) >= enforce_floor:
-                    stable_ids = {id(cfg) for cfg in stable}
-                    for cfg in kept:
-                        if id(cfg) not in stable_ids:
-                            cfg.quality_block_reason = "stability"
-                    stability_dropped = len(kept) - len(stable)
-                    kept = stable
-                else:
-                    # Enforcing the gate would leave the list below the floor:
-                    # a smaller-but-stable subscription is not worth an empty
-                    # one, so the run keeps every alive config.
-                    quality_stats.setdefault("stability_relaxed", {})[list_type] = len(
-                        stable,
-                    )
+                if enforce_floor > 0:
+                    if len(stable) >= enforce_floor:
+                        stable_ids = {id(cfg) for cfg in stable}
+                        for cfg in kept:
+                            if id(cfg) not in stable_ids:
+                                cfg.quality_block_reason = "stability"
+                        stability_dropped = len(kept) - len(stable)
+                        kept = stable
+                    else:
+                        # Enforcing the gate would leave the list below the floor:
+                        # a smaller-but-stable subscription is not worth an empty
+                        # one, so the run keeps every alive config.
+                        quality_stats.setdefault("stability_relaxed", {})[list_type] = (
+                            len(stable)
+                        )
             if kept:
                 result[list_type] = kept
             quality_stats[list_type] = {

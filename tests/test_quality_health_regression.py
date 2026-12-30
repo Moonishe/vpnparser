@@ -136,7 +136,9 @@ validator:
         "src.validators.xray_probe.find_xray_executable",
         lambda explicit_path=None: "/usr/bin/xray",
     )
-    monkeypatch.setattr("src.validators.xray_probe.is_xray_supported", lambda cfg: True)
+    monkeypatch.setattr(
+        "src.validators.xray_probe.is_xray_supported", lambda cfg, **_kwargs: True
+    )
     monkeypatch.setattr(
         "src.validators.xray_probe.validate_configs_xray",
         fake_validate_configs_xray,
@@ -215,7 +217,9 @@ validator:
         "src.validators.xray_probe.find_xray_executable",
         lambda explicit_path=None: "/usr/bin/xray",
     )
-    monkeypatch.setattr("src.validators.xray_probe.is_xray_supported", lambda cfg: True)
+    monkeypatch.setattr(
+        "src.validators.xray_probe.is_xray_supported", lambda cfg, **_kwargs: True
+    )
     monkeypatch.setattr(
         "src.validators.xray_probe.validate_configs_xray",
         fake_validate_configs_xray,
@@ -235,6 +239,44 @@ validator:
     # fresh probe pass: stale history must not erase living configs.
     assert len(result) == 4
     assert cfg in result
+
+
+def test_quality_tolerates_a_non_numeric_latency(tmp_path) -> None:
+    """A junk latency must not abort the stage after every probe has run.
+
+    ``cfg.latency_ms > max_latency`` raised TypeError on a string and took the
+    whole quality stage down — after hours of probing. merger._numeric_value is
+    the same tolerance the sort keys already apply.
+    """
+    settings = tmp_path / "settings.yaml"
+    settings.write_text(
+        """
+quality:
+  health_history_enabled: false
+  max_latency_ms: 10000
+  drop_slow_configs: true
+""",
+        encoding="utf-8",
+    )
+    runner = PipelineRunner(
+        settings_path=str(settings),
+        sources_path=str(tmp_path / "missing.json"),
+    )
+    junk = _vless("junk.example")
+    junk.latency_ms = "not-a-number"  # type: ignore[assignment]
+    nan = _vless("nan.example", latency_ms=float("nan"))
+
+    filtered = runner._apply_quality_filters({"blacklist": [junk, nan]})
+
+    # Neither is a usable number, so neither is classified as slow.
+    assert len(filtered["blacklist"]) == 2
+
+    # A giant int IS a real measurement above the cap, so it is slow — the
+    # point is that it no longer raises OverflowError on the way.
+    huge = _vless("huge.example")
+    huge.latency_ms = 10**400  # type: ignore[assignment]
+    filtered = runner._apply_quality_filters({"blacklist": [huge]})
+    assert "blacklist" not in filtered or len(filtered["blacklist"]) == 1
 
 
 if __name__ == "__main__":

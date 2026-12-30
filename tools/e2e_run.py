@@ -3,6 +3,18 @@ liveness stubbed at the single runner seam (network dials cannot reach
 127.0.0.1 through the SSRF guard by design). Exercises: base64+plain
 subscriptions from two "sources", dedup across lists, country filter,
 whitelist RU/EU balance, mix, clash yaml, per-location outputs, run-summary.
+
+Run it with ``--offline`` (what CI does) to get the hard guarantee: no name
+resolution, no outbound connect, and no unexpected ``WARNING`` from ``src``.
+See ``tools/_harness.py``.
+
+The fixture is sized to FILL every budget the aggregate stage computes
+(``max_configs_in_output: 100`` with 60 RU + 40 EU whitelist candidates and a
+6-config blacklist), which is what makes the run quiet: the whitelist balance
+reaches its 60/40 quota with no shortfall to borrow for, and the mix reaches
+both of its configured counts. A fixture that cannot fill the budget it
+configures is not a smaller proof, it is a proof whose output is decided by the
+shortfall warning instead of by the code under test.
 """
 
 from __future__ import annotations
@@ -11,14 +23,33 @@ import asyncio
 import base64
 import json
 import sys
-import tempfile
 from pathlib import Path
 
-sys.path.insert(0, ".")
+# Two bootstraps, both explicit: the harness lives next to this script and
+# `src` lives one level up. A test may load this module by path, where neither
+# directory is on sys.path yet.
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+
+import yaml
+from _harness import Session, build_parser, start_session
 
 from src.scheduler.runner import PipelineRunner
 
 UUID = "11111111-1111-4111-8111-111111111111"
+
+#: Output budget. The whitelist fixture below is sized to fill it exactly:
+#: ``whitelist_ru_ratio: 0.6`` of 100 is 60 RU / 40 EU.
+MAX_CONFIGS = 100
+RU_TARGET = 60
+EU_TARGET = 40
+#: Blacklist survivors after the in-list duplicate collapses.
+BLACKLIST_COUNT = 6
+#: Mix counts are set to what each list can actually contribute: the blacklist
+#: whole, and the whitelist minus the entry the blacklist already took
+#: (RU-02 is the cross-list pair), so neither side reports a shortfall.
+MIX_BLACKLIST = BLACKLIST_COUNT
+MIX_WHITELIST = RU_TARGET + EU_TARGET - 1
 
 
 def vless(ip: str, port: int, remark: str, sni: str | None = "sni.myvds.net") -> str:
@@ -53,40 +84,138 @@ def vmess(ip: str, port: int, remark: str) -> str:
     return "vmess://" + base64.b64encode(json.dumps(obj).encode()).decode()
 
 
-def main() -> int:
-    tmp = Path(tempfile.mkdtemp(prefix="vpnparser-e2e-"))
-    print(f"== E2E run in {tmp}")
+def _host(pool: int, index: int) -> str:
+    """A distinct, publicly routable address for fixture link ``index``.
 
-    # --- fixtures: two source files, overlapping (dedup) + varied countries.
-    # Public-looking addresses (real dials would fail; liveness is stubbed).
-    bl_links = [
+    NOT the RFC 5737 documentation ranges (198.51.100.0/24, 203.0.113.0/24,
+    192.0.2.0/24): the pipeline's own parse-time guard
+    (GarbageFilter -> is_blocked_literal) drops those as non-public, so a
+    fixture built from them silently loses entries.
+    """
+    return f"45.9.{pool}.{index}"
+
+
+def blacklist_links() -> list[str]:
+    """Six distinct endpoints plus the in-list and cross-list duplicates."""
+    return [
         vless("93.184.216.34", 443, "DE-01"),
         vless("93.184.216.34", 443, "DE-01-DUP"),  # same addr:port -> dedup
-        trojan("198.51.100.7", 8443, "US-01"),
-        ss("203.0.113.10", 8388, "US-02"),
-        vmess("192.0.2.55", 2053, "US-03"),
-        vless("203.0.113.99", 443, "FR-01"),
+        trojan("104.21.7.7", 8443, "US-01"),
+        ss("172.67.10.10", 8388, "US-02"),
+        vmess("91.198.174.55", 2053, "US-03"),
+        vless("104.21.99.99", 443, "FR-01"),
         # Cross-list dedup: same dedup_key as whitelist RU-02, different remark.
         trojan("141.98.6.1", 8443, "RU-02-DUP"),
     ]
-    wl_links = [
-        # 8 RU + 4 EU + 1 US (out-of-set): 12 candidates post-dedup makes
-        # whitelist_ru_ratio=0.6 bind, and the US entry gives the country
-        # filter something to reject.
-        vless("185.199.108.153", 443, "RU-01"),
-        vless("185.199.108.153", 443, "RU-01-DUP"),  # in-list dup
-        trojan("141.98.6.1", 8443, "RU-02"),
-        ss("45.9.148.1", 8388, "RU-03"),
-        vless("45.9.148.2", 443, "RU-04"),
-        trojan("45.9.148.3", 8443, "RU-05"),
-        ss("45.9.148.4", 8388, "RU-06"),
-        vless("45.9.148.5", 443, "RU-07"),
-        vless("195.201.1.1", 443, "DE-02"),
-        trojan("195.201.2.2", 443, "NL-01"),
-        vless("195.201.3.3", 443, "FI-01"),
-        trojan("195.201.4.4", 443, "FR-02"),
-        ss("198.51.100.77", 8388, "US-04"),
+
+
+def whitelist_links() -> list[str]:
+    """60 RU + 40 EU, plus one in-list duplicate and one rejected country.
+
+    The EU spread over four countries on purpose: the balance takes one server
+    per country in repeated rounds, so a single-country fixture would exercise
+    a different path than a real whitelist.
+    """
+    links = [
+        vless(_host(148, 1), 443, "RU-01"),
+        vless(_host(148, 1), 443, "RU-01-DUP"),  # in-list dup
     ]
+    for index in range(1, RU_TARGET + 1):
+        host = _host(148, index)
+        # RU-02 is the whitelist half of the cross-list pair.
+        if index == 2:
+            links.append(trojan("141.98.6.1", 8443, "RU-02"))
+        elif index % 3 == 0:
+            links.append(ss(host, 8388, f"RU-{index:02d}"))
+        elif index % 3 == 1:
+            links.append(vless(host, 443, f"RU-{index:02d}"))
+        else:
+            links.append(trojan(host, 8443, f"RU-{index:02d}"))
+    for pool, code in ((1, "DE"), (2, "FI"), (3, "NL"), (4, "FR")):
+        for index in range(1, EU_TARGET // 4 + 1):
+            host = _host(pool, index)
+            if index % 3 == 0:
+                links.append(ss(host, 8388, f"{code}-{index:02d}"))
+            elif index % 3 == 1:
+                links.append(vless(host, 443, f"{code}-{index:02d}"))
+            else:
+                links.append(trojan(host, 8443, f"{code}-{index:02d}"))
+    # Out-of-set country for the country filter to reject.
+    links.append(ss("104.21.77.77", 8388, "US-04"))
+    return links
+
+
+def _settings(tmp: Path) -> str:
+    return f"""
+sources:
+  max_concurrent_fetches: 4
+validator:
+  allowed_countries_by_list:
+    blacklist: []
+    whitelist: [RU, DE, FI, NL, FR]
+  whitelist_ru_ratio: 0.6
+  whitelist_eu_countries: [DE, FI, NL, FR]
+  tcp_enabled: false
+  tls_enabled: false
+  xray_enabled: false
+  max_configs_to_validate: 0
+  proxy_pool:
+    health:
+      health_history_file: {tmp / "proxy-health-history.json"}
+aggregator:
+  max_configs_in_output: {MAX_CONFIGS}
+  max_per_country: 0
+  sort_by: country
+publisher:
+  output_file: {tmp / "subscription.txt"}
+  mix_output_file: {tmp / "subscription-mix.txt"}
+  mix_blacklist_count: {MIX_BLACKLIST}
+  mix_whitelist_count: {MIX_WHITELIST}
+  split_output_files:
+    blacklist: {tmp / "subscription-blacklist.txt"}
+    whitelist: {tmp / "subscription-whitelist.txt"}
+  status_output_file: {tmp / "run-summary.json"}
+  location_outputs_enabled: true
+  location_output_dir: {tmp / "locations"}
+  location_output_limit: 50
+  clash_output_file: {tmp / "subscription-clash.yaml"}
+  min_publish_configs: 0
+quality:
+  health_history_enabled: false
+  # Both history files are pointed into the scratch directory rather than left
+  # at their project-relative defaults: the runner saves them at the end of a
+  # run (the health history is saved even with `health_history_enabled: false`,
+  # which is only the read switch), so a proof that did not override them wrote
+  # into the checkout's output/ on every invocation. stats-history.json and
+  # alive-trend.svg already follow `status_output_file`'s directory.
+  health_history_file: {tmp / "health-history.json"}
+llm:
+  enabled: false
+"""
+
+
+def main() -> int:
+    args = build_parser(__doc__ or "").parse_args()
+    session = start_session(args, "e2e_run")
+    try:
+        ok = _check(session)
+    except Exception as exc:
+        print("FAILURE:", exc)
+        ok = False
+    return session.finish(ok)
+
+
+def _check(session: Session) -> bool:
+    # Inside the repo on purpose: strict settings validation resolves every
+    # configured output path against the project root and refuses an absolute
+    # path outside it ("path escapes base directory"), so a scratch dir in the
+    # system temp aborted this proof at load_settings_strict, before any stage
+    # ran. The harness removes it — including after a failure, which is what
+    # used to leave `vpnparser-e2e-*` behind in the checkout.
+    tmp = session.scratch_dir("vpnparser-e2e-")
+
+    bl_links = blacklist_links()
+    wl_links = whitelist_links()
     bl_text = base64.b64encode("\n".join(bl_links).encode()).decode()
     wl_text = "\n".join(wl_links)  # plain-text twin: exercises non-b64 path
 
@@ -111,46 +240,10 @@ def main() -> int:
             },
         ],
     }
-    import json as j
-
-    (tmp / "sources.json").write_text(j.dumps(sources), encoding="utf-8")
+    (tmp / "sources.json").write_text(json.dumps(sources), encoding="utf-8")
+    (tmp / "settings.yaml").write_text(_settings(tmp), encoding="utf-8")
 
     combined = tmp / "subscription.txt"
-    settings = f"""
-sources:
-  max_concurrent_fetches: 4
-validator:
-  allowed_countries_by_list:
-    blacklist: []
-    whitelist: [RU, DE, FI, NL, FR]
-  whitelist_ru_ratio: 0.6
-  whitelist_eu_countries: [DE, FI, NL, FR]
-  tcp_enabled: false
-  tls_enabled: false
-  xray_enabled: false
-aggregator:
-  max_configs_in_output: 100
-  max_per_country: 20
-  sort_by: country
-publisher:
-  output_file: {combined}
-  mix_output_file: {tmp / "subscription-mix.txt"}
-  split_output_files:
-    blacklist: {tmp / "subscription-blacklist.txt"}
-    whitelist: {tmp / "subscription-whitelist.txt"}
-  status_output_file: {tmp / "run-summary.json"}
-  location_outputs_enabled: true
-  location_output_dir: {tmp / "locations"}
-  location_output_limit: 50
-  clash_output_file: {tmp / "subscription-clash.yaml"}
-  min_publish_configs: 0
-quality:
-  health_history_enabled: false
-llm:
-  enabled: false
-"""
-    (tmp / "settings.yaml").write_text(settings, encoding="utf-8")
-
     runner = PipelineRunner(
         settings_path=str(tmp / "settings.yaml"),
         sources_path=str(tmp / "sources.json"),
@@ -190,9 +283,16 @@ llm:
         # data arrives as the dict of lists.
         lists_stats = {}
         for lst, configs in configs_by_list.items():
-            for idx, cfg in enumerate(configs):
+            for cfg in configs:
                 cfg.is_alive = True
-                cfg.latency_ms = 20.0 + idx
+                # Every config gets the SAME latency. deduplicate() ranks a
+                # duplicate by latency, so a per-list `20.0 + index` made the
+                # surviving copy of a cross-list pair depend on where the
+                # entry happened to sit in its own list — a fixture detail, not
+                # a contract. With the ranking tied, the first-seen copy wins
+                # and this proof asserts the rule (exactly one survives), not
+                # which spelling it was.
+                cfg.latency_ms = 20.0
             lists_stats[lst] = {"tcp_checked": len(configs), "tcp_alive": len(configs)}
         runner._context.liveness_stats["lists"] = lists_stats
         runner._context.liveness_stats["tcp_enabled"] = True
@@ -226,11 +326,6 @@ llm:
             if "://" in ln
         ]
 
-    bl_out = decode_sub(tmp / "subscription-blacklist.txt")
-    wl_out = decode_sub(tmp / "subscription-whitelist.txt")
-    combined_out = decode_sub(combined)
-    mix_out = decode_sub(tmp / "subscription-mix.txt")
-
     def real(lines: list[str]) -> list[str]:
         """Drop the display-only watermark vmess (add=0.0.0.0)."""
         import base64 as _b64
@@ -252,60 +347,97 @@ llm:
             out.append(ln)
         return out
 
-    bl_out = real(bl_out)
-    wl_out = real(wl_out)
-    combined_out = real(combined_out)
-    mix_out = real(mix_out)
+    def remark_of(line: str) -> str:
+        return line.rsplit("#", maxsplit=1)[-1] if "#" in line else ""
 
-    check("combined populated", len(combined_out) == 16, f"{len(combined_out)} configs")
-    check("blacklist == 6", len(bl_out) == 6)
-    check("whitelist == 11", len(wl_out) == 11)
-    check("mix == 16", len(mix_out) == 16)
-    # Cross-list dedup: the pair collapses to one entry in combined.
+    def remarks(lines: list[str]) -> set[str]:
+        found: set[str] = set()
+        for ln in lines:
+            if "#" in ln:
+                found.add(ln.split("#")[-1])
+                continue
+            if ln.startswith("vmess://"):
+                try:
+                    payload = base64.b64decode(
+                        ln[8:] + "=" * (-len(ln[8:]) % 4),
+                    ).decode()
+                    found.add(str(json.loads(payload).get("ps", "")))
+                except Exception:  # noqa: S110 — malformed vmess carries no remark
+                    pass
+        return found
+
+    bl_out = real(decode_sub(tmp / "subscription-blacklist.txt"))
+    wl_out = real(decode_sub(tmp / "subscription-whitelist.txt"))
+    combined_out = real(decode_sub(combined))
+    mix_out = real(decode_sub(tmp / "subscription-mix.txt"))
+
+    # 7 blacklist links - 1 in-list dup = 6; 101 whitelist links - 1 in-list
+    # dup - 1 out-of-set country = 100; combined dedups the cross-list pair
+    # (105 candidates) down to the 100-config output cap; the mix takes the
+    # blacklist whole plus the 99 whitelist entries the blacklist did not.
     check(
-        "cross-list dedup collapses",
-        sum(1 for ln in combined_out if "RU-02-DUP" in ln) == 0
-        and any("RU-02-DUP" in ln for ln in bl_out),
+        "combined == output cap",
+        len(combined_out) == MAX_CONFIGS,
+        f"{len(combined_out)} configs",
+    )
+    check(f"blacklist == {BLACKLIST_COUNT}", len(bl_out) == BLACKLIST_COUNT)
+    check(f"whitelist == {RU_TARGET + EU_TARGET}", len(wl_out) == RU_TARGET + EU_TARGET)
+    check(
+        f"mix == {MIX_BLACKLIST + MIX_WHITELIST}",
+        len(mix_out) == MIX_BLACKLIST + MIX_WHITELIST,
+    )
+    # Cross-list dedup: the pair collapses to EXACTLY ONE entry. Which spelling
+    # survives is deduplicate()'s ranking, not the source order, so the rule is
+    # asserted and not the winner.
+    pair = [ln for ln in combined_out if remark_of(ln) in {"RU-02", "RU-02-DUP"}]
+    check(
+        "cross-list dedup collapses to one link",
+        len(pair) == 1,
+        f"{len(pair)} RU-02 links in combined: {pair}",
     )
     check(
         "blacklist populated",
         len(bl_out) > 0,
-        f"{len(bl_out)}: {sorted({ln.split('#')[-1] for ln in bl_out})}",
+        f"{len(bl_out)}: {sorted(remarks(bl_out))}",
     )
+    wl_ru = sum(1 for ln in wl_out if remark_of(ln).startswith("RU"))
     check(
         "whitelist populated",
         len(wl_out) > 0,
-        f"{len(wl_out)}: {sorted({ln.split('#')[-1] for ln in wl_out})}",
+        f"{len(wl_out)}: RU={wl_ru}",
     )
-    check("mix populated", len(mix_out) > 0, f"{len(mix_out)} (50/50 halves)")
+    check(
+        "mix populated",
+        len(mix_out) > 0,
+        f"{len(mix_out)} ({MIX_BLACKLIST}+{MIX_WHITELIST})",
+    )
 
     # Dedup: DE-01 dup and cross-list RU-01 dup must collapse.
-    dedup_count = sum(
-        1 for ln in combined_out if "DE-01-DUP" in ln or "RU-01-DUP" in ln
-    )
-    check("duplicates collapsed", dedup_count == 0, f"{dedup_count} dup remarks left")
+    combined_remarks = remarks(combined_out)
+    leftover = sorted(combined_remarks & {"DE-01-DUP", "RU-01-DUP"})
+    check("duplicates collapsed", not leftover, f"dup remarks left: {leftover}")
+    check("originals survive", {"DE-01", "RU-01"} <= combined_remarks)
 
     # Country filter on whitelist: only RU/DE/FI/NL/FR survive.
-    wl_countries = {ln.split("#")[-1][:2] for ln in wl_out}
+    wl_countries = {remark_of(ln)[:2] for ln in wl_out if remark_of(ln)}
     check(
         "whitelist country-filtered",
         wl_countries <= {"RU", "DE", "FI", "NL", "FR"},
         f"countries: {sorted(wl_countries)}",
     )
 
-    # Whitelist balance: RU share ~60%.
-    ru = sum(1 for ln in wl_out if ln.split("#")[-1][:2] == "RU")
+    # Whitelist balance: the 0.6 quota binds at exactly 60 RU / 40 EU, which is
+    # only reachable because the fixture fills the budget it configures.
+    ru = sum(1 for ln in wl_out if remark_of(ln).startswith("RU"))
     eu = len(wl_out) - ru
     check(
-        "whitelist RU-majority (quota binds)",
-        ru >= eu,
-        f"RU {ru} vs EU {eu} (ratio target 0.6)",
+        "whitelist RU quota binds (60/40)",
+        (ru, eu) == (RU_TARGET, EU_TARGET),
+        f"RU {ru} vs EU {eu} (ratio target 0.6, budget {MAX_CONFIGS})",
     )
 
     # Clash yaml twin.
     clash = tmp / "subscription-clash.yaml"
-    import yaml
-
     doc = yaml.safe_load(clash.read_text(encoding="utf-8"))
     proxies = doc.get("proxies") or []
     check(
@@ -319,11 +451,13 @@ llm:
         {"vless", "trojan", "ss", "vmess"} <= types,
         f"types: {sorted(types)}",
     )
-    vm = next(p for p in proxies if p.get("type") == "vmess")
+    # next() with a default: a missing vmess entry used to raise StopIteration
+    # and kill the script before it could print its own failure summary.
+    vm = next((p for p in proxies if p.get("type") == "vmess"), {})
     check(
         "vmess ws-opts present",
         vm.get("network") == "ws" and "ws-opts" in vm,
-        f"path={vm.get('ws-opts', {}).get('path')}",
+        f"vmess proxy: {vm or 'MISSING from clash output'}",
     )
 
     # Locations.
@@ -346,9 +480,8 @@ llm:
         str(summary.get("outputs", {}).get("combined", {}).get("count")),
     )
 
-    print("== fixtures kept for inspection:", tmp)
     print("== RESULT:", "ALL PASS" if ok else "FAILURES PRESENT")
-    return 0 if ok else 1
+    return ok
 
 
 if __name__ == "__main__":

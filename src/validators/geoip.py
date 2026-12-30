@@ -19,6 +19,7 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import hashlib
+import ipaddress
 import json
 import logging
 import os
@@ -30,8 +31,9 @@ from urllib.parse import urljoin, urlsplit
 import httpx
 
 from src.parsers.base import Config
-from src.utils.http import read_limited_text
+from src.utils.http import read_limited_text, response_content_length
 from src.utils.net import (
+    PinnedAsyncTransport,
     is_private_address,
     is_safe_public_url,
     redact_proxy_url,
@@ -47,10 +49,9 @@ _DEFAULT_CONCURRENCY = 8
 # ip-api.com free tier allows 45 req/min. 40 leaves headroom for clock skew and
 # for whatever else on the runner's IP talks to the same endpoint.
 _DEFAULT_REQUESTS_PER_MINUTE = 40.0
-# Plain http only: the free tier does not serve https at all (the https
-# endpoint answers 403 for every request), so an https default silently killed
-# all API-based enrichment while still burning the 45 req/min budget on 403s.
-_DEFAULT_API_URL = "http://ip-api.com/json/{ip}"
+# HTTPS-only default. Some free API tiers reject TLS requests; in that case the
+# pinned offline MMDB remains authoritative and the API is disabled in settings.
+_DEFAULT_API_URL = "https://ip-api.com/json/{ip}"
 
 #: Byte budget for one API response — a country-code JSON answer is ~200 bytes.
 _API_RESPONSE_MAX_BYTES = 64 * 1024
@@ -60,6 +61,12 @@ _API_RESPONSE_MAX_BYTES = 64 * 1024
 #: fetch that refuses redirects can never succeed; the chain stays bounded
 #: and every hop re-passes the SSRF gate, like everywhere else in the repo.
 _MAX_DOWNLOAD_REDIRECTS = 5
+
+#: Wall-clock budget for one mmdb download as a multiple of the per-operation
+#: timeout. httpx restarts its read timer per chunk, so without a total
+#: deadline a slow-drip server could keep the download (and the enrichment
+#: stage) running indefinitely. Mirrors proxy_pool._DOWNLOAD_BUDGET_FACTOR.
+_DOWNLOAD_BUDGET_FACTOR = 4.0
 
 #: Injectable sleep, so tests can drive the limiter without real waiting.
 SleepFunc = Callable[[float], Awaitable[None]]
@@ -95,11 +102,17 @@ def clear_gate_verdict_cache() -> None:
 
 
 async def _url_is_safe_public(url: str, *, timeout: float) -> bool:
-    """Cache :func:`is_safe_public_url` per (scheme, host) of *url*."""
+    """Cache :func:`is_safe_public_url` per (scheme, host) of *url*.
+
+    Only affirmative verdicts are cached. A ``False`` usually means a
+    transient DNS failure, and caching that for the process lifetime turned a
+    momentary resolver hiccup into a permanent refusal of an otherwise fine
+    API host — in ``--continuous`` mode, for the rest of the process.
+    """
     try:
         parts = urlsplit(url.strip())
         key = (parts.scheme.lower(), parts.hostname or "")
-    except ValueError:
+    except (AttributeError, TypeError, ValueError):
         return False
     if not key[1]:
         return False
@@ -107,10 +120,31 @@ async def _url_is_safe_public(url: str, *, timeout: float) -> bool:
     if cached is not None:
         return cached
     verdict = await is_safe_public_url(url, timeout=timeout)
-    if len(_gate_verdict_cache) >= _GATE_VERDICT_CACHE_MAX:
-        _gate_verdict_cache.clear()
-    _gate_verdict_cache[key] = verdict
+    if verdict:
+        if len(_gate_verdict_cache) >= _GATE_VERDICT_CACHE_MAX:
+            _gate_verdict_cache.clear()
+        _gate_verdict_cache[key] = verdict
     return verdict
+
+
+def _pin_client_transport(client: httpx.AsyncClient) -> httpx.AsyncClient:
+    if not isinstance(client, httpx.AsyncClient):
+        return client
+    transport = getattr(client, "_transport", None)
+    if isinstance(transport, httpx.AsyncBaseTransport) and not isinstance(
+        transport,
+        PinnedAsyncTransport,
+    ):
+        client._transport = PinnedAsyncTransport(transport)
+    mounts = getattr(client, "_mounts", None)
+    if isinstance(mounts, dict):
+        for pattern, mounted in list(mounts.items()):
+            if isinstance(mounted, httpx.AsyncBaseTransport) and not isinstance(
+                mounted,
+                PinnedAsyncTransport,
+            ):
+                mounts[pattern] = PinnedAsyncTransport(mounted)
+    return client
 
 
 def _is_private_ip(ip: str) -> bool:
@@ -121,6 +155,81 @@ def _is_private_ip(ip: str) -> bool:
     part of this module's contract and is unit-tested directly.
     """
     return is_private_address(ip)
+
+
+def _build_api_url(api_url: str, ip: str) -> str | None:
+    if not isinstance(api_url, str) or not api_url.strip():
+        logger.warning("GeoIP API URL is empty or not a string.")
+        return None
+    template = api_url.strip()
+    remainder = template.replace("{ip}", "")
+    if template.count("{ip}") != 1 or "{" in remainder or "}" in remainder:
+        logger.warning("GeoIP API URL must contain one {ip} placeholder.")
+        return None
+    try:
+        parsed = urlsplit(template)
+        _ = parsed.port
+    except ValueError:
+        logger.warning("GeoIP API URL has an invalid port.")
+        return None
+    if (
+        parsed.scheme.lower() != "https"
+        or not parsed.hostname
+        or parsed.username
+        or parsed.password
+    ):
+        logger.warning("GeoIP API URL must be an HTTPS URL without credentials.")
+        return None
+    try:
+        address = ipaddress.ip_address(ip.strip().strip("[]"))
+    except (AttributeError, TypeError, ValueError):
+        logger.warning("Refusing GeoIP lookup for invalid address %r.", ip)
+        return None
+    if is_private_address(str(address)):
+        logger.warning("Refusing GeoIP lookup for non-public address %s.", address)
+        return None
+    return template.replace("{ip}", str(address))
+
+
+def _coerce_rate(value: object) -> float:
+    """Coerce an API budget to a positive finite rate; default on junk.
+
+    A misconfigured ``requests_per_minute`` (a string, ``None``, a bool, NaN
+    or a non-positive number) must not raise inside the enrichment batch nor
+    silently disable the free-tier budget. It falls back to
+    :data:`_DEFAULT_REQUESTS_PER_MINUTE` with a warning, which is the
+    fail-closed direction for a rate limit.
+    """
+    import math as _math
+
+    if isinstance(value, bool):
+        logger.warning(
+            "Invalid GeoIP rate %r; using default %.0f requests/min.",
+            value,
+            _DEFAULT_REQUESTS_PER_MINUTE,
+        )
+        return _DEFAULT_REQUESTS_PER_MINUTE
+    try:
+        rate = float(value)  # type: ignore[arg-type]
+    except (TypeError, ValueError, OverflowError):
+        # OverflowError: float(10**400) raises it, and this setting comes from
+        # operator config — the same "one junk value" class already handled in
+        # stats_history and proxy_health.
+        logger.warning(
+            "Invalid GeoIP rate %r; using default %.0f requests/min.",
+            value,
+            _DEFAULT_REQUESTS_PER_MINUTE,
+        )
+        return _DEFAULT_REQUESTS_PER_MINUTE
+
+    if not _math.isfinite(rate) or rate <= 0:
+        logger.warning(
+            "Invalid GeoIP rate %r; using default %.0f requests/min.",
+            value,
+            _DEFAULT_REQUESTS_PER_MINUTE,
+        )
+        return _DEFAULT_REQUESTS_PER_MINUTE
+    return rate
 
 
 class _RateLimiter:
@@ -138,18 +247,36 @@ class _RateLimiter:
         sleep: SleepFunc | None = None,
         clock: Callable[[], float] | None = None,
     ) -> None:
-        self.interval = 60.0 / max(1.0, float(requests_per_minute))
+        self.interval = 60.0 / max(1.0, _coerce_rate(requests_per_minute))
         self._sleep: SleepFunc = sleep or asyncio.sleep
         self._clock = clock
-        self._lock = asyncio.Lock()
+        # The lock is created lazily per running loop and dropped with it: an
+        # asyncio.Lock binds to the loop that first awaited it, and the limiter
+        # is process-wide while --continuous builds a fresh loop per iteration
+        # (main.py asyncio.run). A lock created in __init__ therefore raised
+        # "bound to a different event loop" on the second iteration as soon as
+        # two lookups overlapped.
+        self._lock: asyncio.Lock | None = None
+        self._lock_loop: asyncio.AbstractEventLoop | None = None
         self._next_at: float | None = None
+
+    def _loop_lock(self) -> asyncio.Lock:
+        loop = asyncio.get_running_loop()
+        if self._lock is None or self._lock_loop is not loop:
+            self._lock = asyncio.Lock()
+            self._lock_loop = loop
+            # A schedule computed on the old loop's clock says nothing about
+            # this one; start the queue fresh rather than sleep on a stale
+            # timestamp.
+            self._next_at = None
+        return self._lock
 
     def _now(self) -> float:
         return self._clock() if self._clock else asyncio.get_running_loop().time()
 
     async def acquire(self) -> None:
         """Block until the next request slot is due, then claim it."""
-        async with self._lock:
+        async with self._loop_lock():
             now = self._now()
             if self._next_at is None:
                 self._next_at = now
@@ -160,6 +287,47 @@ class _RateLimiter:
                 # sleep must not collapse the whole queue into one instant.
                 now = self._next_at
             self._next_at = now + self.interval
+
+
+# One limiter per process: a per-call limiter reset the 45 req/min ip-api
+# budget on every enrich invocation, so continuous mode (and any second
+# enrich_configs_geoip call in one run) silently exceeded the free-tier cap.
+# A one-key dict, not a bare global — same shape as _403_state above.
+_rate_limiter_state: dict[str, _RateLimiter | None] = {"limiter": None}
+
+
+def reset_rate_limiter() -> None:
+    """Drop the shared limiter (used by tests between cases)."""
+    _rate_limiter_state["limiter"] = None
+
+
+def _get_rate_limiter(
+    requests_per_minute: float,
+    sleep: SleepFunc | None,
+) -> _RateLimiter:
+    # Reconfigured IN PLACE, never replaced. The limiter is process-wide on
+    # purpose (a per-call limiter reset the 45 req/min free-tier budget on every
+    # enrich call and in continuous mode). Handing a second, faster limiter to
+    # an overlapping caller would create a SECOND independent budget running
+    # beside the first — measured 87 req/min against a 45/min tier. Adjusting
+    # the shared schedule instead means a changed rate tightens or loosens the
+    # one global limiter, which is what the setting is supposed to mean.
+    limiter = _rate_limiter_state["limiter"]
+    rate = _coerce_rate(requests_per_minute)
+    if limiter is None:
+        limiter = _RateLimiter(rate, sleep=sleep)
+        _rate_limiter_state["limiter"] = limiter
+        return limiter
+    interval = 60.0 / max(1.0, rate)
+    if interval != limiter.interval:
+        logger.warning(
+            "GeoIP rate changed from %.0f to %.0f requests/min; the shared "
+            "limiter's pending slot is kept so no request jumps the queue.",
+            60.0 / max(1e-9, limiter.interval),
+            rate,
+        )
+        limiter.interval = interval
+    return limiter
 
 
 async def lookup_country(
@@ -180,30 +348,53 @@ async def lookup_country(
     rate limit, non-200 response, missing/invalid fields, network error.
     Never raises.
     """
-    url = api_url.replace("{ip}", ip)
+    url = _build_api_url(api_url, ip)
+    if url is None:
+        return None
     try:
-        # Same SSRF gate every other outbound path passes: api_url is
-        # operator config, but the guard is one call and defence-in-depth
-        # is cheap. Cached per (scheme, host) — see _url_is_safe_public.
         if not await _url_is_safe_public(url, timeout=timeout):
             logger.warning(
                 "Refusing GeoIP lookup at non-public url %s.",
                 redact_proxy_url(api_url),
             )
             return None
-        # client.stream keeps the byte budget a true MEMORY bound: a plain
-        # client.get() buffers the whole body before read_limited_text could
-        # reject it, unlike every other streaming fetch path.
         if client is not None:
-            async with client.stream("GET", url) as resp:
+            client = _pin_client_transport(client)
+            async with client.stream(
+                "GET",
+                url,
+                follow_redirects=False,
+            ) as resp:
                 return await _country_from_response(resp, api_url)
-        else:
-            async with (
-                httpx.AsyncClient(timeout=timeout) as owned,
-                owned.stream("GET", url) as resp,
-            ):
-                return await _country_from_response(resp, api_url)
-    except (httpx.HTTPError, OSError):
+        async with (
+            httpx.AsyncClient(
+                timeout=timeout,
+                follow_redirects=False,
+                transport=PinnedAsyncTransport(),
+            ) as owned,
+            owned.stream("GET", url) as resp,
+        ):
+            return await _country_from_response(resp, api_url)
+    except (
+        httpx.HTTPError,
+        httpx.InvalidURL,
+        OSError,
+        TypeError,
+        ValueError,
+        UnicodeError,
+    ) as exc:
+        logger.warning(
+            "GeoIP lookup failed for %s: %s",
+            redact_proxy_url(api_url),
+            type(exc).__name__,
+        )
+        return None
+    except Exception as exc:
+        logger.warning(
+            "GeoIP lookup failed for %s: %s",
+            redact_proxy_url(api_url),
+            type(exc).__name__,
+        )
         return None
 
 
@@ -212,19 +403,24 @@ async def _country_from_response(resp: httpx.Response, api_url: str) -> str | No
     if resp.status_code != 200:
         if resp.status_code == 403:
             _403_warn(
-                "GeoIP endpoint %s answered HTTP 403 — the free ip-api.com "
-                "tier does not serve https; check the url scheme "
-                "(http://ip-api.com works on the free tier) and your plan.",
+                "GeoIP endpoint %s answered HTTP 403 — check TLS access and "
+                "the endpoint plan.",
                 redact_proxy_url(api_url),
             )
         # 429 = rate limited; treat as failure.
         return None
 
     try:
-        # Same byte budget every other fetch path enforces: an unbounded
-        # resp.json() here was the one remaining uncapped response read.
         body = await read_limited_text(resp, max_bytes=_API_RESPONSE_MAX_BYTES)
-    except httpx.HTTPError:
+    except (
+        httpx.HTTPError,
+        httpx.InvalidURL,
+        OSError,
+        TypeError,
+        ValueError,
+        UnicodeError,
+        AttributeError,
+    ):
         return None
     if body is None:
         logger.warning(
@@ -318,15 +514,25 @@ async def enrich_configs_geoip(
     if not configs:
         return configs
 
-    semaphore = asyncio.Semaphore(max(1, int(concurrency)))
-    limiter = _RateLimiter(requests_per_minute, sleep=sleep)
+    try:
+        concurrency_value = int(concurrency)
+    except (TypeError, ValueError, OverflowError):
+        logger.warning(
+            "Invalid GeoIP concurrency %r; using default %d.",
+            concurrency,
+            _DEFAULT_CONCURRENCY,
+        )
+        concurrency_value = _DEFAULT_CONCURRENCY
+    if isinstance(concurrency, bool) or concurrency_value < 1:
+        concurrency_value = 1
+    semaphore = asyncio.Semaphore(concurrency_value)
+    limiter = _get_rate_limiter(requests_per_minute, sleep)
     by_ip: dict[str, list[Config]] = {}
     group_lock = asyncio.Lock()
 
     async def _resolve_one(cfg: Config) -> None:
         async with semaphore:
             ip = await _resolve_to_ip(cfg.address)
-        cfg.country = None
         if ip is None:
             return
         async with group_lock:
@@ -342,12 +548,17 @@ async def enrich_configs_geoip(
         await limiter.acquire()
         async with semaphore:
             country = await lookup_country(ip, api_url=api_url, client=shared_client)
+        if country is None:
+            return
         for cfg in targets:
             cfg.country = country
 
     # One client for the whole batch: a per-IP client re-read the system
     # trust store (blocking) and re-handshaked per lookup.
-    async with httpx.AsyncClient(timeout=5.0) as shared_client:
+    async with httpx.AsyncClient(
+        timeout=5.0,
+        transport=PinnedAsyncTransport(),
+    ) as shared_client:
         looked_up = await asyncio.gather(
             *(_lookup_one(ip, targets) for ip, targets in by_ip.items()),
             return_exceptions=True,
@@ -416,6 +627,9 @@ async def ensure_geoip_database(
     except ValueError as exc:
         logger.warning("Unsafe GeoIP database path %r: %s", path, exc)
         return None
+    if sha256 is not None and not isinstance(sha256, str):
+        logger.warning("GeoIP database checksum must be a string.")
+        return None
     if _file_sha256_matches(target, sha256):
         return str(target)
     if not url or not sha256:
@@ -425,14 +639,28 @@ async def ensure_geoip_database(
             path,
         )
         return None
+    if not isinstance(url, str) or not isinstance(sha256, str):
+        logger.warning("GeoIP database URL and checksum must be strings.")
+        return None
+    if not isinstance(max_bytes, int) or max_bytes <= 0:
+        logger.warning("GeoIP database byte budget must be positive.")
+        return None
+    try:
+        parsed_url = urlsplit(url)
+    except ValueError:
+        logger.warning("GeoIP database URL is malformed.")
+        return None
+    if parsed_url.scheme.lower() not in {"http", "https"} or not parsed_url.hostname:
+        logger.warning("GeoIP database URL must be an absolute HTTP(S) URL.")
+        return None
 
-    target.parent.mkdir(parents=True, exist_ok=True)
     part = target.with_name(target.name + ".part")
     digest = hashlib.sha256()
     size = 0
     too_large = False
     downloaded = False
     try:
+        target.parent.mkdir(parents=True, exist_ok=True)
         # follow_redirects=False with a manual, gated hop loop: the pinned
         # GitHub-release URL always 302s onto a signed CDN url, so a
         # no-redirect fetch never returned 200 and the offline database
@@ -440,44 +668,81 @@ async def ensure_geoip_database(
         # silently move the fetch to a host nobody checked, so every hop
         # (first included) is validated by is_safe_public_url before the
         # request, and the chain is bounded like every other download.
-        async with httpx.AsyncClient(timeout=timeout, follow_redirects=False) as client:
+        async with httpx.AsyncClient(
+            timeout=timeout,
+            follow_redirects=False,
+            transport=PinnedAsyncTransport(),
+        ) as client:
             hop_url = url
-            for _hop in range(_MAX_DOWNLOAD_REDIRECTS + 1):
-                if not await is_safe_public_url(hop_url, timeout=timeout):
-                    logger.warning(
-                        "Refusing GeoIP database download from non-public url %s.",
-                        redact_proxy_url(hop_url),
-                    )
-                    return None
-                async with client.stream("GET", hop_url) as resp:
-                    if resp.is_redirect:
-                        location = resp.headers.get("location")
-                        if not location:
+            prior_scheme = urlsplit(url).scheme.lower()
+            # Wall-clock ceiling for the whole download, redirects and body
+            # included. httpx's `timeout` is per operation and restarts on
+            # every chunk, so a throttling intermediary dripping one chunk per
+            # `timeout` seconds kept this loop alive for hours (32 MB at 64 KB
+            # per chunk is ~500 chunks) with no deadline anywhere, stalling the
+            # enrichment stage. Mirrors proxy_pool's _DOWNLOAD_BUDGET_FACTOR.
+            async with asyncio.timeout(timeout * _DOWNLOAD_BUDGET_FACTOR):
+                for _hop in range(_MAX_DOWNLOAD_REDIRECTS + 1):
+                    if not await is_safe_public_url(hop_url, timeout=timeout):
+                        logger.warning(
+                            "Refusing GeoIP database download from non-public url %s.",
+                            redact_proxy_url(hop_url),
+                        )
+                        return None
+                    async with client.stream("GET", hop_url) as resp:
+                        if resp.is_redirect:
+                            location = resp.headers.get("location")
+                            if not location:
+                                logger.warning(
+                                    "GeoIP database download returned HTTP %d "
+                                    "without a Location header.",
+                                    resp.status_code,
+                                )
+                                return None
+                            next_url = str(urljoin(hop_url, location))
+                            next_scheme = urlsplit(next_url).scheme.lower()
+                            # A server-controlled redirect must not downgrade
+                            # TLS (same rule as proxy_pool's gated hop loop).
+                            if prior_scheme == "https" and next_scheme == "http":
+                                logger.warning(
+                                    "GeoIP database download https->http redirect "
+                                    "refused: %s",
+                                    redact_proxy_url(next_url),
+                                )
+                                return None
+                            prior_scheme = next_scheme
+                            hop_url = next_url
+                            continue
+                        if resp.status_code != 200:
                             logger.warning(
-                                "GeoIP database download returned HTTP %d "
-                                "without a Location header.",
+                                "GeoIP database download returned HTTP %d.",
                                 resp.status_code,
                             )
                             return None
-                        hop_url = str(urljoin(hop_url, location))
-                        continue
-                    if resp.status_code != 200:
-                        logger.warning(
-                            "GeoIP database download returned HTTP %d.",
-                            resp.status_code,
-                        )
-                        return None
-                    with part.open("wb") as fh:
-                        async for chunk in resp.aiter_bytes(64 * 1024):
-                            size += len(chunk)
-                            if size > max_bytes:
-                                too_large = True
-                                break
-                            digest.update(chunk)
-                            fh.write(chunk)
-                    downloaded = True
-                    break
-            if not downloaded:
+                        declared = response_content_length(resp)
+                        if declared is not None and declared > max_bytes:
+                            too_large = True
+                            break
+
+                        # The hash/write pair is blocking I/O; keep it off the
+                        # event loop like the probe dirs' cleanup sweep does.
+                        def _write_chunk(data: bytes) -> None:
+                            fh.write(data)
+
+                        with part.open("wb") as fh:
+                            chunk_size = min(64 * 1024, max_bytes - size + 1)
+                            async for chunk in resp.aiter_bytes(max(1, chunk_size)):
+                                size += len(chunk)
+                                if size > max_bytes:
+                                    too_large = True
+                                    break
+                                digest.update(chunk)
+                                await asyncio.to_thread(_write_chunk, chunk)
+                        if too_large:
+                            break
+                        downloaded = True
+                        break
+            if not downloaded and not too_large:
                 logger.warning(
                     "GeoIP database download exceeded %d redirect hops at %s.",
                     _MAX_DOWNLOAD_REDIRECTS,
@@ -507,6 +772,17 @@ async def ensure_geoip_database(
         os.replace(part, target)
         logger.info("Downloaded GeoIP database to %s (%d bytes).", path, size)
         return str(target)
+    except TimeoutError:
+        # str(TimeoutError()) is "", so the catch-all below logged a bare
+        # "GeoIP database download failed: " with no reason at all — and the
+        # wall-clock budget is the failure this path is most likely to hit.
+        logger.warning(
+            "GeoIP database download exceeded its %.0fs wall-clock budget.",
+            timeout * _DOWNLOAD_BUDGET_FACTOR,
+        )
+        with contextlib.suppress(OSError):
+            part.unlink(missing_ok=True)
+        return None
     except Exception as exc:
         logger.warning("GeoIP database download failed: %s", redact_proxy_url(str(exc)))
         with contextlib.suppress(OSError):
@@ -567,14 +843,24 @@ async def enrich_configs_geoip_offline(
         logger.warning("Cannot open GeoIP database %r: %s", db_path, exc)
         return configs
 
-    semaphore = asyncio.Semaphore(max(1, int(concurrency)))
+    try:
+        concurrency_value = int(concurrency)
+    except (TypeError, ValueError, OverflowError):
+        logger.warning(
+            "Invalid GeoIP concurrency %r; using default %d.",
+            concurrency,
+            _DEFAULT_CONCURRENCY,
+        )
+        concurrency_value = _DEFAULT_CONCURRENCY
+    if isinstance(concurrency, bool) or concurrency_value < 1:
+        concurrency_value = 1
+    semaphore = asyncio.Semaphore(concurrency_value)
     by_ip: dict[str, list[Config]] = {}
     group_lock = asyncio.Lock()
 
     async def _resolve_one(cfg: Config) -> None:
         async with semaphore:
             ip = await _resolve_to_ip(cfg.address)
-        cfg.country = None
         if ip is None:
             return
         async with group_lock:
@@ -588,7 +874,16 @@ async def enrich_configs_geoip_offline(
 
     try:
         for ip, targets in by_ip.items():
-            country = _country_from_mmdb_record(reader.get(ip))
+            try:
+                record = reader.get(ip)
+            except Exception as exc:
+                # One bad record must not abandon the rest of the batch (or
+                # skip reader.close, which the finally below still runs).
+                logger.warning("GeoIP lookup failed for %s: %s", ip, exc)
+                continue
+            country = _country_from_mmdb_record(record)
+            if country is None:
+                continue
             for cfg in targets:
                 cfg.country = country
     finally:

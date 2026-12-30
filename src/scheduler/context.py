@@ -25,6 +25,12 @@ class PipelineContext:
     output_stats: dict[str, Any] = field(default_factory=dict)
     #: Fetch outcome per run: totals plus the error of every failed source.
     source_stats: dict[str, Any] = field(default_factory=dict)
+    #: Certificate-verification / transport policy outcome of this run
+    #: (see :func:`src.parsers.base.tls_policy_report`). Recorded by the write
+    #: stage over the pool it publishes and copied into the run summary, so
+    #: "how many configs were withheld or published with a verification
+    #: bypass" is a number an operator can read, not a log line to grep.
+    tls_policy: dict[str, Any] = field(default_factory=dict)
     health_history: dict[str, Any] | None = None
     proxy_health_history: Any = None
     proxy_health_file: str | None = None

@@ -1,24 +1,8 @@
-# Auto-update VPN configs pipeline.
-# Runs on schedule (every hour) and on manual dispatch.
-# Push-triggered end-to-end validation is handled by ci.yml.
 name: Update Configs
 
 on:
   schedule:
-    # Full discovery run every 3 hours (at minute 11; minute-0 crons hit
-    # GitHub Actions' congestion window and regularly start 15-30+ min late).
-    # The cadence matches the measured ~2-3h runtime: GitHub keeps at most
-    # one PENDING run per concurrency group and supersedes older ones, so a
-    # cron faster than the job's own duration silently skipped starts —
-    # and starved the minute-41 fast-track below, which could almost never
-    # find the queue empty.
     - cron: "11 */3 * * *"
-    # Fast-track revalidation of the already published set: re-probes only
-    # the current subscription and republishes the survivors in minutes.
-    # A pending run exists only after its own trigger fired, so with the
-    # full run moved to every 3h there is no permanently-pending full run
-    # ahead of this one: the fast-track starts immediately (or right after
-    # the in-flight full run finishes) instead of being superseded forever.
     - cron: "41 * * * *"
   workflow_dispatch:
     inputs:
@@ -36,73 +20,165 @@ on:
           - full
           - fast
 
-# Queue runs on the publish branch instead of cancelling them: publishing
-# walks the output files one Contents API commit at a time, so a cancelled
-# run can leave the repo with a half-updated set of subscriptions. Grouping
-# by ref let a feature-ref dispatch race the scheduled main run on the same
-# PUBLISH_BRANCH, so group by the branch we actually commit to. The env
-# context is NOT available at workflow level — it used to evaluate to the
-# literal "update-configs-" for every run — hence the same payload-safe
-# `|| 'main'` fallback PUBLISH_BRANCH itself uses (scheduled events carry
-# no repository.default_branch).
+permissions:
+  contents: read
+
 concurrency:
   group: update-configs-${{ github.event.repository.default_branch || 'main' }}
   cancel-in-progress: false
 
-permissions:
-  contents: write # needed to push the updated subscription back to the repo
-
 env:
-  XRAY_VERSION: "v26.3.27" # pin explicitly; update .github/xray.sha256 when bumping
-  SINGBOX_VERSION: "v1.13.19" # pin explicitly; update .github/singbox.sha256 when bumping
-  # One source of truth for "which branch does this run touch": the pipeline
-  # commits the output files there (GITHUB_BRANCH) and the Telegram links must
-  # point at the very same branch. Publishing has no ref of its own -- the runner
-  # falls back to `main` when GITHUB_BRANCH is unset -- so a workflow_dispatch
-  # from a feature ref used to update the default branch while advertising raw
-  # links to the dispatch ref, where nothing was published. The `|| 'main'`
-  # mirrors that fallback, so an empty payload field cannot split the two again.
+  XRAY_VERSION: "v26.3.27"
+  SINGBOX_VERSION: "v1.13.19"
   PUBLISH_BRANCH: ${{ github.event.repository.default_branch || 'main' }}
-  # Keep in sync with validator.geoip_mmdb_sha256 in config/settings.yaml: the
-  # pipeline verifies the downloaded file against that pin, so a mismatched
-  # cache key just means a fresh download, never a bad file.
-  MMDB_SHA256: "ba9a33b56e4c3b61a8df00757e925aac7c59afe757534cf0a32d2f9c6399c9e3"
+  MMDB_SHA256: "7ca6753b093a69441a5e9185f498ee1e767c24ef6c0915494d1f68090cca032d"
 
 jobs:
-  update-configs:
+  validate:
+    name: Validate and test
     runs-on: ubuntu-latest
-    # Candidate limits are 0 (= check everything) and the Xray stage probes
-    # through the SOCKS pool: a full run is bounded by xray_max_alive early
-    # stops, not by the 45-minute default. One observed worst case: ~3h —
-    # leave ~30 min of headroom above it so a slow run fails on its own
-    # merits instead of a runner timeout with no artifacts.
-    timeout-minutes: 210
+    timeout-minutes: 45
+    permissions:
+      contents: read
     steps:
+      - name: Reject untrusted dispatch ref
+        if: github.event_name == 'workflow_dispatch'
+        env:
+          DEFAULT_BRANCH: ${{ github.event.repository.default_branch || 'main' }}
+          CURRENT_REF: ${{ github.ref }}
+          WORKFLOW_REF: ${{ github.workflow_ref }}
+        run: |
+          set -euo pipefail
+          expected_ref="refs/heads/${DEFAULT_BRANCH}"
+          workflow_ref="${WORKFLOW_REF##*@}"
+          if [ "${CURRENT_REF}" != "${expected_ref}" ] || [ "${workflow_ref}" != "${expected_ref}" ]; then
+            echo "::error::workflow_dispatch must run from the trusted default branch (${expected_ref})"
+            exit 1
+          fi
+
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          fetch-depth: 0 # needed for possible rollback tags
+          fetch-depth: 1
+          persist-credentials: false
 
       - name: Setup Python
         uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97 # v7.0.0
         with:
           python-version: "3.12"
-          cache: "pip"
+          cache: ${{ inputs.skip_publish != true && 'pip' || '' }}
           cache-dependency-path: requirements-dev.lock
 
       - name: Install dependencies
         run: |
-          python -m pip install --upgrade pip
-          # -e . verifies pyproject constraints; the lock file pins the
-          # RESOLVED versions so a new ruff minor or a fresh advisory cannot
-          # silently change what an hourly run executes.
-          pip install -r requirements-dev.lock
-          pip install -e . --no-deps
+          python -m pip install --upgrade "pip>=26.2"
+          python -m pip install --require-hashes -r requirements-dev.lock
+          python -m pip install --no-deps -e .
 
-      # Binaries and the GeoIP database are pinned by version/checksum, so a
-      # cache hit is equivalent to a fresh download and saves ~2 downloads
-      # (and the mmdb's ~50MB) every hour. A miss falls through to the
-      # checksum-verified install below.
+      - name: Run tests
+        run: python -m pytest -q -p no:cacheprovider
+
+      - name: Build validated wheel
+        run: |
+          mkdir -p validated-wheel
+          cp requirements-dev.lock validated-wheel/requirements-dev.lock
+          python -m build --wheel --no-isolation --outdir validated-wheel .
+
+      - name: Upload validated wheel
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: validated-wheel-${{ github.run_id }}
+          path: validated-wheel/
+          if-no-files-found: error
+          retention-days: 1
+
+  publish:
+    name: Publish validated result
+    needs: validate
+    runs-on: ubuntu-latest
+    timeout-minutes: 210
+    permissions:
+      contents: write
+    steps:
+      - name: Reject untrusted publish ref
+        env:
+          DEFAULT_BRANCH: ${{ github.event.repository.default_branch || 'main' }}
+          CURRENT_REF: ${{ github.ref }}
+          WORKFLOW_REF: ${{ github.workflow_ref }}
+        run: |
+          set -euo pipefail
+          expected_ref="refs/heads/${DEFAULT_BRANCH}"
+          workflow_ref="${WORKFLOW_REF##*@}"
+          if [ "${CURRENT_REF}" != "${expected_ref}" ] || [ "${workflow_ref}" != "${expected_ref}" ]; then
+            echo "::error::publishing is restricted to the trusted default branch (${expected_ref})"
+            exit 1
+          fi
+
+      - name: Checkout trusted default branch
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          # Pin the SAME commit the validate job built and tested. Tracking the
+          # branch tip here re-resolved it at job start, so a push landing
+          # during the ~45-minute validate window made the publish job run the
+          # old wheel against the NEW config/settings and sources — a mixed
+          # build. The guard above checks the event ref, not the checked-out
+          # SHA, so it did not close this gap.
+          ref: ${{ github.sha }}
+          fetch-depth: 1
+          persist-credentials: false
+
+      - name: Verify the checkout matches the validated commit
+        run: |
+          set -euo pipefail
+          if [ "$(git rev-parse HEAD)" != "${GITHUB_SHA}" ]; then
+            echo "::error::checked out $(git rev-parse HEAD), expected ${GITHUB_SHA}"
+            exit 1
+          fi
+
+      - name: Download validated wheel
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: validated-wheel-${{ github.run_id }}
+          path: validated-wheel
+
+      - name: Setup Python
+        uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97 # v7.0.0
+        with:
+          python-version: "3.12"
+          cache: ${{ inputs.skip_publish != true && 'pip' || '' }}
+          cache-dependency-path: requirements-dev.lock
+
+      - name: Install runtime and validated wheel
+        env:
+          WORKSPACE: ${{ github.workspace }}
+        run: |
+          set -euo pipefail
+          python -m pip install --upgrade "pip>=26.2"
+          python - "$WORKSPACE/validated-wheel" "$RUNNER_TEMP" <<'PY'
+          import hashlib
+          import re
+          import sys
+          from pathlib import Path
+
+          artifact = Path(sys.argv[1]).resolve()
+          temp = Path(sys.argv[2]).resolve()
+          lock = (artifact / "requirements-dev.lock").read_text(encoding="utf-8")
+          (temp / "runtime-constraints.lock").write_text(
+              re.sub(r"\[[^]]+\]", "", lock), encoding="utf-8"
+          )
+          wheels = sorted(artifact.glob("*.whl"))
+          if len(wheels) != 1:
+              raise SystemExit(f"expected one validated wheel, found {len(wheels)}")
+          wheel = wheels[0]
+          digest = hashlib.sha256(wheel.read_bytes()).hexdigest()
+          (temp / "wheel-requirement.txt").write_text(
+              f"{wheel.as_posix()} --hash=sha256:{digest}\n", encoding="utf-8"
+          )
+          PY
+          python -m pip install --require-hashes \
+            --constraint "$RUNNER_TEMP/runtime-constraints.lock" \
+            --requirement "$RUNNER_TEMP/wheel-requirement.txt"
+
       - name: Restore Xray binary cache
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         continue-on-error: true
@@ -124,69 +200,73 @@ jobs:
           path: data
           key: geoip-mmdb-${{ env.MMDB_SHA256 }}
 
-      # No lint/typecheck/bandit/pip-audit gate here: this workflow publishes
-      # on a schedule against a commit that ci.yml already validated. Dev
-      # tooling is pinned with open lower bounds, so a new ruff minor or a
-      # fresh advisory in any transitive dep would silently stop publishing
-      # unchanged, working code. The xray/sing-box checksum pins below are
-      # the real supply-chain gate for this job.
-
       - name: Install Xray core
         env:
           WORKSPACE: ${{ github.workspace }}
         run: |
           set -euo pipefail
-          if [ -x bin/xray/xray ]; then
-            echo "Xray ${XRAY_VERSION} restored from cache — skipping download"
+          asset="Xray-linux-64.zip"
+          archive="bin/xray/${asset}"
+          checksum=".github/xray.sha256"
+          if [ ! -f "$checksum" ]; then
+            echo "::error::No checksum file .github/xray.sha256; refusing to install Xray."
+            exit 1
+          fi
+          if [ -f "$archive" ] && [ -x bin/xray/xray ]; then
+            echo "Verifying cached Xray archive..."
+            sed "s|${asset}|${archive}|" "$checksum" > /tmp/xray.sha256
+            sha256sum -c /tmp/xray.sha256
+            rm -f bin/xray/xray
+            unzip -q -o "$archive" -d bin/xray
+            chmod +x bin/xray/xray
+            test -x bin/xray/xray
             echo "${WORKSPACE}/bin/xray" >> "$GITHUB_PATH"
             bin/xray/xray version
             exit 0
           fi
-          asset="Xray-linux-64.zip"
-          url="https://github.com/XTLS/Xray-core/releases/download/${XRAY_VERSION}/${asset}"
-          curl -fsSL --retry 3 --retry-delay 2 --connect-timeout 15 --max-time 300 -o "/tmp/${asset}" "$url"
-          if [ ! -f .github/xray.sha256 ]; then
-            echo "::error::No checksum file .github/xray.sha256; refusing to install an unverified Xray binary. Update .github/xray.sha256 when bumping XRAY_VERSION."
-            exit 1
-          fi
-          echo "Verifying Xray checksum..."
-          sed "s|${asset}|/tmp/${asset}|" .github/xray.sha256 > /tmp/xray.sha256
-          sha256sum -c /tmp/xray.sha256
           mkdir -p bin/xray
-          unzip -q "/tmp/${asset}" -d bin/xray
+          url="https://github.com/XTLS/Xray-core/releases/download/${XRAY_VERSION}/${asset}"
+          curl -fsSL --retry 3 --retry-delay 2 --connect-timeout 15 --max-time 300 -o "$archive" "$url"
+          echo "Verifying Xray checksum..."
+          sed "s|${asset}|${archive}|" "$checksum" > /tmp/xray.sha256
+          sha256sum -c /tmp/xray.sha256
+          unzip -q "$archive" -d bin/xray
           chmod +x bin/xray/xray
+          test -x bin/xray/xray
           echo "${WORKSPACE}/bin/xray" >> "$GITHUB_PATH"
           bin/xray/xray version
 
-      # QUIC protocols (hysteria2/tuic) get their L3 probe from sing-box;
-      # Xray-core cannot dial them. Checksum-pinned like the Xray binary —
-      # update .github/singbox.sha256 when bumping SINGBOX_VERSION.
       - name: Install sing-box
         run: |
           set -euo pipefail
-          if [ -x bin/singbox/sing-box ]; then
-            echo "sing-box ${SINGBOX_VERSION} restored from cache — skipping download"
+          asset="sing-box-${SINGBOX_VERSION#v}-linux-amd64.tar.gz"
+          archive="bin/singbox/${asset}"
+          checksum=".github/singbox.sha256"
+          if [ ! -f "$checksum" ]; then
+            echo "::error::No checksum file .github/singbox.sha256; refusing to install sing-box."
+            exit 1
+          fi
+          if [ -f "$archive" ] && [ -x bin/singbox/sing-box ]; then
+            echo "Verifying cached sing-box archive..."
+            sed "s|${asset}|${archive}|" "$checksum" > /tmp/singbox.sha256
+            sha256sum -c /tmp/singbox.sha256
+            rm -f bin/singbox/sing-box
+            tar -xzf "$archive" -C bin/singbox --strip-components=1
+            chmod +x bin/singbox/sing-box
+            test -x bin/singbox/sing-box
             bin/singbox/sing-box version
             exit 0
           fi
-          # Release tag carries the "v", the asset file name does not.
-          asset="sing-box-${SINGBOX_VERSION#v}-linux-amd64.tar.gz"
-          url="https://github.com/SagerNet/sing-box/releases/download/${SINGBOX_VERSION}/${asset}"
-          curl -fsSL --retry 3 --retry-delay 2 --connect-timeout 15 --max-time 300 -o "/tmp/${asset}" "$url"
-          if [ ! -f .github/singbox.sha256 ]; then
-            echo "::error::No checksum file .github/singbox.sha256; refusing to install an unverified sing-box binary."
-            exit 1
-          fi
-          echo "Verifying sing-box checksum..."
-          sed "s|${asset}|/tmp/${asset}|" .github/singbox.sha256 > /tmp/singbox.sha256
-          sha256sum -c /tmp/singbox.sha256
           mkdir -p bin/singbox
-          tar -xzf "/tmp/${asset}" -C bin/singbox --strip-components=1
+          url="https://github.com/SagerNet/sing-box/releases/download/${SINGBOX_VERSION}/${asset}"
+          curl -fsSL --retry 3 --retry-delay 2 --connect-timeout 15 --max-time 300 -o "$archive" "$url"
+          echo "Verifying sing-box checksum..."
+          sed "s|${asset}|${archive}|" "$checksum" > /tmp/singbox.sha256
+          sha256sum -c /tmp/singbox.sha256
+          tar -xzf "$archive" -C bin/singbox --strip-components=1
           chmod +x bin/singbox/sing-box
+          test -x bin/singbox/sing-box
           bin/singbox/sing-box version
-
-      - name: Run tests
-        run: python -m pytest -q -p no:cacheprovider
 
       - name: Restore facts cache
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
@@ -206,11 +286,6 @@ jobs:
           restore-keys: |
             health-history
 
-      # Proxy health is the only state that survives *nothing* otherwise: the
-      # file is deliberately not published (it holds the free SOCKS5 pool with
-      # credentials), so without this cache every run starts with an empty
-      # history and ban_after_consecutive_failures can never be reached -- dead
-      # proxies get retried forever. The Actions cache is private to the repo.
       - name: Restore proxy-health cache
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         continue-on-error: true
@@ -220,116 +295,127 @@ jobs:
           restore-keys: |
             proxy-health
 
+      - name: Run pipeline without publishing
+        id: pipeline_skip
+        if: inputs.skip_publish == true
+        env:
+          GITHUB_OWNER: ${{ github.repository_owner }}
+          GITHUB_BRANCH: ${{ env.PUBLISH_BRANCH }}
+          XRAY_EXECUTABLE: ${{ github.workspace }}/bin/xray/xray
+          XRAY_LOCATION_ASSET: ${{ github.workspace }}/bin/xray
+          SINGBOX_EXECUTABLE: ${{ github.workspace }}/bin/singbox/sing-box
+          VPNPARSER_PROJECT_ROOT: ${{ github.workspace }}
+          INPUT_MODE: ${{ inputs.mode }}
+          EVENT_SCHEDULE: ${{ github.event.schedule }}
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/vpnparser-run"
+          set +e
+          mode="${INPUT_MODE:-}"
+          if [ -z "${mode}" ]; then
+            case "${EVENT_SCHEDULE:-}" in
+              "41 "*) mode="fast" ;;
+              *) mode="full" ;;
+            esac
+          fi
+          echo "mode=${mode}" >> "$GITHUB_STEP_SUMMARY"
+          if [ "${mode}" = "fast" ]; then
+            (cd "$RUNNER_TEMP/vpnparser-run" && python -m src.main --revalidate-published --settings "$GITHUB_WORKSPACE/config/settings.yaml" --sources "$GITHUB_WORKSPACE/config/sources.json" --output output/subscription.txt); code=$?
+          else
+            (cd "$RUNNER_TEMP/vpnparser-run" && python -m src.main --run --settings "$GITHUB_WORKSPACE/config/settings.yaml" --sources "$GITHUB_WORKSPACE/config/sources.json" --output output/subscription.txt); code=$?
+          fi
+          set -e
+          echo "exit_code=${code}" >> "$GITHUB_OUTPUT"
+          echo "published=false" >> "$GITHUB_OUTPUT"
+          if [ "${code}" -ne 0 ] && [ "${code}" -ne 3 ]; then
+            exit "${code}"
+          fi
+
       - name: Run pipeline
-        id: pipeline
-        # ONE env block: the step used to carry a second env after `run:`,
-        # a duplicate YAML key — strict parsers reject the workflow outright
-        # and last-wins parsers silently dropped INPUT_MODE/INPUT_SKIP_PUBLISH/
-        # EVENT_SCHEDULE, breaking fast-track detection and skip_publish.
+        id: pipeline_publish
+        if: inputs.skip_publish != true
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           GITHUB_OWNER: ${{ github.repository_owner }}
-          # No GITHUB_REPO here on purpose: the scheduled payload has no
-          # github.event.repository, so this used to be empty on the main
-          # trigger and every scheduled publish exited 3. The pipeline
-          # resolves the slug from the always-exported GITHUB_REPOSITORY
-          # (src.scheduler.runner._publish_owner_repo) instead.
           GITHUB_BRANCH: ${{ env.PUBLISH_BRANCH }}
           LLM_API_KEY: ${{ secrets.LLM_API_KEY }}
           VALIDATOR_PROXY: ${{ secrets.VALIDATOR_PROXY }}
           XRAY_EXECUTABLE: ${{ github.workspace }}/bin/xray/xray
           XRAY_LOCATION_ASSET: ${{ github.workspace }}/bin/xray
           SINGBOX_EXECUTABLE: ${{ github.workspace }}/bin/singbox/sing-box
+          VPNPARSER_PROJECT_ROOT: ${{ github.workspace }}
           INPUT_MODE: ${{ inputs.mode }}
-          INPUT_SKIP_PUBLISH: ${{ inputs.skip_publish }}
           EVENT_SCHEDULE: ${{ github.event.schedule }}
         run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/vpnparser-run"
           set +e
-          # Fast-track mode re-probes the published set (minutes) instead of a
-          # full ~2h discovery run. Scheduled via the minute-41 cron or by
-          # choosing mode=fast on workflow_dispatch. Schedule events cannot
-          # carry workflow_dispatch inputs, so the mode is derived from which
-          # cron fired (EVENT_SCHEDULE holds the cron expression);
-          # without this, the minute-41 run silently executed FULL mode.
-          # Inputs arrive via env — raw brace pairs are never written into
-          # bash here — so a future free-text input cannot inject shell.
-          mode="${INPUT_MODE}"
+          mode="${INPUT_MODE:-}"
           if [ -z "${mode}" ]; then
-            # The fast-track fires on cron "41 * * * *" (see the schedule
-            # block); keep the two in sync.
-            case "${EVENT_SCHEDULE}" in
+            case "${EVENT_SCHEDULE:-}" in
               "41 "*) mode="fast" ;;
               *) mode="full" ;;
             esac
           fi
           echo "mode=${mode}" >> "$GITHUB_STEP_SUMMARY"
-          # skip_publish only makes sense for the full run — a fast-track that
-          # publishes nothing has no reason to exist.
-          # The exit status is captured on the SAME line as the invocation:
-          # with `published=true` as the branch's last command, `code=$?`
-          # below always read 0 and every pipeline failure (exit 1 crash,
-          # exit 3 stale publish) reported green.
           if [ "${mode}" = "fast" ]; then
-            python -m src.main --revalidate-published --publish; code=$?
-            published=true
-          elif [ "${INPUT_SKIP_PUBLISH}" = "true" ]; then
-            python -m src.main --run; code=$?
-            published=false
+            (cd "$RUNNER_TEMP/vpnparser-run" && python -m src.main --revalidate-published --publish --settings "$GITHUB_WORKSPACE/config/settings.yaml" --sources "$GITHUB_WORKSPACE/config/sources.json" --output output/subscription.txt); code=$?
           else
-            python -m src.main --run --publish; code=$?
-            published=true
+            (cd "$RUNNER_TEMP/vpnparser-run" && python -m src.main --run --publish --settings "$GITHUB_WORKSPACE/config/settings.yaml" --sources "$GITHUB_WORKSPACE/config/sources.json" --output output/subscription.txt); code=$?
           fi
           set -e
           echo "exit_code=${code}" >> "$GITHUB_OUTPUT"
-          # The notification announces "the subscription changed" and links to
-          # the files in the repo. A skip_publish run leaves the repo untouched,
-          # and run-summary.json carries no publish flag, so the notify step can
-          # only tell the two runs apart through this output. A fast-track
-          # whose pipeline republished metadata only (0 survivors) must NOT
-          # advertise "published" — the run summary records exactly what the
-          # last publish covered.
-          if [ "${published}" = "true" ] && [ -f output/run-summary.json ]; then
-            # "ok" is the only status under which subscription files actually
-            # enter the publish set; every other status ("no_sources",
-            # "validation_disabled", "publish_failed", ...) is metadata-only.
-            # The floor below min_publish_configs keeps status "ok" but drops
-            # subscription paths — compare against the floor, not just >0.
-            files_published=$(python3 -c "
-          import json, yaml
+          published=true
+          if [ -f output/run-summary.json ]; then
+            files_published=$(python -c "
+          import json
           summary = json.load(open('output/run-summary.json', encoding='utf-8-sig'))
           status = summary.get('status')
-          outputs = summary.get('outputs') or {}
-          try:
-              combined = int((outputs.get('combined') or {}).get('count') or 0)
-          except (TypeError, ValueError):
-              combined = 0
-          try:
-              floor = int((yaml.safe_load(open('config/settings.yaml', encoding='utf-8-sig')).get('publisher') or {}).get('min_publish_configs', 10))
-          except (TypeError, ValueError):
-              floor = 10
-          if floor < 0:
-              floor = 10
-          print(1 if status == 'ok' and combined >= floor else 0)
+          state = (summary.get('publish') or {}).get('state')
+          print(1 if status == 'ok' and state == 'published' else 0)
           ")
             if [ "${files_published}" != "1" ]; then
-              status_now=$(python3 -c "import json; print(json.load(open('output/run-summary.json', encoding='utf-8-sig')).get('status','status-missing'))")
+              status_now=$(python -c "import json; print(json.load(open('output/run-summary.json', encoding='utf-8-sig')).get('status','status-missing'))")
               published=false
               echo "::warning::pipeline reported no publishable run (status=${status_now}); suppressing the published flag"
             fi
           fi
           echo "published=${published}" >> "$GITHUB_OUTPUT"
-          # Exit 3 (src.main EXIT_PUBLISH_FAILED) means the pipeline ran fine but
-          # publishing to the repo failed. Keep going so the local output still
-          # gets verified, then fail in "Fail on stale publish" *before* the
-          # Telegram step: run-summary.json carries no publish flag, so a
-          # notification sent after a failed publish would advertise counts that
-          # only exist locally while subscribers still get the stale file.
           if [ "${code}" -ne 0 ] && [ "${code}" -ne 3 ]; then
             exit "${code}"
           fi
 
+      - name: Select pipeline outcome
+        id: pipeline
+        if: always()
+        env:
+          SKIP_EXIT_CODE: ${{ steps.pipeline_skip.outputs.exit_code }}
+          SKIP_PUBLISHED: ${{ steps.pipeline_skip.outputs.published }}
+          PUBLISH_EXIT_CODE: ${{ steps.pipeline_publish.outputs.exit_code }}
+          PUBLISH_PUBLISHED: ${{ steps.pipeline_publish.outputs.published }}
+        run: |
+          set -euo pipefail
+          if [ -n "${PUBLISH_EXIT_CODE:-}" ]; then
+            exit_code="${PUBLISH_EXIT_CODE}"
+            published="${PUBLISH_PUBLISHED:-false}"
+          elif [ -n "${SKIP_EXIT_CODE:-}" ]; then
+            exit_code="${SKIP_EXIT_CODE}"
+            published="${SKIP_PUBLISHED:-false}"
+          else
+            echo "::error::neither conditional pipeline step produced an exit code"
+            exit 1
+          fi
+          echo "exit_code=${exit_code}" >> "$GITHUB_OUTPUT"
+          echo "published=${published}" >> "$GITHUB_OUTPUT"
+
       - name: Verify output
         id: verify
+        # Publishing runs only: a dry run (`skip_publish`) writes the same
+        # local files but never touches the repository, so a short count there
+        # is not a stale-publish symptom — reporting it through
+        # "Fail on stale publish" as one was a mislabel, and the step could
+        # only ever fail for a run that did publish.
+        if: inputs.skip_publish != true
         run: |
           set -euo pipefail
           test -f output/subscription.txt || { echo "ERROR: output/subscription.txt not created!"; exit 1; }
@@ -337,26 +423,23 @@ jobs:
           test -f output/subscription-blacklist.txt || { echo "ERROR: output/subscription-blacklist.txt not created!"; exit 1; }
           test -f output/subscription-whitelist.txt || { echo "ERROR: output/subscription-whitelist.txt not created!"; exit 1; }
           test -f output/run-summary.json || { echo "ERROR: output/run-summary.json not created!"; exit 1; }
-          CONFIGS=$(python3 -c "
-          import base64, json
-          data = open('output/subscription.txt').read().strip()
+          CONFIGS=$(python -c "
+          import base64, binascii
+          from pathlib import Path
+          from src.aggregator.output import is_watermark_vmess
+          data = ''.join(Path('output/subscription.txt').read_text(encoding='utf-8').split())
           try:
-              decoded = base64.b64decode(data, validate=True).decode()
-              lines = [l for l in decoded.strip().split('\n') if '://' in l]
-              # Watermark is structural (0.0.0.0), not positional: drop it
-              # wherever it sits instead of blindly dropping line 0.
-              from src.aggregator.output import is_watermark_vmess
-              lines = [l for l in lines if not is_watermark_vmess(l.strip())]
-              print(len(lines))
-          except Exception:
+              decoded = base64.b64decode(data, validate=True).decode('utf-8')
+              print(sum(1 for line in decoded.splitlines()
+                        if '://' in line and not is_watermark_vmess(line.strip())))
+          except (binascii.Error, UnicodeError, ValueError):
               print(0)
           ")
           echo "configs_count=$CONFIGS" >> "$GITHUB_ENV"
           echo "Output: $CONFIGS configs"
-          STATUS=$(python3 -c "import json; print(json.load(open('output/run-summary.json', encoding='utf-8-sig')).get('status',''))")
-          echo "run_status=$STATUS" >> "$GITHUB_ENV"
+          STATUS=$(python -c "import json; print(json.load(open('output/run-summary.json', encoding='utf-8-sig')).get('status',''))")
           echo "Run status: $STATUS"
-          MIN_PUBLISH=$(python3 -c "
+          MIN_PUBLISH=$(python -c "
           import yaml
           try:
               floor = int((yaml.safe_load(open('config/settings.yaml', encoding='utf-8-sig')).get('publisher') or {}).get('min_publish_configs', 10))
@@ -366,28 +449,73 @@ jobs:
               floor = 10
           print(floor)
           ")
+          if [ "$CONFIGS" -le 0 ]; then
+            # Unconditional: an empty run publishes no subscription artifact at
+            # all (the pipeline withholds every empty/watermark-only file
+            # whatever min_publish_configs says), so subscribers keep the
+            # previous one. That is exactly the stale-publish symptom this step
+            # exists to catch, and with min_publish_configs: 0 the count floor
+            # below cannot express it.
+            echo "::error::The local combined subscription has 0 publishable configs. Check the run summary for the publish outcome."
+            exit 1
+          fi
           if [ "$CONFIGS" -lt "$MIN_PUBLISH" ]; then
-            echo "::error::Pipeline produced critically low output ($CONFIGS < $MIN_PUBLISH configs). Aborting publish."
+            echo "::error::Local output is below the publish floor ($CONFIGS < $MIN_PUBLISH configs)."
             exit 1
           fi
 
-      - name: Fail on stale publish
-        if: steps.pipeline.outputs.exit_code == '3'
+      - name: Verify GitHub output
+        id: verify_github
+        if: >-
+          !cancelled()
+          && inputs.skip_publish != true
+          && steps.pipeline.outputs.exit_code == '0'
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GITHUB_OWNER: ${{ github.repository_owner }}
+          GITHUB_BRANCH: ${{ env.PUBLISH_BRANCH }}
+        run: python -m src.publisher.verify --settings config/settings.yaml --summary output/run-summary.json
+
+      - name: Fail on publish or verification error
+        if: >-
+          always()
+          && (steps.pipeline.outputs.exit_code == '3'
+              || steps.verify.outcome == 'failure'
+              || steps.verify_github.outcome == 'failure')
         run: |
-          echo "::error::Pipeline succeeded but publishing failed -- the subscription in the repo is stale. See docs/OPERATIONS.md"
+          echo "::error::Pipeline, publish, or post-publish verification failed. See docs/OPERATIONS.md"
           exit 1
 
       - name: Telegram notify
-        if: env.configs_count != '' && steps.pipeline.outputs.published == 'true'
-        run: python -m src.notify.telegram --configs "$configs_count" --file output/subscription.txt --status-file output/run-summary.json
+        # In publishing mode, notify on completion even with no changed
+        # subscriptions or after exit 3. Keep the recorded publish outcome
+        # and report any independent GitHub verification failure separately.
+        if: >-
+          always()
+          && inputs.skip_publish != true
+          && (steps.pipeline.outputs.exit_code == '0' || steps.pipeline.outputs.exit_code == '3')
+          && hashFiles('output/run-summary.json') != ''
+        run: |
+          set -euo pipefail
+          verification_args=()
+          if [ "$GITHUB_VERIFICATION_OUTCOME" = failure ]; then
+            verification_args+=(--github-verification-failed)
+          fi
+          python -m src.notify.telegram \
+            --configs "${configs_count:-0}" \
+            --file output/subscription.txt \
+            --status-file output/run-summary.json \
+            --settings config/settings.yaml \
+            "${verification_args[@]}"
         env:
+          GITHUB_VERIFICATION_OUTCOME: ${{ steps.verify_github.outcome }}
           TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
           TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
           GITHUB_OWNER: ${{ github.repository_owner }}
           GITHUB_BRANCH: ${{ env.PUBLISH_BRANCH }}
 
       - name: Save facts cache
-        if: always() && hashFiles('facts_history.json') != ''
+        if: always() && inputs.skip_publish != true && hashFiles('facts_history.json') != ''
         uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         continue-on-error: true
         with:
@@ -395,7 +523,7 @@ jobs:
           key: facts-history-${{ github.run_id }}
 
       - name: Save health-history cache
-        if: always() && hashFiles('output/health-history.json') != ''
+        if: always() && inputs.skip_publish != true && hashFiles('output/health-history.json') != ''
         uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         continue-on-error: true
         with:
@@ -403,7 +531,7 @@ jobs:
           key: health-history-${{ github.run_id }}
 
       - name: Save proxy-health cache
-        if: always() && hashFiles('output/proxy-health-history.json') != ''
+        if: always() && inputs.skip_publish != true && hashFiles('output/proxy-health-history.json') != ''
         uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         continue-on-error: true
         with:
@@ -411,7 +539,7 @@ jobs:
           key: proxy-health-${{ github.run_id }}
 
       - name: Save Xray binary cache
-        if: always() && hashFiles('bin/xray/xray') != ''
+        if: always() && inputs.skip_publish != true && hashFiles('bin/xray/Xray-linux-64.zip') != ''
         uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         continue-on-error: true
         with:
@@ -419,7 +547,7 @@ jobs:
           key: xray-${{ env.XRAY_VERSION }}
 
       - name: Save sing-box binary cache
-        if: always() && hashFiles('bin/singbox/sing-box') != ''
+        if: always() && inputs.skip_publish != true && hashFiles('bin/singbox/*.tar.gz') != ''
         uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         continue-on-error: true
         with:
@@ -427,17 +555,13 @@ jobs:
           key: singbox-${{ env.SINGBOX_VERSION }}
 
       - name: Save GeoIP database cache
-        if: always() && hashFiles('data/*.mmdb') != ''
+        if: always() && inputs.skip_publish != true && hashFiles('data/*.mmdb') != ''
         uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         continue-on-error: true
         with:
           path: data
           key: geoip-mmdb-${{ env.MMDB_SHA256 }}
 
-      # Post-mortem material for a failed run: the summary (degraded reasons,
-      # per-source stats), the health history behind them and the trend file.
-      # proxy-health-history.json is deliberately excluded — it holds the
-      # SOCKS pool and must stay out of anything beyond the private cache.
       - name: Upload failure artifacts
         if: failure()
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
@@ -447,11 +571,10 @@ jobs:
             output/run-summary.json
             output/health-history.json
             output/stats-history.json
-            output/subscription-clash.yaml
           if-no-files-found: ignore
           retention-days: 7
 
       - name: Alert on failure
         if: failure()
         run: |
-          echo "::error::Pipeline or publish failed. Check logs and runbook docs/OPERATIONS.md"
+          echo "::error::Update failed. Check the failing step and docs/OPERATIONS.md"

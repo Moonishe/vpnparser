@@ -20,7 +20,11 @@ class SourceFetcher(PipelineStage):
         state: PipelineState,
         context: PipelineContext | None = None,
     ) -> PipelineState:
-        assert context is not None  # runner always supplies context
+        if context is None:
+            # runner always supplies context; fail loudly instead of
+            # AttributeError on a None settings path below.
+            message = "SourceFetcher.run requires a PipelineContext"
+            raise RuntimeError(message)
         manager = SourceManager(
             sources_file=context.sources_path,
             settings_file=context.settings_path or "config/settings.yaml",
@@ -61,12 +65,15 @@ class SourceFetcher(PipelineStage):
                 continue
             name = str(getattr(result, "source_name", None) or "<unnamed>")
             raw = str(error)
-            # Printable ASCII single-line only: source-influenced URLs and
-            # redirect targets cannot inject newlines or non-ASCII prose
-            # into the committed run-summary.json. Full detail stays in logs.
-            lines = raw.splitlines()
-            first = lines[0] if lines else ""
-            safe = "".join(ch if 0x20 <= ord(ch) < 0x7F else "?" for ch in first)[:300]
+            # Printable ASCII only: source-influenced URLs and redirect
+            # targets cannot inject newlines or non-ASCII prose into the
+            # committed run-summary.json. Up to the first ~3 non-empty lines
+            # are joined with " | " so multi-line HTTP errors keep their
+            # status line without collapsing to a single fragment. Full
+            # detail stays in logs.
+            lines = [line for line in raw.splitlines() if line.strip()][:3]
+            joined = " | ".join(lines)
+            safe = "".join(ch if 0x20 <= ord(ch) < 0x7F else "?" for ch in joined)[:300]
             errors.append({"source": name, "error": safe})
             logger.warning("Source %r produced no configs: %s", name, error)
         logger.info(

@@ -2,6 +2,12 @@
 
 Server/connection is mocked (no real network, no TLS cert needed) so the
 behaviour of build_xray_config and _https_probe_response is exercised directly.
+
+Run it with ``--offline`` (what CI does): the proof deliberately provokes the
+SSRF guard's refusal, so that one warning is registered as expected — and the
+registration is two-way, so the run fails if the guard stops refusing. Anything
+else that warns, and any network call, fails the proof. See
+``tools/_harness.py``.
 """
 
 from __future__ import annotations
@@ -10,8 +16,13 @@ import asyncio
 import sys
 from pathlib import Path
 
-_REPO_ROOT = Path(__file__).resolve().parent.parent
-sys.path.insert(0, str(_REPO_ROOT))
+# Two bootstraps, both explicit: the harness lives next to this script and
+# `src` lives one level up. A test may load this module by path, where neither
+# directory is on sys.path yet.
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+
+from _harness import build_parser, start_session
 
 from src.parsers.base import Config
 from src.validators import xray_probe
@@ -99,8 +110,19 @@ async def build_summary() -> dict:
     }
 
     # 3) probe against mocked HTTPS server -> (status, body) tuple
+    # _https_probe_response resolves and validates the host BEFORE touching
+    # asyncio.open_connection, and `validated.example.com` is a reserved
+    # RFC 2606 name that never resolves — so mocking only the connection
+    # left the probe failing closed at the DNS step. Approve the host here
+    # too, otherwise this proof is not hermetic.
     real_open = asyncio.open_connection
+    real_addresses = xray_probe._validated_probe_addresses
+
+    async def _fake_addresses(host: str, timeout: float) -> list[str]:
+        return ["203.0.113.7"]
+
     asyncio.open_connection = _success_open  # type: ignore[assignment]
+    xray_probe._validated_probe_addresses = _fake_addresses  # type: ignore[assignment]
     try:
         status, body = await xray_probe._https_probe_response(
             probe_url="https://validated.example.com/generate_204",
@@ -109,6 +131,7 @@ async def build_summary() -> dict:
         )
     finally:
         asyncio.open_connection = real_open  # type: ignore[assignment]
+        xray_probe._validated_probe_addresses = real_addresses  # type: ignore[assignment]
 
     assert isinstance(status, int), f"status not int: {status!r}"
     assert isinstance(body, str), f"body not str: {body!r}"
@@ -136,11 +159,18 @@ async def build_summary() -> dict:
 
 
 def main() -> int:
+    args = build_parser(__doc__ or "").parse_args()
+    session = start_session(args, "chk_xray")
+    # Step 4 below is the fail-closed proof: the guard refusing a loopback
+    # probe is the expected outcome, so its warning is registered as such.
+    # Two-way: if the guard ever stopped warning, the proof fails instead of
+    # silently becoming quieter.
+    session.expect_warning("SSRF guard")
     try:
         summary = asyncio.run(build_summary())
     except AssertionError as exc:
         print("FAILURE:", exc)
-        return 1
+        return session.finish(False)
     print("=== xray_probe functional proof ===")
     print(f"serverName (validated SNI): {summary['serverName']}")
     print(
@@ -149,7 +179,7 @@ def main() -> int:
     )
     print(f"fail-closed on loopback  : {summary['fail_closed']}")
     print("VERDICT                  : PASS")
-    return 0
+    return session.finish(True)
 
 
 if __name__ == "__main__":

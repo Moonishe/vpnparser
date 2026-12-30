@@ -657,6 +657,38 @@ async def test_load_proxy_pool_with_history() -> None:
         assert "socks5://1.2.3.4:1080" in result
 
 
+@pytest.mark.asyncio
+async def test_load_proxy_pool_min_proxies_readds_rank_dropped() -> None:
+    """Validated proxies dropped by ranking re-enter when below min_proxies."""
+    history = ProxyHealthHistory(ban_after_consecutive_failures=3, ban_seconds=3600.0)
+    for _ in range(3):
+        history.record("socks5://1.2.3.4:1080", False)
+    # Ban it so rank() drops it after it "passes" validation.
+    history.record("socks5://1.2.3.4:1080", False, latency_ms=None)
+    validated = ["socks5://1.2.3.4:1080", "socks5://5.6.7.8:1080"]
+    with (
+        patch(
+            "src.validators.proxy_pool.fetch_proxy_candidates",
+            new_callable=AsyncMock,
+        ) as mock_fetch,
+        patch(
+            "src.validators.proxy_pool.validate_proxy_candidates",
+            new_callable=AsyncMock,
+        ) as mock_validate,
+    ):
+        mock_fetch.return_value = list(validated)
+        mock_validate.return_value = list(validated)
+        result = await load_proxy_pool(
+            sources=["https://example.com/list.txt"],
+            validate=True,
+            history=history,
+            min_proxies=2,
+            max_proxies=10,
+        )
+    assert "socks5://1.2.3.4:1080" in result
+    assert "socks5://5.6.7.8:1080" in result
+
+
 # ---------------------------------------------------------------------------
 # validate_proxy_candidates — cancellation edge cases
 # (coverage for lines 196, 227: done_event race + task cancellation)
@@ -908,12 +940,31 @@ async def test_pin_public_target_rebuilds_userinfo(monkeypatch) -> None:
     )
     assert pinned.host_header == "example.com"
     assert pinned.extensions == {"sni_hostname": "example.com"}
+    # The pool in the shared client is keyed on the rewritten origin (the
+    # address), so a hostname request has to be told not to reuse a connection:
+    # otherwise the next hostname on the same address rides this one's verified
+    # TLS session and its own certificate is never checked.
+    assert pinned.reuse_headers == {"Connection": "close"}
     assert pinned.logical_url == "https://user:secret@example.com/list.txt"
 
     # Username without password keeps the bare "user@" authority.
     token = await _pin_public_target("https://token@example.com/list.txt")
     assert token is not None
     assert token.connect_urls[0] == "https://token@203.0.113.1/list.txt"
+
+
+async def test_pin_public_target_keeps_the_pool_for_an_ip_literal_host(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """An IP host has no name to protect, so no close is added."""
+
+    async def _fake_resolve(_host: str) -> list[str]:
+        return ["203.0.113.1"]
+
+    monkeypatch.setattr(proxy_pool_module, "resolve_global_ips", _fake_resolve)
+    pinned = await _pin_public_target("https://203.0.113.1/list.txt")
+    assert pinned is not None
+    assert pinned.reuse_headers == {}
 
 
 # ---------------------------------------------------------------------------

@@ -8,9 +8,9 @@ file containing multiple proxy links, one per line::
 
 ``SubscriptionParser`` does **not** extend :class:`BaseParser` because it
 does not parse a single link into a :class:`Config`. Instead it decodes
-the blob (handling optional zlib/gzip compression) and returns a list of
-individual proxy link strings, which are then handled by the
-protocol-specific parsers (vmess/vless/trojan/ss).
+the blob (handling optional zlib/gzip compression and one nested base64
+layer) and returns a list of individual proxy link strings, which are then
+handled by the protocol-specific parsers (vmess/vless/trojan/ss).
 """
 
 from __future__ import annotations
@@ -45,6 +45,16 @@ _B64_NOISE_RE = re.compile(
 #: Bound decompressed output so a malicious/crafted blob cannot OOM the
 #: process. Subscription payloads are tiny; 32 MiB is far beyond any legit use.
 _MAX_DECOMPRESSED_BYTES = 32 * 1024 * 1024
+_DECOMPRESS_CHUNK_BYTES = 64 * 1024
+
+#: How many EXTRA base64 layers are unwrapped. Providers double-wrap: an HTTP
+#: body is base64, and its decoded content is ANOTHER base64 (optionally
+#: gzipped) subscription — decoding once yielded bytes that hold no links and
+#: the whole subscription was lost. One extra layer covers the wrapper forms
+#: seen in the wild; the bound keeps a crafted blob from nesting forever (each
+#: layer also shrinks, and a non-base64 layer is rejected outright by the
+#: strict decode).
+_MAX_EXTRA_B64_LAYERS = 1
 
 
 def _b64_to_bytes(data: str | None) -> bytes | None:
@@ -75,30 +85,41 @@ def _b64_to_bytes(data: str | None) -> bytes | None:
 
 
 def _stream_decompress(raw: bytes, wbits: int) -> bytes:
-    """Decompress with :class:`zlib.decompressobj`, capped at the safety limit.
-
-    Uses ``max_length`` streaming so a decompression bomb (tiny input, huge
-    expanded output) is stopped after ``_MAX_DECOMPRESSED_BYTES`` rather than
-    allocating the whole output up front and OOM-ing the process.
-    """
+    """Decompress with :class:`zlib.decompressobj`, capped at the safety limit."""
     out = bytearray()
     dec = zlib.decompressobj(wbits)
     data = raw
-    while True:
-        chunk = dec.decompress(data, 1 << 20)
-        out += chunk
-        if len(out) > _MAX_DECOMPRESSED_BYTES:
+    idle = 0
+    if not hasattr(dec, "eof"):
+        remaining = _MAX_DECOMPRESSED_BYTES
+        chunk = dec.decompress(data, min(_DECOMPRESS_CHUNK_BYTES, remaining + 1))
+        if len(chunk) > remaining:
             raise ValueError
+        out.extend(chunk)
+        tail = dec.flush(1)
+        if len(tail) > _MAX_DECOMPRESSED_BYTES - len(out):
+            raise ValueError
+        out.extend(tail)
+        return bytes(out)
+    while not dec.eof:
+        remaining = _MAX_DECOMPRESSED_BYTES - len(out)
+        if remaining < 0:
+            raise ValueError
+        previous = data
+        chunk = dec.decompress(
+            data,
+            min(_DECOMPRESS_CHUNK_BYTES, remaining + 1),
+        )
         data = dec.unconsumed_tail
-        if not data:
-            # Bound the flush too: unbounded flush() allocated past the cap
-            # before the length check ran (decompression bomb via tail).
-            remaining = _MAX_DECOMPRESSED_BYTES - len(out) + 1
-            tail = dec.flush(remaining)
-            out += tail
-            if len(out) > _MAX_DECOMPRESSED_BYTES:
+        if len(chunk) > remaining:
+            raise ValueError
+        out.extend(chunk)
+        if chunk or data != previous:
+            idle = 0
+        else:
+            idle += 1
+            if idle > 1:
                 raise ValueError
-            break
     return bytes(out)
 
 
@@ -122,18 +143,91 @@ def _links_from_bytes(raw: bytes) -> list[str]:
     """Decode (and, if needed, decompress) bytes, returning any proxy links."""
     best: list[str] = []
     for candidate in _decompress_candidates(raw):
-        # Replacement characters instead of a strict decode: one stray
-        # non-utf-8 byte (a latin-1 remark byte is enough) used to raise,
-        # the whole candidate was discarded, and a two-link subscription
-        # yielded zero links. find_all_links() below is the real gate —
-        # garbage that still "decodes" simply yields no links.
-        # Keep the candidate with the most links: a single false positive
-        # in raw must not shadow a hundred real links in gzip.
-        text = candidate.decode("utf-8", errors="replace")
+        # ``surrogateescape``, not ``replace``: one stray non-utf-8 byte (a
+        # latin-1 remark byte is enough) must not abort the candidate, but a
+        # byte in a CREDENTIAL must not become U+FFFD either — that is ordinary
+        # text, so the pipeline published a config whose password no client can
+        # ever send. The surrogate is the pipeline's proof that the source byte
+        # was undecodable, and publish_gate refuses such a config from both
+        # output twins (this is the same contract the HTTP reader keeps).
+        # find_all_links() below is still the real gate — garbage that decodes
+        # simply yields no links. Keep the candidate with the most links: a
+        # single false positive in raw must not shadow a hundred real links in
+        # gzip.
+        text = candidate.decode("utf-8", errors="surrogateescape")
         links = find_all_links(text)
         if len(links) > len(best):
             best = links
     return best
+
+
+def _dedup_links(links: list[str]) -> list[str]:
+    """Drop repeated links, keeping first-seen order.
+
+    A mixed body that carries both plain links and a blob holding the same
+    links would otherwise return every config twice, and the later dedup stages
+    exist to remove exactly this kind of duplication.
+    """
+    seen: dict[str, None] = {}
+    for link in links:
+        seen.setdefault(link, None)
+    return list(seen)
+
+
+#: A line that could belong to a base64 body: nothing but the alphabet (plus
+#: the URL-safe spellings and padding) once surrounding whitespace is gone.
+_B64_LINE_RE = re.compile(r"^[A-Za-z0-9+/=_-]+$")
+#: Shortest run worth decoding. Real subscriptions are far longer; the floor
+#: keeps a stray word such as ``abcd`` from being probed as base64.
+_MIN_B64_RUN_CHARS = 16
+
+
+def _base64_chunks(text: str) -> list[str]:
+    """Yield the base64-looking runs a plain-text wrapper left behind.
+
+    A subscription body is preceded by a comment line, wrapped in a markdown
+    fence or published next to a channel URL often enough that treating any
+    deviation from "the whole body is base64" as "no links" silently dropped
+    the entire source: the strict decode rejects the mixed text, the plain-text
+    fallback finds no proxy scheme, and the fetch stage reports zero configs
+    with no error. Grouping consecutive base64 lines recovers the blob while a
+    line that cannot be base64 (a link, a comment, a fence) ends the run and is
+    never decoded as part of it.
+    """
+    chunks: list[str] = []
+    run: list[str] = []
+    for line in text.splitlines():
+        stripped = line.strip()
+        if _B64_LINE_RE.match(stripped) and len(stripped) >= _MIN_B64_RUN_CHARS:
+            run.append(stripped)
+            continue
+        if run:
+            chunks.append("".join(run))
+            run = []
+    if run:
+        chunks.append("".join(run))
+    return chunks
+
+
+def _links_from_layers(text: str, depth: int) -> list[str]:
+    """Decode *text* as base64 and return any proxy links, unwrapping nesting.
+
+    Providers hand out a base64 body whose content is itself a base64 (and/or
+    gzip-wrapped) subscription. A single decode therefore produced bytes with no
+    links and the entire subscription was reported as empty, so one extra
+    layer is unwrapped — bounded by :data:`_MAX_EXTRA_B64_LAYERS` so a crafted
+    blob cannot nest indefinitely.
+    """
+    raw = _b64_to_bytes(text)
+    if not raw:
+        return []
+    links = _links_from_bytes(raw)
+    if links or depth >= _MAX_EXTRA_B64_LAYERS:
+        return links
+    # Nothing found in this layer: the payload may be one more base64 wrapper
+    # (the decoded text is pure base64, so find_all_links saw nothing). Use
+    # replacement decoding so a stray non-utf-8 byte cannot abort the probe.
+    return _links_from_layers(raw.decode("utf-8", errors="replace"), depth + 1)
 
 
 class SubscriptionParser:
@@ -145,21 +239,23 @@ class SubscriptionParser:
         Strategy:
 
         1. Strip an optional ``subscription:`` scheme prefix.
-        2. Base64-decode the input to raw bytes.
+        2. Base64-decode the input to raw bytes (twice, for a double-wrapped
+           body — see :func:`_links_from_layers`).
         3. Try the raw bytes and gzip/zlib/raw-deflate decompressions; the
            first candidate that decodes to text containing proxy links wins.
         4. If decoding yields nothing, treat the input as plain text
            containing proxy links directly.
 
         Args:
-            data: Raw subscription content — base64 (possibly compressed) or
-                   plain text holding one or more proxy links.
+            data: Raw subscription content — base64 (possibly compressed or
+                   double-wrapped) or plain text holding one or more proxy
+                   links.
 
         Returns:
             List of proxy link strings (``vmess://``, ``vless://``,
             ``trojan://``, ``ss://``). Empty list if none found.
         """
-        if not data or not data.strip():
+        if not isinstance(data, str) or not data.strip():
             return []
 
         text = data.strip()
@@ -171,13 +267,24 @@ class SubscriptionParser:
                 return []
 
         # 1. Base64 decode → try raw + each decompression for proxy links.
-        raw = _b64_to_bytes(text)
-        if raw:
-            links = _links_from_bytes(raw)
-            if links:
-                return links
+        links = _links_from_layers(text, 0)
+        if links:
+            return links
 
-        # 2. Fall back: input may already be plain text with proxy links.
+        # 2. Plain text holding at least one base64 blob: a comment line, a
+        #    markdown fence or a channel URL around the body used to make the
+        #    strict decode fail and take the whole subscription with it. Decode
+        #    each blob and keep whatever it yields.
+        decoded: list[str] = []
+        for chunk in _base64_chunks(text):
+            decoded.extend(_links_from_layers(chunk, 0))
+        if decoded:
+            # A mixed body's plain links matter too: dropping them because the
+            # blob decoded successfully would lose half the source. They come
+            # first because that is the order they appear in the body.
+            return _dedup_links(find_all_links(text) + decoded)
+
+        # 3. Fall back: input may already be plain text with proxy links.
         return find_all_links(text)
 
     def is_subscription(self, data: str | None) -> bool:
@@ -195,7 +302,7 @@ class SubscriptionParser:
             (or plain text holding multiple proxy links without a leading
             scheme).
         """
-        if not data or not data.strip():
+        if not isinstance(data, str) or not data.strip():
             return False
 
         text = data.strip()
@@ -211,10 +318,15 @@ class SubscriptionParser:
             if not text:
                 return False
 
-        # If base64-decoding (incl. decompression) reveals proxy links, treat
-        # as subscription.
-        raw = _b64_to_bytes(text)
-        if raw and _links_from_bytes(raw):
+        # If base64-decoding (incl. decompression and one nested base64 layer)
+        # reveals proxy links, treat as subscription.
+        if _links_from_layers(text, 0):
+            return True
+
+        # The body may be a base64 blob behind a comment line or a fence; the
+        # same recovery parse_subscription applies decides this too, so the
+        # detector never disagrees with the parser that would handle the input.
+        if any(_links_from_layers(chunk, 0) for chunk in _base64_chunks(text)):
             return True
 
         # Last resort: plain text with multiple proxy links and no

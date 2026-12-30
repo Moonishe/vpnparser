@@ -7,13 +7,40 @@ Many public VPN configs include country indicators in their display names:
 
 This module extracts a 2-letter ISO country code from the remark string
 **without any network calls** — instant for hundreds of thousands of configs.
+
+The detection rule is deliberately split by *input class*, because a remark
+and a hostname carry very different amounts of evidence:
+
+============  ==========================================================
+Input         Rule
+============  ==========================================================
+remark        free-form, written by the operator. A 2-letter code counts
+              when it is (a) not a common English word, or (b) a
+              word-like code followed by a structural delimiter
+              (``US-01``, ``[ID]``, ``server_US_01``). ``CONTACT US.``,
+              ``SERVER ID`` and ``5TH FLOOR`` are not stamps.
+hostname      written by whoever registered the domain. Three tiers, in
+              order: **prefix** (``de01.vpn.com``, ``nl-ams``, ``ru.``),
+              **ordinal** (``us-01`` — whole label) and **complete label**
+              (``example.de``, ``us.example.com``, ``s5.db-link.in``).
+              The code classes differ per tier — see :data:`_HOST_WORD_CODES`
+              and :data:`_HOST_ORDINAL_CODES`; the invariant is that a
+              digit-suffixed label (``id2``, ``it3``, ``at5``, ``es1``,
+              ``us1-node``) is NEVER a country on its own.
+============  ==========================================================
+
+A hostname match is also the *weak* kind of match: it is an inference about
+where a domain points, not a label the operator wrote. Callers that can
+confirm a country by other means (GeoIP) should use
+:func:`detect_country_ex` and only trust a ``remark_only`` match up front —
+see :func:`LinkParser._needs_geoip` in ``src/scheduler/stages/parse.py``.
 """
 
 from __future__ import annotations
 
 import logging
 import re
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, NamedTuple
 
 if TYPE_CHECKING:
     from src.parsers.base import Config
@@ -260,11 +287,16 @@ _CITY_TO_CODE: dict[str, str] = {
 }
 
 # --- single source of truth for supported country codes ---
-# _CODE_RE and _HOST_COUNTRY_RE are auto-generated from this tuple.
+# Every regex that lists country codes is auto-generated from this tuple: the
+# remark pair (_CODE_RE / _AMBIGUOUS_CODE_RE) and the hostname tiers
+# (_HOST_PREFIX_RE / _HOST_ORDINAL_RE / _HOST_LABEL_RE), plus the foreign-code
+# helper below.
 # _EMOJI_TO_CODE, _NAME_TO_CODE, _CITY_TO_CODE are independent hardcoded
 # dicts — their values should be a subset of _SUPPORTED_CODES (verified
 # at import time below).  Adding a new country means appending one line
-# here AND adding entries to the relevant dicts above.
+# here AND adding entries to the relevant dicts above. It joins
+# _HOST_PREFIX_CODES automatically; only a code that reads as an English word
+# has to be filed under _HOST_WORD_CODES or _HOST_ORDINAL_CODES by hand.
 _SUPPORTED_CODES: tuple[str, ...] = (
     "DE",
     "FI",
@@ -309,9 +341,37 @@ _SUPPORTED_CODES: tuple[str, ...] = (
 # These need a *structural delimiter* right after the code (hyphen, digit,
 # bracket, pipe, slash) — otherwise "CONTACT US", "SERVER ID", "SIGN IN",
 # "5TH FLOOR", "MY SERVER", "DO IT" are misread as countries.
+#
+# This is the REMARK class only. A hostname gets its own, per-tier classes
+# (_HOST_WORD_CODES / _HOST_ORDINAL_CODES / _HOST_PREFIX_CODES below): US is
+# ambiguous in prose but not in "us-01.example.com", and a word-like code
+# that needs a delimiter after it in a remark may still be a ccTLD label in a
+# hostname ("s5.db-link.in"). One list per input class, never one shared list.
 _AMBIGUOUS_CODES: frozenset[str] = frozenset(
     {"US", "IN", "ID", "AT", "BE", "IT", "MY", "TH", "ES"},
 )
+
+#: Separator appended AFTER the country stamp, for the codes above only.
+#: A stamp is written at the END of a remark (``#5777-US``), and an ambiguous
+#: code needs a structural delimiter right after it — which end-of-string is
+#: not. So the stamp of exactly those nine codes did not survive the publish →
+#: reparse round-trip: ``detect_country("5777-US")`` was ``None``, the config
+#: lost its country on the fast track and the country filter dropped it.
+#: Padding the stamp with a trailing separator (``#5777-US-``) satisfies the
+#: rule without changing what a reader sees. Safe codes keep the bare form, so
+#: no existing remark gains noise.
+_STAMP_TRAILING_SEPARATOR = "-"
+
+
+def country_stamp(code: str) -> str:
+    """The text to append to a remark fragment for *code*.
+
+    Ambiguous codes get a trailing separator (see
+    :data:`_STAMP_TRAILING_SEPARATOR`) so that :func:`detect_country` reads the
+    stamp back; every other code is appended bare.
+    """
+    return f"{code}{_STAMP_TRAILING_SEPARATOR}" if code in _AMBIGUOUS_CODES else code
+
 
 # Import-time sanity check: every value in the detection dicts must be a
 # supported code, otherwise detect_country() could return a code that
@@ -332,6 +392,7 @@ if _UNKNOWN_DICT_CODES:
 # Safe codes = supported minus ambiguous.  A 2-letter combo like "DE" or
 # "JP" is never a common English word, so any standalone uppercased
 # occurrence is the country and the loose non-alpha boundary rule is safe.
+# Remark class only — the hostname tiers below use their own code classes.
 _SAFE_CODES = tuple(c for c in _SUPPORTED_CODES if c not in _AMBIGUOUS_CODES)
 
 # Regex: standalone 2-letter country code (DE, FI, NL, ...) surrounded by
@@ -344,12 +405,19 @@ _CODE_RE = re.compile(
 )
 
 # Ambiguous codes: same case-sensitive boundaries, but the code MUST be
-# immediately followed by a structural delimiter — hyphen, digit, closing
-# bracket/paren, pipe, or slash.  Accepts "US-01", "ID01", "[US]", "US|DE",
-# "US/01" and rejects "CONTACT US", "SERVER ID", "SIGN IN", "5TH FLOOR",
-# "MY SERVER", "DO IT" (code followed by space or end-of-string).
+# immediately followed by a structural delimiter — hyphen, underscore, digit,
+# closing bracket, pipe or slash.  Accepts "US-01", "US_01", "ID01", "[US]",
+# "US|DE", "US/01" and rejects "CONTACT US", "SERVER ID", "SIGN IN",
+# "5TH FLOOR", "MY SERVER", "DO IT" (code followed by space or end-of-string).
+#
+# "." is deliberately NOT a delimiter. A sentence-final period is
+# indistinguishable from a decimal point here, and prose is far commoner than
+# dotted codes in remarks: including it classified "PLEASE CONTACT US." and
+# "SIGN IN." as United States/India, exactly what this rule exists to prevent.
+# Nothing in the parsers emits a "CODE.NN" remark, so the only thing the dot
+# bought was false positives. Use "US-01", "US_01" or "[US]".
 _AMBIGUOUS_CODE_RE = re.compile(
-    r"(?:^|[^A-Za-z])(" + "|".join(_AMBIGUOUS_CODES) + r")(?=[-\d\]/|._])",
+    r"(?:^|[^A-Za-z])(" + "|".join(_AMBIGUOUS_CODES) + r")(?=[-\d\]/|_])",
 )
 
 # An ambiguous code that reads as a common word collides with its word
@@ -656,42 +724,164 @@ def remark_names_unsupported_country(remark: str | None) -> str | None:
     return match.group(1).upper() if match else None
 
 
-# Hostname prefix patterns: de01.vpn.com, nl-ams.vpn.net, us-east.server.net
-# Matches a 2-letter country code at the start of a hostname segment.
-# Case-insensitive — hostnames are case-insensitive.
-# Safe codes accept hyphen-or-digit-or-dot after (nl-ams, de01, ru.) — the dot
-# covers domain-style stamps like "ru.store.x.com" where nothing follows the
-# code but another label; ambiguous codes require a DIGIT after, so reverse
-# DNS "in-addr.arpa", "my-server.", "it-support." don't false-positive as
-# IN / MY / IT.  Ambiguous codes with a hyphen (e.g. "id-jakarta") are still
-# detected via the city regex.
-_HOST_COUNTRY_RE = re.compile(
-    r"(?:^|\.|[-_])(" + "|".join(_SAFE_CODES) + r")[-\d.]",
+# --- Hostname country stamps -----------------------------------------------
+#
+# A hostname is written by whoever registered the domain, not by the operator
+# who placed the server, so a 2-letter code there has to clear a *structural*
+# bar before it counts. Three tiers, tried per field (address, then sni, then
+# host) in this order; the first match wins. The order keeps the historical
+# precedence of an explicit `code+ordinal` prefix over a bare 2-letter label:
+# "de1.it.example.com" is DE, because "de1" was written as a stamp while a
+# bare "it" is more often inherited from the domain owner's ccTLD.
+#
+#   1. PREFIX   the code heads a label and is followed by "-", "_", a digit or
+#               a dot ("de01.vpn.com", "nl-ams.vpn.net", "media-se.com",
+#               "ru.store.x.com"). Prefix-tier codes only.
+#   2. ORDINAL  the WHOLE label is the code plus "-" / "_" and 1-3 digits
+#               ("us-01.example.com"). Ordinal-tier codes only.
+#   3. LABEL    the code IS a complete DNS label, i.e. the ccTLD form
+#               ("example.de", "us.example.com", "s5.db-link.in").
+#               Every supported code, word-like ones included.
+#
+# Why the tiers differ: a code that is also an English word is instance
+# numbering or a label far more often than it is a country — "id2" is a node
+# id, "it3" and "at5" and "es1" are counters, "it-support" and "in-house"
+# and "my-server" are words. Only a complete label separates "s5.db-link.in"
+# (the Indonesian ccTLD) from "in-house" (a word), so word-like codes are
+# limited to tier 3. US is the one word-like code whose numbered label is
+# still worth reading, but only behind a separator: "us-01" is a stamp,
+# "us1-node" is not. The separator is the only difference between them, so it
+# is the rule.
+#
+# Left and right boundaries also accept "," because sni/host are CSV lists for
+# the h2 transport ("a.de,b.fr"); without it a ccTLD in the middle of one is
+# invisible.
+#
+# Case-insensitive throughout: hostnames are case-insensitive.
+_HOST_WORD_CODES: frozenset[str] = frozenset(
+    # Remark-ambiguous codes that are ALSO a word inside a DNS label.
+    # A complete label only — see the tier table above.
+    {"IN", "ID", "AT", "BE", "IT", "MY", "TH", "ES"},
+)
+_HOST_ORDINAL_CODES: frozenset[str] = frozenset(
+    # "us-01" / "us_01" is accepted, "us1-node" is not. US is the only
+    # word-like code with that asymmetry, which is why it is its own tier
+    # instead of joining the prefix tier.
+    {"US"},
+)
+_HOST_PREFIX_CODES: tuple[str, ...] = tuple(
+    code
+    for code in _SUPPORTED_CODES
+    if code not in _HOST_WORD_CODES and code not in _HOST_ORDINAL_CODES
+)
+
+# The tiers must partition _SUPPORTED_CODES, and only ever name codes from it.
+# _HOST_PREFIX_CODES is derived, so this cannot fail for a plain new country —
+# it fails for the edits that actually go wrong: a mistyped or mis-cased code in
+# an explicit tier (it would then be in two tiers and the tier ORDER would
+# decide its verdict), and a code from outside the supported set (it would be
+# stamped onto Config.country and then silently dropped by the country filter —
+# the same class of bug the _DICT_VALUES check above guards against).
+_HOST_TIER_OVERLAP = (
+    (_HOST_WORD_CODES & _HOST_ORDINAL_CODES)
+    | (_HOST_WORD_CODES & set(_HOST_PREFIX_CODES))
+    | (_HOST_ORDINAL_CODES & set(_HOST_PREFIX_CODES))
+)
+_HOST_TIER_FOREIGN = (_HOST_WORD_CODES | _HOST_ORDINAL_CODES) - set(_SUPPORTED_CODES)
+_HOST_TIER_UNCOVERED = set(_SUPPORTED_CODES) - (
+    _HOST_WORD_CODES | _HOST_ORDINAL_CODES | set(_HOST_PREFIX_CODES)
+)
+if _HOST_TIER_OVERLAP or _HOST_TIER_UNCOVERED or _HOST_TIER_FOREIGN:
+    raise RuntimeError(
+        "country_filter: hostname tiers must partition _SUPPORTED_CODES; "
+        f"overlap={sorted(_HOST_TIER_OVERLAP)} "
+        f"uncovered={sorted(_HOST_TIER_UNCOVERED)} "
+        f"unsupported={sorted(_HOST_TIER_FOREIGN)}"
+    )
+
+# Tier 1: code at the head of a label, followed by "-", "_", a digit or a dot.
+# The dot keeps the common "trailing segment" stamps alive — "media-se.com",
+# "cdn-edge-jp.fgfw.qzz.io", "node-fi.dostup-est.info" — where the code ends a
+# hyphenated label instead of starting one. The digit is what makes this tier
+# unsafe for a word-like code, hence the restricted code set: "id2" is a node
+# id while "de2" is a host. A code at the very END of a field has nothing
+# after it, so it is tier 3 instead.
+_HOST_PREFIX_RE = re.compile(
+    r"(?:^|[.,]|[-_])(" + "|".join(_HOST_PREFIX_CODES) + r")(?=[-_\d.])",
     re.IGNORECASE,
 )
-# Ambiguous codes in hostnames must start a segment, carry no lettered
-# prefix, and be followed by digits that END WITHIN the segment (a hyphen or
-# more digits then a hyphen — "us1-node", "us-01"): a bare "us1."/"id2.host"
-# is indistinguishable from instance numbering ("id2.host.net", "it3.pop.net"
-# were read as Indonesia / Italy), so the segment-final stamp form is
-# deliberately not matched for the ambiguous set — the safe codes (DE, NL…)
-# keep covering it, and remarks cover the rest.
-_HOST_AMBIGUOUS_RE = re.compile(
-    r"(?:^|\.)([a-z0-9-]*?)(" + "|".join(_AMBIGUOUS_CODES) + r")(?:\d|-|_|\.)",
+
+#: English hyphen compounds that end in a supported code. Matched as a whole
+#: word, not by its last token: "wi-fi", "hi-fi" and "sci-fi" were read as
+#: Finland, and a token-only check still stamped "free-wi-fi", "cdn-wi-fi" and
+#: "lo-fi" because their last token before the code was "wi"/"lo" only in the
+#: first case. The prefix tier exists for stamps like
+#: "node-fi.dostup-est.info", which is not in this set and stays a country.
+_HYPHEN_CODE_COMPOUNDS = frozenset(
+    {
+        "wi-fi",
+        "hi-fi",
+        "sci-fi",
+        "lo-fi",
+    }
+)
+
+
+def _first_host_prefix(field: str) -> re.Match[str] | None:
+    """First prefix-tier match in *field* that is not an English hyphen word.
+
+    The two tokens before the match are joined back into a compound and
+    compared with :data:`_HYPHEN_CODE_COMPOUNDS`, so every spelling of the
+    word is skipped ("wi-fi", "free-wi-fi", "cdn-lo-fi") while a stamp
+    ("node-fi") is kept.
+    """
+    for match in _HOST_PREFIX_RE.finditer(field):
+        head = field[: match.start()].rstrip("-_)., ").rsplit(".", 1)[-1]
+        # A comma is a document boundary the module supports elsewhere
+        # ("a.de,wi-fi.com" holds two fields), so it must not glue "de" onto
+        # "wi" and hide the compound.
+        tokens = [token for token in re.split(r"[-_,]", head) if token]
+        if not tokens:
+            return match
+        # Any English word ending in "fi" is a compound whose LAST token is
+        # "wi"/"hi"/"sci"/"lo" — a prefix in front of it ("free-", "cdn-") does
+        # not change that, which is what a plain token check used to miss.
+        if f"{tokens[-1]}-fi".lower() in _HYPHEN_CODE_COMPOUNDS:
+            continue
+        return match
+    return None
+
+
+# Tier 2: the entire label is CODE + "-" / "_" + 1-3 digits. Anchored on both
+# sides of the label so "us-01-node" and "cdn-us-01" do not count — only the
+# exact token does.
+_HOST_ORDINAL_RE = re.compile(
+    r"(?:^|[.,])(" + "|".join(sorted(_HOST_ORDINAL_CODES)) + r")[-_]\d{1,3}(?=[.,]|$)",
     re.IGNORECASE,
 )
-# A non-empty leading prefix inside the same label ("cdn" in "cdn-in1")
-# vetoes the match: real stamps are bare ("us1-node").
-_HOST_AMBIGUOUS_PREFIX_RE = re.compile(r"[a-z]", re.IGNORECASE)
+# Tier 3: the code is a whole DNS label. Built from _SUPPORTED_CODES, so
+# "example.de" and "example.it" resolve the same way — a ccTLD is a ccTLD.
+_HOST_LABEL_RE = re.compile(
+    r"(?:^|[.,])(" + "|".join(_SUPPORTED_CODES) + r")(?=[.,]|$)",
+    re.IGNORECASE,
+)
+# Ordered tiers, used by the hostname step of detect_country_ex().
+_HOST_TIER_RES: tuple[re.Pattern[str], ...] = (
+    _HOST_PREFIX_RE,
+    _HOST_ORDINAL_RE,
+    _HOST_LABEL_RE,
+)
+
 
 # Two-letter city/state abbreviations ("la", "tx", "nj", ...) are far too
 # short for a case-insensitive \b-search over remark+address+sni+host: they hit
-# hostname labels ("vpn.example.ca" -> California, "proxy.host.la" -> US) and
+# hostname labels ("proxy.host.la" -> US, "edge.ca.cdn.net" -> California) and
 # ordinary words ("Casa de la Montaña" -> US).  They are therefore matched
 # separately: remark-only, and framed by structural delimiters on both sides.
 # Keys that are also supported country codes ("ca" -> Canada) are excluded
 # outright, so a remark like "CA-01" cannot flip between Canada and California
-# depending on its case.
+# depending on its case — and a hostname label "ca" is read as the ccTLD by
+# _HOST_LABEL_RE above, never as California.
 _SHORT_CITY_KEYS = tuple(
     sorted(
         key
@@ -734,8 +924,64 @@ _NAME_PATTERN = re.compile(
 )
 
 
+def _lookup_place(table: dict[str, str], matched: str) -> str | None:
+    """Country code for a regex match against *table*, or ``None``.
+
+    ``str.lower()`` is not a stable fold for every alphabet: Turkish
+    ``"İ".lower()`` is ``"i"`` plus U+0307, which is not the ``"istanbul"``
+    key the table holds, so the bare ``table[matched.lower()]`` raised
+    ``KeyError`` and one remark took down the whole parse stage.  The regexes
+    match case-insensitively, so a name that reaches here is a table entry in
+    some casing — a plain lowercase lookup is the fast path, and the
+    casefold / dot-stripped spellings cover the rest.
+    """
+    lowered = matched.lower()
+    code = table.get(lowered)
+    if code is not None:
+        return code
+    folded = lowered.casefold()
+    code = table.get(folded)
+    if code is not None:
+        return code
+    # A dotted capital I keeps its combining dot through casefolding.
+    stripped = folded.replace("\u0307", "")
+    return table.get(stripped)
+
+
+class CountryMatch(NamedTuple):
+    """A detected country code plus the inputs it was derived from.
+
+    ``remark_only`` is ``True`` when the remark alone produced the match
+    (emoji, remark code, city/country name inside the remark, two-letter
+    remark abbreviation) and ``False`` when a hostname field (address, sni,
+    host) contributed.
+
+    The distinction matters because the two grades are not equally worth
+    stamping: a remark is a label the operator wrote, while a hostname match
+    is an inference about where a domain points and can be wrong even when
+    the stamp is real ("de01.frankfurt.hoster.net" fronting a Dutch server).
+    A caller with a way to confirm the country (GeoIP) should therefore treat
+    only a ``remark_only`` match as settled.
+    """
+
+    code: str
+    remark_only: bool
+
+
 def detect_country(remark: str, *extra_fields: str | None) -> str | None:
-    """Detect a 2-letter ISO country code from a remark string.
+    """Detect a 2-letter ISO country code from a remark and hostname fields.
+
+    Thin wrapper over :func:`detect_country_ex` for callers that only want
+    the code. See that function for the full rule and the field precedence.
+
+    Returns ``None`` if no country could be determined.
+    """
+    match = detect_country_ex(remark, *extra_fields)
+    return match.code if match is not None else None
+
+
+def detect_country_ex(remark: str, *extra_fields: str | None) -> CountryMatch | None:
+    """Detect a country code and report which inputs produced it.
 
     Tries in order:
     1. Flag emoji (🇩🇪 → DE)
@@ -743,7 +989,8 @@ def detect_country(remark: str, *extra_fields: str | None) -> str | None:
     3. City names of 3+ characters (frankfurt, amsterdam, tokyo...)
     4. Full country names (germany, usa, russia...)
     5. Two-letter city/state abbreviation in the remark (LA-01, [TX])
-    6. Hostname country prefix (de01.vpn.com, ru.store.x.com)
+    6. Hostname stamp (de01.vpn.com, us-01.example.com, example.de) — see
+       the tier table above `_HOST_PREFIX_RE`
 
     The explicit remark code outranks city/name matches: hostings routinely
     embed their POP city into hostnames ("de01.frankfurt.hoster.net" fronting
@@ -756,25 +1003,51 @@ def detect_country(remark: str, *extra_fields: str | None) -> str | None:
     country name spans a newline, and ``\\b`` word-boundaries treat ``\\n``
     as a non-word character).
 
-    Returns ``None`` if no country could be determined.
+    Args:
+        remark: Display name of the config (the ``#`` fragment), or ``""``.
+        *extra_fields: Hostname-bearing fields, most authoritative first:
+            address, sni, host.  They are only consulted after every remark
+            signal, and only through the hostname tiers.
+
+    Returns:
+        A :class:`CountryMatch`, or ``None`` when nothing was determined.
     """
+    # Coerce junk input fail-closed: Config fields are str, but hand-built
+    # configs and direct calls can carry None/int. A non-string remark or
+    # hostname field must never raise TypeError inside "\n".join() or len()
+    # and abort the whole filter stage for one bad config.
+    remark_text = remark if isinstance(remark, str) else ""
+    str_fields: list[str] = []
+    for field in extra_fields:
+        if isinstance(field, str) and field:
+            str_fields.append(field)
     # Early exit only if there is nothing to search at all — both the remark
     # and all extra_fields are empty/None.  When the remark is empty but
     # extra_fields (e.g. address, sni) contain a country indicator, we must
     # still run the hostname-based detection below.
-    if not remark and not any(f for f in extra_fields if f):
+    if not remark_text and not str_fields:
         return None
 
     # Combine all non-empty text fields into one string.
     # "\n" separator: safe for \b-anchored regexes and substring checks.
     # Filter out None/empty to avoid TypeError in str.join().
-    texts = [t for t in [remark, *extra_fields] if t]
+    texts = [t for t in [remark_text, *str_fields] if t]
     combined = "\n".join(texts)
+    # A match that starts inside the remark's own span came from the remark.
+    # The remark is the FIRST element of ``texts``, so it occupies
+    # [0, len(remark)); nothing after the join separator can land there.
+    remark_end = len(remark_text)
 
-    # 1. Emoji flags (highest confidence).
-    for emoji, code in _EMOJI_TO_CODE.items():
-        if emoji in combined:
-            return code
+    # 1. Emoji flags (highest confidence). Ordered by where the flag appears
+    #    in the text, not by dict insertion order: "US via DE" used to resolve
+    #    to whichever country happened to be inserted first, ignoring the
+    #    remark's own leading flag. Ties keep the dict order (deterministic).
+    for _pos, _emoji, code in sorted(
+        (combined.find(emoji), emoji, code)
+        for emoji, code in _EMOJI_TO_CODE.items()
+        if emoji in combined
+    ):
+        return CountryMatch(code, _pos < remark_end)
 
     # 2. Explicit 2-letter codes in the remark — most reliable signal.
     #    Safe codes (DE, JP, NL ...) use the loose boundary rule; ambiguous
@@ -782,63 +1055,54 @@ def detect_country(remark: str, *extra_fields: str | None) -> str | None:
     #    delimiter after, to avoid "CONTACT US" / "SERVER ID" / "5TH FLOOR".
     #    An "ID" directly following another word ("SERVER-ID-07") is an
     #    ordinal identifier, not Indonesia: skip that occurrence.
-    if remark:
-        m = _CODE_RE.search(remark)
+    if remark_text:
+        m = _CODE_RE.search(remark_text)
         if m:
-            return m.group(1).upper()
-        for m in _AMBIGUOUS_CODE_RE.finditer(remark):
+            return CountryMatch(m.group(1).upper(), True)
+        for m in _AMBIGUOUS_CODE_RE.finditer(remark_text):
             if m.group(1).upper() == "ID":
-                head = remark[: m.start()].rstrip(_ID_DELIMITER_CHARS)
+                head = remark_text[: m.start()].rstrip(_ID_DELIMITER_CHARS)
                 if head and _PRECEDING_WORD_TAIL_RE.search(head):
                     continue
-            return m.group(1).upper()
+            return CountryMatch(m.group(1).upper(), True)
 
     # 3. City names (3+ chars) — single regex search on combined text.
     m = _CITY_PATTERN.search(combined)
     if m:
-        return _CITY_TO_CODE[m.group(1).lower()]
+        city_code = _lookup_place(_CITY_TO_CODE, m.group(1))
+        if city_code is not None:
+            return CountryMatch(city_code, m.start() < remark_end)
 
     # 4. Full country names — single regex search on combined text.
     m = _NAME_PATTERN.search(combined)
     if m:
-        return _NAME_TO_CODE[m.group(1).lower()]
+        name_code = _lookup_place(_NAME_TO_CODE, m.group(1))
+        if name_code is not None:
+            return CountryMatch(name_code, m.start() < remark_end)
 
     # 5. Two-letter city/state abbreviations — remark only, uppercase, and
     #    delimiter-anchored.  Runs after the country codes so "CA-01" is read
     #    as Canada rather than California.
-    if remark:
-        m = _SHORT_CITY_RE.search(remark)
+    if remark_text:
+        m = _SHORT_CITY_RE.search(remark_text)
         if m:
-            return _CITY_TO_CODE[m.group(1).lower()]
+            short_code = _lookup_place(_CITY_TO_CODE, m.group(1))
+            if short_code is not None:
+                return CountryMatch(short_code, True)
 
-    # 6. Hostname country prefix — check address/sni/host.
-    #    Ambiguous codes must start a segment and may not carry a lettered
-    #    prefix inside it (see the regex comment): "us1." / "us1-node" match,
-    #    "cdn-in1" / "id2" do not.
-    for field in extra_fields:
-        if not field:
-            continue
-        m = _HOST_COUNTRY_RE.search(field)
-        if m:
-            return m.group(1).upper()
-        for m in _HOST_AMBIGUOUS_RE.finditer(field):
-            if _HOST_AMBIGUOUS_PREFIX_RE.search(m.group(1)):
-                continue
-            # "my-server" is English, not Malaysia: a '-' right after the
-            # code with no digit anywhere in the same dot-label is prose
-            # ("my-server", "in-house", "it-support"), not a country stamp
-            # ("us-01", "us1-node"). Genuine hyphen stamps without digits
-            # ("id-jakarta") still resolve via the city regex on combined.
-            delimiter = m.group(0)[-1] if m.group(0) else ""
-            if delimiter == "-":
-                seg_start = field.rfind(".", 0, m.start(2)) + 1
-                seg_end = field.find(".", m.end(2))
-                if seg_end == -1:
-                    seg_end = len(field)
-                label = field[seg_start:seg_end]
-                if not any(ch.isdigit() for ch in label):
-                    continue
-            return m.group(2).upper()
+    # 6. Hostname stamp — address, then sni, then host, each through the three
+    #    tiers in _HOST_TIER_RES. A hostname match is never remark_only: it is
+    #    an inference, and a caller that can confirm the country (GeoIP) must
+    #    still be able to override it.
+    for field in str_fields:
+        for pattern in _HOST_TIER_RES:
+            m = (
+                _first_host_prefix(field)
+                if pattern is _HOST_PREFIX_RE
+                else pattern.search(field)
+            )
+            if m:
+                return CountryMatch(m.group(1).upper(), False)
 
     return None
 

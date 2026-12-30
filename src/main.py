@@ -14,7 +14,8 @@ Flags:
     --publish    Also publish the result to a GitHub repo (needs GITHUB_TOKEN).
     --settings   Path to settings.yaml (default: config/settings.yaml).
     --sources    Path to sources.json (default: config/sources.json).
-    --output     Path to the subscription file (default: output/subscription.txt).
+    --output     Path to the subscription file (default: publisher.output_file).
+                 Must be non-empty; a blank value is rejected as a usage error.
     --verbose    Enable DEBUG-level logging (default: INFO).
     --continuous Keep running in a loop, backing off after a failed or empty run.
 
@@ -24,6 +25,8 @@ Exit codes:
     2   No action requested (missing --run).
     3   Pipeline wrote configs but --publish did not succeed (expired token,
         409/422, network error) — the published subscription is stale.
+    64  Bad invocation (EX_USAGE): argparse rejected the arguments, or
+        --output was empty/whitespace.
     130 Interrupted by the user (Ctrl-C).
 """
 
@@ -35,19 +38,54 @@ import logging
 import os
 import sys
 import time
+import traceback
+from collections.abc import Callable, Sequence
+from pathlib import Path
 from typing import TYPE_CHECKING, Any, TextIO
 
 from src.env import load_dotenv_if_available
+from src.scheduler.runner import _UTC_SUMMARY_TIME_FORMAT
 from src.sources.manager import _safe_error_message
+
+
+class _RedactedTracebackError(Exception):
+    """Carries an already-scrubbed message for traceback formatting.
+
+    ``logging(..., exc_info=exc)`` re-renders the original exception, undoing
+    the scrubbing the caller applied. Formatting the frames ourselves with this
+    stand-in keeps the stack while the message stays masked.
+    """
+
+    def __init__(self, message: str, original: BaseException) -> None:
+        super().__init__(message)
+        self._original = original
+
 
 #: Returned when the pipeline itself succeeded but the requested publish did
 #: not — a stale subscription must not look like a green run in CI.
 EXIT_PUBLISH_FAILED = 3
 
+#: EX_USAGE (sysexits.h): argparse rejected the command line.
+EXIT_USAGE = 64
+
 #: Backoff bounds for --continuous. A run that fails in milliseconds (broken
 #: sources.json, no network) would otherwise spin the loop at full speed.
 _CONTINUOUS_BACKOFF_START = 5.0
 _CONTINUOUS_BACKOFF_MAX = 300.0
+_DEFAULT_OUTPUT = "output/subscription.txt"
+
+
+class _OutputAction(argparse.Action):
+    def __call__(
+        self,
+        parser: argparse.ArgumentParser,
+        namespace: argparse.Namespace,
+        values: str | Sequence[str] | None,
+        option_string: str | None = None,
+    ) -> None:
+        namespace.output_explicit = True
+        namespace.output = values
+
 
 if TYPE_CHECKING:
     # StreamHandler is generic to type checkers only; subscripting it at
@@ -91,21 +129,49 @@ class _EncodingSafeStreamHandler(_StreamHandlerBase):
             return msg.encode("ascii", errors="replace").decode("ascii")
 
 
+class _UtcFormatter(logging.Formatter):
+    """Formatter whose ``asctime`` is UTC rather than the host's local time.
+
+    ``logging.Formatter`` takes the clock as a class attribute, not a keyword
+    argument, so this is the only way to stamp UTC. The widened parameter type
+    is the stdlib's own signature: ``converter`` is called as ``converter(t)``
+    where ``t`` is the record's creation time, which may be ``None``.
+    """
+
+    converter: Callable[[float | None], time.struct_time] = time.gmtime
+
+
 def _setup_logging(verbose: bool) -> None:
-    """Configure the root logger with an encoding-safe stream handler."""
+    """Configure the root logger with an encoding-safe stream handler.
+
+    Timestamps are UTC, deliberately and not incidentally. ``run-summary.json``'s
+    ``generated_at``, the publish commit message and the Telegram "auto-update"
+    footer already share one explicit UTC format (the summary used ``gmtime``
+    and the commit message local time, so a runner in UTC-5 committed a
+    timestamp five hours ahead of its own summary). The log lines were left on
+    the host's local clock, which reintroduced exactly that split for anyone
+    reading a log next to the summary it describes — and an operator on a
+    developer machine had no way to tell a five-hour-old run from a
+    five-hour-future one. UTC is the only clock that is the same in CI, on a
+    server and on a laptop, and the value is printed with a ``Z`` suffix so a
+    reader does not have to know that.
+    """
     level = logging.DEBUG if verbose else logging.INFO
     fmt = "%(asctime)s [%(levelname)s] %(name)s: %(message)s"
+    # The run summary's own format, imported rather than re-spelled: the point
+    # of the shared clock is that there is one spelling of it.
+    formatter = _UtcFormatter(fmt, datefmt=_UTC_SUMMARY_TIME_FORMAT)
     logging.basicConfig(
         level=level,
         format=fmt,
-        datefmt="%Y-%m-%d %H:%M:%S",
+        datefmt=_UTC_SUMMARY_TIME_FORMAT,
         stream=sys.stdout,
         force=True,
     )
     # Replace the default StreamHandler with our encoding-safe version.
     root = logging.getLogger()
     handler = _EncodingSafeStreamHandler(sys.stdout)
-    handler.setFormatter(logging.Formatter(fmt, datefmt="%Y-%m-%d %H:%M:%S"))
+    handler.setFormatter(formatter)
     root.handlers = [handler]
     root.setLevel(level)
     # Quiet overly-noisy third-party loggers a bit.
@@ -120,17 +186,17 @@ def _setup_logging(verbose: bool) -> None:
 def _build_parser() -> argparse.ArgumentParser:
     """Build the argparse CLI parser."""
     parser = argparse.ArgumentParser(
-        prog="vpn-config-parser",
         description="VPN Config Parser - fetch, validate, and publish proxy configs.",
     )
-    parser.add_argument(
+    modes = parser.add_mutually_exclusive_group()
+    modes.add_argument(
         "--run",
         action="store_true",
         help=(
             "Run the full pipeline (fetch -> parse -> validate -> aggregate -> write)."
         ),
     )
-    parser.add_argument(
+    modes.add_argument(
         "--revalidate-published",
         action="store_true",
         help=(
@@ -156,8 +222,9 @@ def _build_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument(
         "--output",
-        default="output/subscription.txt",
-        help="Path to the output subscription file (default: output/subscription.txt).",
+        default=None,
+        action=_OutputAction,
+        help="Path to the output subscription file (default: publisher.output_file).",
     )
     parser.add_argument(
         "--verbose",
@@ -175,6 +242,7 @@ def _build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="Send Telegram notification after run.",
     )
+    parser.set_defaults(output_explicit=False)
     return parser
 
 
@@ -214,6 +282,9 @@ def _notify(
     runner: Any,
     count: int,
     logger: logging.Logger,
+    *,
+    output_file: str | None = None,
+    publish_state: str | None = None,
 ) -> None:
     """Send the Telegram notification for a finished run.
 
@@ -225,16 +296,29 @@ def _notify(
     try:
         from src.notify import telegram as tg
 
-        tg.send_notification(
-            configs_count=count,
-            subscription_file=args.output,
-            status_file=_status_summary_file(runner),
-        )
+        notification_kwargs: dict[str, Any] = {
+            "configs_count": count,
+            "subscription_file": output_file or args.output or _DEFAULT_OUTPUT,
+            "status_file": _status_summary_file(runner),
+            # The SAME settings file the run used. Without it the notifier fell
+            # back to <root>/config/settings.yaml, so `--settings other.yaml`
+            # left telegram.enabled and alert_min_alive read from a file the
+            # run was not using — the alert floor and even the on/off switch
+            # came from the wrong configuration.
+            "settings_path": getattr(args, "settings", None),
+        }
+        if publish_state is not None:
+            notification_kwargs["publish_state"] = publish_state
+        tg.send_notification(**notification_kwargs)
     except Exception as exc:
         logger.warning("Telegram notification failed: %s", exc)
 
 
-def _notify_crash(exc: BaseException, logger: logging.Logger) -> None:
+def _notify_crash(
+    exc: BaseException,
+    logger: logging.Logger,
+    settings_path: str | None = None,
+) -> None:
     """Send the Telegram crash alert for a pipeline that died mid-run.
 
     A crash produces no run summary to report, so the regular notification
@@ -244,7 +328,10 @@ def _notify_crash(exc: BaseException, logger: logging.Logger) -> None:
     try:
         from src.notify import telegram as tg
 
-        tg.send_crash_notification(_safe_error_message(exc))
+        tg.send_crash_notification(
+            _safe_error_message(exc),
+            settings_path=settings_path,
+        )
     except Exception as notify_exc:
         logger.warning("Telegram crash notification failed: %s", notify_exc)
 
@@ -268,42 +355,81 @@ def _run_once(
         sources_path=args.sources,
         github_token=github_token,
     )
+    configured_output = None
+    runner_settings = getattr(runner, "settings", None)
+    publisher_settings = (
+        runner_settings.get("publisher") if isinstance(runner_settings, dict) else None
+    )
+    if isinstance(publisher_settings, dict):
+        configured_output = publisher_settings.get("output_file")
+    output_explicit = bool(getattr(args, "output_explicit", False)) or (
+        args.output is not None
+    )
+    if output_explicit:
+        output_file = str(args.output)
+    elif configured_output:
+        output_file = str(configured_output)
+    else:
+        output_file = str(getattr(runner, "output_file", _DEFAULT_OUTPUT))
     if getattr(args, "revalidate_published", False):
         count = asyncio.run(
-            runner.rerun_published(output_file=args.output, publish=args.publish)
+            runner.rerun_published(output_file=output_file, publish=args.publish)
         )
     else:
-        count = asyncio.run(runner.run(output_file=args.output, publish=args.publish))
-    # The runner records the publish outcome in ``_publish_ok`` for both full
-    # and empty runs (see PipelineRunner._publish_files / _finish_empty_run),
-    # so the exit code can trust it. A failed publish of an empty run must
-    # still fail: the previous, non-empty subscription stays live in the repo.
+        count = asyncio.run(runner.run(output_file=output_file, publish=args.publish))
     publish_ok = not args.publish or bool(getattr(runner, "_publish_ok", False))
+    outcome = getattr(runner, "_publish_outcome", None)
+    publish_state = getattr(outcome, "state", None)
 
     if count > 0:
-        logger.info("Done. %d configs written to %s.", count, args.output)
+        logger.info("Done. %d configs written to %s.", count, output_file)
         if args.publish and publish_ok:
-            logger.info("Result published to GitHub.")
+            if publish_state == "unchanged":
+                logger.info("Publish was a no-op; no remote commit was created.")
+            elif publish_state == "metadata_only":
+                logger.info("Publish completed with metadata only.")
+            elif publish_state == "no_publish":
+                logger.info(
+                    "Publish produced no commit; there were no eligible outputs."
+                )
+            else:
+                logger.info("Result published to GitHub.")
         elif args.publish:
             logger.warning(
                 "Publish was requested but failed — check logs above for details."
             )
     else:
-        # Exit 0 is intentional here (an empty run still wrote its metadata
-        # and, with the publish floor, kept the last good subscription live
-        # instead of wiping it) — but it must be loud: a silent 0 reads as
-        # "healthy empty" to operators.
         logger.warning(
-            "Pipeline completed but produced 0 configs. Nothing published — "
-            "the last good subscription stays live (stale)."
+            "Pipeline completed but produced 0 configs; the last good "
+            "subscription stays live (stale).",
         )
         if args.publish:
-            logger.info(
-                "Empty-run artifacts were handed to the publisher — see the "
-                "publish log above for the outcome.",
-            )
+            # Report what the run actually did instead of assuming: the empty
+            # run's placeholders are withheld unconditionally, so a
+            # min_publish_configs: 0 run publishes metadata only — and a
+            # metadata-only publish is a normal outcome, not a failure.
+            withheld = list(getattr(outcome, "withheld", None) or [])
+            if withheld:
+                logger.info(
+                    "Empty run: %d subscription artifact(s) withheld "
+                    "(they hold no config), publishing metadata only.",
+                    len(withheld),
+                )
+            else:
+                logger.info(
+                    "Empty run: no subscription artifact was published; only "
+                    "metadata went out.",
+                )
+
     if args.notify:
-        _notify(args, runner, count, logger)
+        _notify(
+            args,
+            runner,
+            count,
+            logger,
+            output_file=output_file,
+            publish_state=publish_state,
+        )
     return count, publish_ok
 
 
@@ -311,9 +437,18 @@ def main() -> int:
     """CLI entry point. Returns a process exit code (0 = success)."""
     load_dotenv_if_available()
 
-    args = _build_parser().parse_args()
+    try:
+        args = _build_parser().parse_args()
+    except SystemExit as exc:
+        # argparse defaults usage errors to 2, colliding with EXIT_NO_ACTION
+        # ("no --run"); remap to EX_USAGE (64). Help/version still exit 0.
+        if exc.code == 2:
+            return EXIT_USAGE
+        raise
     _setup_logging(args.verbose)
     logger = logging.getLogger("src.main")
+    if not hasattr(args, "output_explicit"):
+        args.output_explicit = args.output is not None
 
     if not args.run and not args.revalidate_published:
         if args.publish:
@@ -328,6 +463,37 @@ def main() -> int:
             "Example: python -m src.main --run [--publish] [--output path] [-v]",
         )
         return 2
+
+    # An empty or whitespace-only --output is a typo (a shell variable that
+    # expanded to nothing, a CI matrix value left blank), and it is only
+    # discovered at the very END of a multi-hour run — as an OSError from the
+    # final file replace, after every source was fetched, probed and written to
+    # the scratchpad. Refuse it up front with an EX_USAGE error instead.
+    if args.output is not None and not str(args.output).strip():
+        logger.error(
+            "--output requires a non-empty path (got %r). Pass the target file, "
+            "or omit the flag to use publisher.output_file from settings.yaml.",
+            args.output,
+        )
+        return EXIT_USAGE
+    if args.output is not None:
+        # An EXISTING DIRECTORY used to be accepted: the run reported status=ok
+        # with N configs "written" to that path, nothing was written, and the
+        # exit code was 0. A ``..`` component is refused for the same reason
+        # the settings paths are: the artifact would land outside the project
+        # tree, where no publish step can reach it.
+        if any(part == ".." for part in Path(str(args.output)).parts):
+            logger.error(
+                "--output must stay inside the project directory (got %r).",
+                args.output,
+            )
+            return EXIT_USAGE
+        if Path(str(args.output)).expanduser().is_dir():
+            logger.error(
+                "--output must name a FILE, not a directory (got %r).",
+                args.output,
+            )
+            return EXIT_USAGE
 
     github_token = os.environ.get("GITHUB_TOKEN")
     if args.publish and not github_token:
@@ -356,8 +522,24 @@ def main() -> int:
             # the top-level handler and the traceback would otherwise re-embed
             # source URLs with embedded credentials from lower-level failures.
             logger.error("Pipeline crashed: %s", _safe_error_message(exc))
+            if args.verbose:
+                # exc_info=exc re-prints the ORIGINAL exception object, whose
+                # message and frames are exactly what _safe_error_message()
+                # just scrubbed — so the verbose traceback reintroduced the
+                # tokens and credential-bearing URLs the line above removed.
+                # The frames stay; only the exception text is masked.
+                logger.debug(
+                    "Pipeline crash traceback: %s",
+                    "".join(
+                        traceback.format_exception(
+                            type(exc),
+                            _RedactedTracebackError(_safe_error_message(exc), exc),
+                            exc.__traceback__,
+                        )
+                    ),
+                )
             if args.notify:
-                _notify_crash(exc, logger)
+                _notify_crash(exc, logger, getattr(args, "settings", None))
             return 1, False
         # _run_once returns the config count, but the process exit code must be
         # 0 on success - returning the count makes shells/CI mark runs failed.
@@ -380,6 +562,14 @@ def main() -> int:
             if exit_code == 130:
                 logger.warning("Exiting continuous loop due to KeyboardInterrupt.")
                 return 130
+            if exit_code == EXIT_PUBLISH_FAILED:
+                logger.error(
+                    "Exiting continuous loop: publish failed (exit=%d) — the "
+                    "published subscription is stale; fix credentials/config "
+                    "before restarting.",
+                    exit_code,
+                )
+                return exit_code
             if exit_code == 0 and produced:
                 backoff = _CONTINUOUS_BACKOFF_START
                 # Successful runs pause too: a fast (minutes-long) mode that

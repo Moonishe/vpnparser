@@ -4,7 +4,11 @@ from __future__ import annotations
 
 import base64
 
+import pytest
+
+from src.aggregator.clash import configs_to_clash
 from src.aggregator.output import (
+    _cap_link_fragment,
     _watermark_link,
     _with_country_fragment,
     generate_output,
@@ -41,6 +45,57 @@ def test_generate_output_unknown_format_falls_back_to_base64() -> None:
     """line 89: unknown format falls back to base64."""
     result = generate_output([], fmt="unknown")
     assert isinstance(result, str)
+
+
+def test_insecure_link_never_reaches_the_base64_twin(tmp_path) -> None:
+    """A verification bypass is not published, liveness state notwithstanding.
+
+    The raw link still carries the link's own ``allowInsecure=1``, so emitting
+    it hands the subscriber a config the pipeline never verified — the twin-side
+    half of INSECURE_L3_POLICY (the Clash document applies the same rule). The
+    gate is deliberately independent of ``is_alive``: a run with the L3 stage
+    off (``xray_enabled: false``), a fast-track reparse, or a hand-built list
+    must not become the way around it. A pin keeps the link publishable.
+    """
+    from src.parsers.vless import VlessParser
+
+    insecure_link = (
+        "vless://11111111-1111-4111-8111-111111111111@a.example:443"
+        "?security=tls&allowInsecure=1"
+    )
+    cfg = VlessParser().parse(insecure_link)
+    assert cfg is not None and cfg.tls_insecure is True
+
+    for alive in (None, True, False):
+        cfg.is_alive = alive
+        assert insecure_link not in generate_plain([cfg])
+    # Both twins, both formats: nothing escapes.
+    assert configs_to_clash([cfg]) == []
+    out = tmp_path / "subscription.txt"
+    assert write_subscription([cfg], str(out)) == 0
+    assert insecure_link not in base64.b64decode(out.read_bytes()).decode("utf-8")
+
+    # The reported count and the file agree (both come from _plain_links).
+    keep = Config(
+        protocol="vless",
+        address="b.example",
+        port=443,
+        uuid_or_password="uuid",
+        raw_link="vless://uuid@b.example:443",
+    )
+    assert write_subscription([cfg, keep], str(out)) == 1
+
+    # A pinned config is published, pin included, and stays verifiable.
+    pinned = VlessParser().parse(
+        insecure_link + "&pinSHA256=" + ":".join(f"{value:02X}" for value in range(32))
+    )
+    assert pinned is not None and pinned.certificate_pin is not None
+    assert pinned.raw_link in generate_plain([pinned])
+
+
+def test_generate_base64_decodes_to_plain_text() -> None:
+    """The base64 form is the plain form, encoded: it decodes to real links."""
+    result = generate_output([], fmt="base64")
     decoded = base64.b64decode(result).decode("utf-8")
     assert decoded.startswith("vmess://")
 
@@ -151,6 +206,31 @@ def test_write_subscription_creates_parent_dirs(tmp_path) -> None:
     assert cfg.raw_link in content
 
 
+def test_write_subscription_cleans_temp_on_a_base_exception(
+    tmp_path, monkeypatch
+) -> None:
+    """A Ctrl-C mid-write must not leave a ``.tmp`` next to the subscription.
+
+    The published subscription is the pipeline's main artifact and the temp
+    file is created in the very directory the publisher uploads from, so a
+    stranded ``.tmp`` is both a stale artifact and something the next
+    run's cleanup has to recognise.  ``except Exception`` skipped exactly the
+    cancellation paths that make this window likely.
+    """
+
+    class _Interrupt(BaseException):
+        """Not an ``Exception``: the branch ``except Exception`` never sees."""
+
+    def _boom(*_args: object, **_kwargs: object) -> None:
+        raise _Interrupt("interrupted mid-write")
+
+    monkeypatch.setattr("src.aggregator.output.os.replace", _boom)
+    filepath = tmp_path / "subscription.txt"
+    with pytest.raises(_Interrupt):
+        write_subscription([], str(filepath), fmt="plain")
+    assert list(tmp_path.iterdir()) == []
+
+
 def test_generate_plain_drops_raw_link_with_newline():
     """A raw_link carrying \\n cannot inject lines into the subscription."""
     good = Config(
@@ -249,10 +329,56 @@ def test_vmess_garbage_payload_returned_unchanged() -> None:
     assert _with_country_fragment(_cfg(raw, "RU")) == raw
 
 
+def test_vmess_query_survives_the_country_stamp() -> None:
+    """``vmess://BASE64?query`` must keep BOTH its query and its stamp.
+
+    "?" is not in the base64 alphabet, so the payload failed to decode and the
+    link was returned unstamped — losing the label the fast-track reparse
+    depends on exactly for the links a panel appended a query to.
+    """
+    from src.parsers.vmess import VmessParser
+
+    payload = base64.b64encode(
+        b'{"v":"2","ps":"5777","add":"a.com","port":"443",'
+        b'"id":"11111111-1111-4111-8111-111111111111","allowInsecure":true}'
+    ).decode()
+    raw = f"vmess://{payload}?allowInsecure=1"
+    link = _with_country_fragment(_cfg(raw, "RU"))
+    body = link[len("vmess://") :].split("?", 1)
+    assert len(body) == 2 and body[1] == "allowInsecure=1"
+    obj = __import__("json").loads(
+        base64.b64decode(body[0] + "=" * (-len(body[0]) % 4))
+    )
+    assert obj["ps"] == "5777-RU"
+    # The stamped link still parses, and the query flag still reaches Config.
+    reparsed = VmessParser().parse(link)
+    assert reparsed is not None and reparsed.tls_insecure is True
+
+
 def test_generate_plain_uses_stamped_links() -> None:
     cfg = _cfg("vless://u@a.com:443", "DE")
     out = generate_plain([cfg])
     assert "vless://u@a.com:443#DE" in out
+
+
+def test_country_stamp_caps_decoded_unicode_without_cutting_an_escape() -> None:
+    """The encoded fragment must not be sliced in the middle of ``%XX``."""
+    from urllib.parse import quote
+
+    remark = "я" * 300
+    cfg = Config(
+        protocol="vless",
+        address="a.com",
+        port=443,
+        uuid_or_password="u",
+        remark=remark,
+        raw_link="vless://u@a.com:443#" + quote(remark),
+        country="DE",
+    )
+    link = _with_country_fragment(cfg)
+    assert link is not None
+    assert extract_remark(link.partition("#")[2]) == "я" * 253 + "-DE"
+    assert "%-DE" not in link
 
 
 # ---------------------------------------------------------------------------
@@ -282,3 +408,88 @@ def test_watermark_detection_rejects_real_configs() -> None:
     assert not is_watermark_vmess("vmess://!!!not-base64!!!")
     assert not is_watermark_vmess("")
     assert not is_watermark_vmess("ss://YWVz@a.com:443")
+
+
+def test_generate_plain_skips_none_config_without_crashing() -> None:
+    """A stray None must be dropped fail-closed, not abort the batch."""
+    good = Config(
+        protocol="vless",
+        address="a.com",
+        port=443,
+        uuid_or_password="uuid",
+        raw_link="vless://uuid@a.com:443",
+    )
+    out = generate_plain([None, good])  # type: ignore[list-item]
+    assert "vless://uuid@a.com:443" in out
+    assert out.count("\n") == 1
+
+
+def test_non_string_links_are_dropped_fail_closed() -> None:
+    """Non-string raw_link values never reach the file and never raise."""
+    from src.aggregator.output import _cap_link_fragment, _safe_raw_link
+
+    assert _safe_raw_link(123) is None  # type: ignore[arg-type]
+    assert _cap_link_fragment(123) is None  # type: ignore[arg-type]
+    assert not is_watermark_vmess(None)  # type: ignore[arg-type]
+    junk = Config(
+        protocol="vless",
+        address="a.com",
+        port=443,
+        uuid_or_password="uuid",
+        raw_link=123,  # type: ignore[arg-type]
+        country="DE",
+    )
+    assert _with_country_fragment(junk) is None
+    assert generate_plain([junk]).count("\n") == 0
+
+
+def test_vmess_long_ps_is_capped_without_a_fragment() -> None:
+    """A vmess name lives in ``ps``, so there is no ``#`` to bound it on.
+
+    Every other scheme's remark is the link fragment and ``_cap_link_fragment``
+    bounds it at 256. A vmess link with no fragment took the early return, so a
+    400-character ``ps`` rode into the published artifact untouched.
+    """
+    import json
+
+    payload = {
+        "v": "2",
+        "ps": "X" * 400,
+        "add": "1.2.3.4",
+        "port": "443",
+        "id": "u",
+        "net": "tcp",
+        "tls": "none",
+    }
+    link = "vmess://" + base64.b64encode(json.dumps(payload).encode()).decode()
+    out = _cap_link_fragment(link)
+    assert out is not None
+    body = json.loads(base64.b64decode(out[len("vmess://") :]).decode())
+    assert len(body["ps"]) == 256
+    # Everything else survives.
+    assert body["add"] == "1.2.3.4"
+    assert body["id"] == "u"
+
+
+def test_vmess_short_ps_is_left_byte_for_byte() -> None:
+    import json
+
+    payload = {"v": "2", "ps": "short", "add": "1.2.3.4", "port": "443", "id": "u"}
+    link = "vmess://" + base64.b64encode(json.dumps(payload).encode()).decode()
+    assert _cap_link_fragment(link) == link
+
+
+def test_vmess_undecodable_payload_is_returned_unchanged() -> None:
+    """A corrupt payload must not be rewritten: that would lose the server."""
+    assert _cap_link_fragment("vmess://not-base64!!") == "vmess://not-base64!!"
+
+
+def test_unsupported_country_is_never_stamped() -> None:
+    """Only a supported ISO code becomes a '#XX' label in the file."""
+    for bad in ("XX", "123", "", "  "):
+        cfg = _cfg("vless://u@a.com:443", bad)  # type: ignore[arg-type]
+        assert _with_country_fragment(cfg) == "vless://u@a.com:443"
+    # A supported code still stamps.
+    assert _with_country_fragment(_cfg("vless://u@a.com:443", "de")) == (
+        "vless://u@a.com:443#DE"
+    )
