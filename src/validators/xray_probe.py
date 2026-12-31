@@ -46,6 +46,17 @@ from src.validators.address_guard import (
     is_blocked_literal,
     resolve_pinned_addresses,
 )
+from src.validators.transfer_probe import (
+    RECONNECT_FALLBACK_URL,
+    TRANSFER_FALLBACK_URL,
+    TRANSFER_PROBE_URL,
+    TRANSFER_PROBE_URLS,
+    TRANSFER_RANGE,
+    is_transfer_reconnect,
+    read_reconnect_response,
+    read_transfer_response,
+    transfer_attempt_urls,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -116,6 +127,14 @@ class _NoVerdictError(Exception):
     it to ``xray_was_checked=False, is_alive=None`` so health history
     records nothing instead of a false failure.
     """
+
+
+class _ProbeTimeoutError(_NoVerdictError):
+    """A tunnel started, but its failed HTTPS requests all timed out."""
+
+
+class _TransferReconnectError(_NoVerdictError):
+    """The tunnel transferred data, but neither reconnect endpoint verified."""
 
 
 class _MalformedDialProxyError(Exception):
@@ -672,7 +691,9 @@ def build_xray_config(
         proxy = _proxy_outbound(dial_proxy_url)
         if proxy is None:
             return None
-        outbound["proxySettings"] = {"tag": "dial-proxy"}
+        # A tag-only proxySettings bypasses internet.Dial in Xray, skipping
+        # the configured transport and REALITY. Chain only the underlying socket.
+        stream.setdefault("sockopt", {})["dialerProxy"] = "dial-proxy"
         outbounds.append(proxy)
 
     return {
@@ -1276,6 +1297,7 @@ async def _https_probe_response(
     socks_port: int | None = None,
     proxy_url: str | None = None,
     verify_tls: bool = True,
+    strict_reconnect: bool = False,
 ) -> tuple[int | None, str]:
     try:
         async with asyncio.timeout(timeout):
@@ -1285,6 +1307,7 @@ async def _https_probe_response(
                 socks_port=socks_port,
                 proxy_url=proxy_url,
                 verify_tls=verify_tls,
+                strict_reconnect=strict_reconnect,
             )
     except TimeoutError:
         logger.warning(
@@ -1293,6 +1316,32 @@ async def _https_probe_response(
             timeout,
         )
         return (None, "")
+
+
+async def _https_transfer_reconnect(
+    *, socks_port: int, probe_url: str, timeout: float, verify_tls: bool
+) -> float | None:
+    """Try two independent reconnect endpoints within one URL budget."""
+    loop = asyncio.get_running_loop()
+    deadline = loop.time() + timeout
+    for url, divisor in ((probe_url, 2), (RECONNECT_FALLBACK_URL, 1)):
+        started = loop.time()
+        remaining = deadline - started
+        if remaining <= 0:
+            break
+        try:
+            result = await _https_probe_response(
+                socks_port=socks_port,
+                probe_url=url,
+                timeout=remaining / divisor,
+                verify_tls=verify_tls,
+                strict_reconnect=True,
+            )
+        except _ProbeTimeoutError:
+            continue
+        if result[0] == 204:
+            return loop.time() - started
+    return None
 
 
 def _address_probe_budget(timeout: float, addresses: Sequence[str]) -> list[float]:
@@ -1310,6 +1359,19 @@ def _address_probe_budget(timeout: float, addresses: Sequence[str]) -> list[floa
     return [share] * count
 
 
+async def _wait_transfer_closed(writer: asyncio.StreamWriter, deadline: float) -> None:
+    """Do not lose a verified body waiting for a peer's TLS close_notify."""
+    remaining = deadline - asyncio.get_running_loop().time()
+    try:
+        # Leave room for the outer deadline, including on the last address.
+        async with asyncio.timeout(max(0.0, min(0.1, remaining / 2))):
+            await writer.wait_closed()
+    except (TimeoutError, asyncio.CancelledError):
+        with contextlib.suppress(Exception):
+            writer.transport.abort()
+        raise
+
+
 async def _https_probe_response_body(
     *,
     probe_url: str,
@@ -1317,6 +1379,7 @@ async def _https_probe_response_body(
     socks_port: int | None,
     proxy_url: str | None,
     verify_tls: bool,
+    strict_reconnect: bool = False,
 ) -> tuple[int | None, str]:
     parsed = urlparse(probe_url)
     host = parsed.hostname
@@ -1328,6 +1391,8 @@ async def _https_probe_response_body(
         logger.warning("Ignoring probe URL %r: invalid port.", probe_url)
         return (None, "")
 
+    loop = asyncio.get_running_loop()
+    url_deadline = loop.time() + timeout
     addresses = await _validated_probe_addresses(host, timeout)
     if not addresses:
         logger.warning(
@@ -1340,22 +1405,25 @@ async def _https_probe_response_body(
     if parsed.query:
         path = f"{path}?{parsed.query}"
     host_header = _http_host_header(host, port)
+    transfer = probe_url in TRANSFER_PROBE_URLS
+    encoding = "Accept-Encoding: identity\r\n" if transfer else ""
+    if probe_url == TRANSFER_FALLBACK_URL:
+        encoding += f"Range: {TRANSFER_RANGE}\r\n"
     request = (
         f"GET {path} HTTP/1.1\r\n"
         f"Host: {host_header}\r\n"
         "User-Agent: vpn-config-parser/1.0\r\n"
+        f"{encoding}"
         "Connection: close\r\n\r\n"
     ).encode("ascii")
-    context = _probe_ssl_context(verify_tls)
-    loop = asyncio.get_running_loop()
-    budgets = _address_probe_budget(timeout, addresses)
+    strict_probe = transfer or strict_reconnect
+    context = _probe_ssl_context(verify_tls or strict_probe)
+    budgets = [] if strict_probe else _address_probe_budget(timeout, addresses)
 
-    async def probe_address(
-        address: str, address_timeout: float
-    ) -> tuple[int | None, str]:
+    async def probe_address(address: str, deadline: float) -> tuple[int | None, str]:
         writer: asyncio.StreamWriter | None = None
         sock: Any | None = None
-        deadline = loop.time() + address_timeout
+        phase = "TLS"
         try:
             remaining = deadline - loop.time()
             if remaining <= 0:
@@ -1363,12 +1431,18 @@ async def _https_probe_response_body(
             if socks_port is not None or proxy_url:
                 from python_socks.async_.asyncio import Proxy
 
+                phase = "SOCKS"
                 proxy = Proxy.from_url(proxy_url or f"socks5://127.0.0.1:{socks_port}")
                 sock = await proxy.connect(
                     dest_host=address,
                     dest_port=port,
                     timeout=remaining,
                 )
+                if strict_probe:
+                    remaining = deadline - loop.time()
+                    if remaining <= 0:
+                        return (None, "")
+                phase = "TLS"
                 reader, writer = await asyncio.wait_for(
                     asyncio.open_connection(
                         sock=sock,
@@ -1389,8 +1463,18 @@ async def _https_probe_response_body(
                 )
             if writer is None:
                 return (None, "")
+            phase = "HTTP request"
             writer.write(request)
             await writer.drain()
+            phase = "HTTP response"
+            if transfer:
+                # The status alone cannot distinguish a usable tunnel from one
+                # that stalls after its first packets. Do not decode binary data.
+                complete = await read_transfer_response(reader, probe_url=probe_url)
+                return (200 if complete else None, "")
+            if strict_reconnect:
+                complete = await read_reconnect_response(reader, probe_url=probe_url)
+                return (204 if complete else None, "")
             buffer = bytearray()
             while len(buffer) < _MAX_PROBE_RESPONSE_BYTES:
                 remaining = deadline - loop.time()
@@ -1412,12 +1496,17 @@ async def _https_probe_response_body(
                 _http_status_code(header),
                 body.decode("utf-8", errors="ignore"),
             )
+        except TimeoutError:
+            if strict_probe:
+                raise
+            return (None, "")
         except Exception as exc:
             logger.warning(
-                "xray probe read failed for %s via %s: %s",
+                "Tunnel probe failed during %s for %s via %s (%s)",
+                phase,
                 redact_proxy_url(probe_url),
                 address,
-                exc,
+                type(exc).__name__,
             )
             return (None, "")
         finally:
@@ -1427,12 +1516,34 @@ async def _https_probe_response_body(
             with contextlib.suppress(Exception):
                 if writer is not None:
                     writer.close()
-                    await writer.wait_closed()
+                    if strict_probe:
+                        await _wait_transfer_closed(writer, deadline)
+                    else:
+                        await writer.wait_closed()
 
-    for address, address_timeout in zip(addresses, budgets, strict=False):
-        result = await probe_address(address, address_timeout)
+    timed_out = 0
+    for index, address in enumerate(addresses):
+        now = loop.time()
+        if strict_probe:
+            # DNS and prior attempts count against one URL deadline. Redistribute
+            # unused time from fast failures among all remaining pinned addresses.
+            if now >= url_deadline:
+                break
+            deadline = now + (url_deadline - now) / (len(addresses) - index)
+            try:
+                # Includes SOCKS, TLS, drain and the entire body, even when a
+                # transport's own connect timeout does not cover every phase.
+                async with asyncio.timeout_at(deadline):
+                    result = await probe_address(address, deadline)
+            except TimeoutError:
+                timed_out += 1
+                continue
+        else:
+            result = await probe_address(address, now + budgets[index])
         if result != (None, ""):
             return result
+    if socks_port is not None and timed_out == len(addresses):
+        raise _ProbeTimeoutError("all tunnel probe addresses timed out")
     return (None, "")
 
 
@@ -1632,7 +1743,7 @@ def _raise_if_timeout_only(
     """
     if failures <= 0 or saw_definitive_failure:
         return
-    raise _NoVerdictError(f"{tool} probe timed out on every URL (last: {url})")
+    raise _ProbeTimeoutError(f"{tool} probe timed out on every URL (last: {url})")
 
 
 async def xray_probe_check(
@@ -1650,6 +1761,7 @@ async def xray_probe_check(
     timeout: float = 12.0,
     startup_timeout: float = 4.0,
     pin_address: bool = True,
+    pinned_offset: int = 0,
     resolve_timeout: float = 5.0,
     per_config_timeout: float | None = None,
     allow_insecure_tls: bool = False,
@@ -1661,6 +1773,8 @@ async def xray_probe_check(
             validated literal (DNS rebinding guard, same as the TCP/TLS
             stages). ``False`` keeps the legacy hostname connect — the
             operator's explicit ``check_hostnames: false`` opt-out.
+        pinned_offset: Start at the next validated address when retrying
+            a transfer that timed out before trying the other addresses.
         per_config_timeout: Hard wall-clock ceiling for the whole probe of
             THIS config, covering every URL attempt and the subprocess.
             Without it a slow chain holds one of the stage's concurrency
@@ -1700,6 +1814,7 @@ async def xray_probe_check(
             timeout=timeout,
             startup_timeout=startup_timeout,
             pin_address=pin_address,
+            pinned_offset=pinned_offset,
             resolve_timeout=resolve_timeout,
             allow_insecure_tls=allow_insecure_tls,
         )
@@ -1719,6 +1834,7 @@ async def xray_probe_check(
                 timeout=timeout,
                 startup_timeout=startup_timeout,
                 pin_address=pin_address,
+                pinned_offset=pinned_offset,
                 resolve_timeout=resolve_timeout,
                 allow_insecure_tls=allow_insecure_tls,
             )
@@ -1750,6 +1866,7 @@ async def _xray_probe_check_body(
     timeout: float = 12.0,
     startup_timeout: float = 4.0,
     pin_address: bool = True,
+    pinned_offset: int = 0,
     resolve_timeout: float = 5.0,
     allow_insecure_tls: bool = False,
 ) -> float | None:
@@ -1800,7 +1917,8 @@ async def _xray_probe_check_body(
     else:
         pinned_addresses = [None]
 
-    for pinned_address in pinned_addresses:
+    offset = pinned_offset % len(pinned_addresses)
+    for pinned_address in pinned_addresses[offset:] + pinned_addresses[:offset]:
         result = await _xray_probe_pinned(
             cfg,
             xray_path=xray_path,
@@ -1941,23 +2059,50 @@ async def _xray_probe_pinned(
                 saw_definitive_failure = False
                 for url in urls:
                     probe_started = time.monotonic()
-                    status_code, body = await _https_probe_response(
-                        socks_port=socks_port,
-                        probe_url=url,
-                        timeout=timeout,
-                        verify_tls=verify_probe_tls,
+                    strict_reconnect = is_transfer_reconnect(url, urls)
+                    after_transfer = (
+                        strict_reconnect
+                        and len(urls) == 2
+                        and urls[0] in TRANSFER_PROBE_URLS
+                        and successes == 1
                     )
+                    reconnect_latency = None
+                    if after_transfer:
+                        reconnect_latency = await _https_transfer_reconnect(
+                            socks_port=socks_port,
+                            probe_url=url,
+                            timeout=timeout,
+                            verify_tls=verify_probe_tls,
+                        )
+                        status_code, body = (
+                            204 if reconnect_latency is not None else None,
+                            "",
+                        )
+                    else:
+                        status_code, body = await _https_probe_response(
+                            socks_port=socks_port,
+                            probe_url=url,
+                            timeout=timeout,
+                            verify_tls=verify_probe_tls,
+                            strict_reconnect=strict_reconnect,
+                        )
                     if proc.returncode is not None:
                         # The child died mid-request: log what it said before
                         # the temp dir and its output go away.
                         _log_probe_stderr(err_fh, tool="Xray", secrets=secrets)
                         _log_probe_stdout(out_fh, tool="Xray", secrets=secrets)
                         raise _NoVerdictError("xray exited during probe")
+                    if after_transfer and reconnect_latency is None:
+                        raise _TransferReconnectError(
+                            "Xray transfer succeeded but neither reconnect verified"
+                        )
                     elapsed = time.monotonic() - probe_started
                     if status_code in accepted:
                         consecutive_full_timeouts = 0
                         successes += 1
-                        success_latency = time.monotonic() - probe_started
+                        success_latency = (
+                            reconnect_latency if after_transfer else elapsed
+                        )
                         outbound_ip = _extract_probe_ip(body)
                         if (
                             outbound_ip
@@ -2282,6 +2427,9 @@ async def validate_configs_xray(
             failures_allowed = attempts - required_attempts
             attempt_successes = 0
             attempt_failures = 0
+            download_failures = 0
+            transfer_timeouts = 0
+            reconnect_unverified = False
             successful_latencies: list[float] = []
             cfg.xray_attempt_successes = 0
             cfg.xray_attempts_per_config = attempts
@@ -2357,7 +2505,9 @@ async def validate_configs_xray(
                         cfg,
                         xray_path=xray_path,
                         probe_url=None,
-                        probe_urls=probe_targets,
+                        probe_urls=transfer_attempt_urls(
+                            probe_targets, download_failures
+                        ),
                         min_probe_successes=min_probe_successes,
                         dial_proxy_url=dial_proxy_url,
                         require_distinct_outbound_ip=require_distinct_outbound_ip,
@@ -2373,6 +2523,7 @@ async def validate_configs_xray(
                         timeout=timeout,
                         startup_timeout=startup_timeout,
                         pin_address=check_hostnames,
+                        pinned_offset=transfer_timeouts,
                         resolve_timeout=resolve_timeout,
                         # A per-config ceiling keeps one slow URL chain from
                         # holding a stage semaphore slot for minutes; the
@@ -2386,12 +2537,24 @@ async def validate_configs_xray(
                     unusable_proxies.add(exc.proxy_url)
                     malformed_skips += 1
                     continue
-                except _NoVerdictError:
-                    # Infra/timeout/DNS-pin: no verdict, not a dead server.
-                    cfg.xray_was_checked = False
-                    cfg.is_alive = None
-                    no_verdict_count += 1
-                    return
+                except _TransferReconnectError:
+                    reconnect_unverified = True
+                    attempt_failures += 1
+                    if attempt_failures > failures_allowed:
+                        break
+                    continue
+                except _NoVerdictError as exc:
+                    if not isinstance(exc, _ProbeTimeoutError) or (
+                        TRANSFER_PROBE_URL not in probe_targets
+                    ):
+                        cfg.xray_was_checked = False
+                        cfg.is_alive = None
+                        no_verdict_count += 1
+                        return
+                    # A stalled download spends one attempt. A later pair of
+                    # successful reconnects can still prove the tunnel works.
+                    transfer_timeouts += 1
+                    probe_latency = None
                 if probe_latency is not None:
                     raw_ms = float(probe_latency) * 1000.0
                     # A via-proxy latency includes the proxy's own dial hop;
@@ -2416,9 +2579,18 @@ async def validate_configs_xray(
                     continue
 
                 attempt_failures += 1
+                download_failures += 1
                 if attempt_failures > failures_allowed:
                     break
 
+            if (
+                transfer_timeouts or reconnect_unverified
+            ) and attempt_successes < required_attempts:
+                # Inconclusive attempts must never poison the health history.
+                cfg.xray_was_checked = False
+                cfg.is_alive = None
+                no_verdict_count += 1
+                return
             if malformed_skips >= attempts:
                 # Every attempt of this config was skipped for the same reason —
                 # the pool entries it could use are malformed. The config was
@@ -2601,29 +2773,18 @@ async def validate_configs_xray(
                     if not task.done():
                         task.cancel()
                 done_task.cancel()
+            # Pending workers are already unwinding. Keep shutdown from
+            # cancelling them again while they terminate their child process.
             try:
-                results = await gather_task
+                results = await asyncio.shield(gather_task)
             except asyncio.CancelledError:
-                for task in tasks:
-                    if not task.done():
-                        task.cancel()
-                with contextlib.suppress(asyncio.CancelledError):
-                    await gather_task
+                await gather_task
                 raise
-            # Reap the watcher: cancel() only requests cancellation, and
-            # returning with a not-yet-finished task leaks it past the stage.
-            with contextlib.suppress(asyncio.CancelledError):
-                await done_task
+            finally:
+                await asyncio.gather(done_task, return_exceptions=True)
         else:
-            try:
-                results = await asyncio.gather(*tasks, return_exceptions=True)
-            except asyncio.CancelledError:
-                for task in tasks:
-                    if not task.done():
-                        task.cancel()
-                with contextlib.suppress(asyncio.CancelledError):
-                    await asyncio.gather(*tasks, return_exceptions=True)
-                raise
+            # With no prior early stop, gather cancels and reaps its own workers.
+            results = await asyncio.gather(*tasks, return_exceptions=True)
     finally:
         # An external cancellation (runner shutdown) must not strand the
         # heartbeat task: it would keep sleeping until the loop closes.

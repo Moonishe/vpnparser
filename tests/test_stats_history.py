@@ -493,16 +493,16 @@ def test_checked_falls_back_when_the_enabled_backend_never_ran() -> None:
 
 
 @pytest.mark.parametrize(
-    "body",
+    "error",
     [
-        # An integer literal past CPython's 4300-digit conversion limit makes
-        # json.loads raise ValueError (not JSONDecodeError).
-        '[{"a": ' + "1" * 5000 + "}]",
-        # Nesting deeper than the recursion limit raises RecursionError.
-        "[" * 5000 + "]" * 5000,
+        ValueError("integer exceeds the conversion limit"),
+        RecursionError("maximum JSON nesting exceeded"),
     ],
+    ids=["integer conversion", "nesting"],
 )
-def test_a_syntax_valid_but_unusable_history_self_heals(tmp_path, caplog, body) -> None:
+def test_a_syntax_valid_but_unusable_history_self_heals(
+    tmp_path, caplog, monkeypatch, error
+) -> None:
     """Both shapes escaped the loader and left the file corrupt forever.
 
     The caller swallowed the exception, the file survived in the Actions
@@ -512,6 +512,11 @@ def test_a_syntax_valid_but_unusable_history_self_heals(tmp_path, caplog, body) 
 
     caplog.set_level("WARNING")
     target = tmp_path / "stats-history.json"
-    target.write_text(body, encoding="utf-8")
+    target.write_text("[]", encoding="utf-8")
+
+    def fail_decode(*args, **kwargs):
+        raise error
+
+    monkeypatch.setattr(stats_history_module.json, "loads", fail_decode)
     assert load_stats_history(str(target)) == []
     assert "Cannot read stats history" in caplog.text

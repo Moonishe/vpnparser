@@ -355,7 +355,9 @@ Local `.env` files are loaded automatically when `python-dotenv` is installed.
 | `XRAY_EXECUTABLE` | Xray-core binary for the L3 probe. Relative paths resolve from the project root, bare names from `PATH`. With `xray_required: true` and no binary the liveness stage drops everything |
 | `XRAY_LOCATION_ASSET` | Directory with `geoip.dat`/`geosite.dat`, read by the Xray binary itself (optional) |
 | `SINGBOX_EXECUTABLE` | sing-box binary for the QUIC probe (hysteria2/tuic — Xray cannot dial them). Same resolution rules as `XRAY_EXECUTABLE` |
-| `TELEGRAM_BOT_AUTHOR` | Handle credited in the notification intro (default: `@dutysissy`) |
+| `TELEGRAM_BOT_AUTHOR` | Handle linked in the notification header (default: `@kyosui`) |
+| `TELEGRAM_EDIT_REPORT` | Set to `1` to update the same Telegram report across runs |
+| `TELEGRAM_REPORT_MESSAGE_ID` | Optional initial message ID for the recurring report |
 | `VPNPARSER_PROJECT_ROOT` | Explicit project-root override for an installed `vpnparser` launched outside the checkout; relative settings, sources, `.env` and output paths resolve from this root |
 
 ---
@@ -421,7 +423,7 @@ falls back to 5, `max_configs_in_output` to 500, `xray_max_alive` to 0):
 | `validator` | `tls_per_config_timeout_seconds` | `90` | Hard ceiling for ONE config's whole TLS check, all proxy/SNI/address attempts included (0 = derive from `tls_timeout_seconds`); an exhausted ceiling records no verdict |
 | `validator` | `tls_verify_certificates` | `false` | Standalone TLS handshake verifies the certificate and hostname when `true`; `false` checks only that the handshake completes. This key cannot loosen the L3 policy for link-level `insecure`/pins described above. |
 | `validator` | `allow_insecure_tls` | `false` (unset) | The one opt-in that accepts a link asking to skip certificate verification. `false`: such a link is refused by the L3 probes and withheld from both output twins. `true`: Xray/sing-box dial it with the bypass and the twins publish it (`skip-cert-verify: true`), so every subscriber inherits that trust downgrade — counted in `run-summary.json` (`tls_policy`). A certificate pin always wins over the bypass. Never enabled in the shipped config. |
-| `validator` | `xray_max_alive_by_list`, `xray_concurrency` | `300`, `24` | Xray probe limits |
+| `validator` | `xray_max_alive_by_list`, `xray_concurrency` | `100`, `24` | Xray probe limits |
 | `validator` | `xray_required` | `true` | Drop everything when Xray cannot run (see `XRAY_EXECUTABLE`) |
 | `validator` | `xray_timeout_seconds`, `xray_startup_timeout_seconds` | `15`, `5` | Per-URL and per-spawn timeouts |
 | `validator` | `xray_attempts_per_config`, `xray_min_attempt_successes` | `3`, `2` | Attempts and successes before the verdict exists |
@@ -437,7 +439,7 @@ falls back to 5, `max_configs_in_output` to 500, `xray_max_alive` to 0):
 | `validator` | `min_alive_to_filter`, `fail_open_on_low_alive` | `10`, `false` | Low-live thresholds |
 | `validator` | `geoip_enabled` | `true` | IP→country enrichment (offline `geoip_mmdb_file` first, `geoip_api_url` fallback) |
 | `validator` | `geoip_requests_per_minute`, `geoip_max_lookups` | `40`, `300` | GeoIP rate limit and per-run lookup cap (extra configs keep `country=None`) |
-| `aggregator` | `max_configs_in_output` | `300` | Cap for the combined output and default budget for the mix. `0` means unlimited. The strict settings schema rejects negative values. |
+| `aggregator` | `max_configs_in_output` | `100` | Cap for the combined output and default budget for the mix. `0` means unlimited. The strict settings schema rejects negative values. |
 | `aggregator` | `max_per_country` | `200` | Per-country cap in the combined output |
 | `publisher` | `output_file` | `output/subscription.txt` | Combined output path |
 | `publisher` | `mix_blacklist_count`, `mix_whitelist_count` | `–` (code default) | Independent positive targets for the mix. Explicit targets can raise the total above the default budget. Without overrides, an odd capped budget gives the extra slot to the whitelist. In unlimited mode, each side without a positive override uses all eligible unique candidates. |
@@ -539,7 +541,7 @@ dependabot cannot do:
 - Fetch failures are isolated per source -- one dead upstream does not fail
   the whole run.
 - Blacklist output keeps only `DE`, `FI`, `NL`, `US`, `GB`, `FR`, `JP`, `CA`.
-- Whitelist is capped by `aggregator.max_configs_in_output` (300) with an 80% RU / 20% EU split (`whitelist_ru_ratio: 0.8`).
+- Whitelist is capped by `aggregator.max_configs_in_output` (100) with an 80% RU / 20% EU split (`whitelist_ru_ratio: 0.8`).
 - LLM fallback ([DashScope Qwen](https://dashscope.aliyun.com)) can extract
   links from pages where regex parsing fails. Disabled by default
   (`llm.enabled: false`); the key in `LLM_API_KEY` must match `llm.provider`.

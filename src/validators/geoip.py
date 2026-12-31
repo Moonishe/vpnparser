@@ -866,13 +866,14 @@ async def enrich_configs_geoip_offline(
         async with group_lock:
             by_ip.setdefault(ip, []).append(cfg)
 
-    resolved = await asyncio.gather(
-        *(_resolve_one(c) for c in configs),
-        return_exceptions=True,
-    )
-    _warn_about_failures(list(resolved), "address resolution")
-
     try:
+        # The reader is already open while DNS is pending. Cancellation of
+        # the batch must release it even if no lookup has started yet.
+        resolved = await asyncio.gather(
+            *(_resolve_one(c) for c in configs),
+            return_exceptions=True,
+        )
+        _warn_about_failures(list(resolved), "address resolution")
         for ip, targets in by_ip.items():
             try:
                 record = reader.get(ip)

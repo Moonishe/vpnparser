@@ -587,7 +587,44 @@ def test_build_xray_config_with_dial_proxy(cfg_vless: Config) -> None:
         cfg_vless, socks_port=10800, dial_proxy_url="socks5://10.0.0.1:1080"
     )
     assert r is not None and len(r["outbounds"]) == 2
-    assert r["outbounds"][0]["proxySettings"]["tag"] == "dial-proxy"
+    vpn, proxy = r["outbounds"]
+    assert "proxySettings" not in vpn
+    assert vpn["streamSettings"]["sockopt"]["dialerProxy"] == proxy["tag"]
+
+
+@pytest.mark.parametrize(
+    ("network", "security"),
+    [("ws", "tls"), ("tcp", "reality"), ("grpc", "tls"), ("xhttp", "reality")],
+)
+def test_dial_proxy_preserves_transport_and_pinned_address(
+    network: str, security: str
+) -> None:
+    cfg = _make_cfg(
+        address="vpn.example.com",
+        network=network,
+        security=security,
+        sni="sni.example.com",
+        pbk="public-key" if security == "reality" else None,
+        path="/test",
+    )
+    direct = build_xray_config(cfg, 10800, pinned_address="93.184.216.34")
+    chained = build_xray_config(
+        cfg,
+        10800,
+        pinned_address="93.184.216.34",
+        dial_proxy_url="socks5://proxy.example:1080",
+    )
+    assert direct is not None and chained is not None
+    (plain,) = direct["outbounds"]
+    vpn, proxy = chained["outbounds"]
+    assert "proxySettings" not in vpn
+    assert "sockopt" not in plain["streamSettings"]
+    assert vpn["streamSettings"] == {
+        **plain["streamSettings"],
+        "sockopt": {"dialerProxy": proxy["tag"]},
+    }
+    assert vpn["settings"]["vnext"][0]["address"] == "93.184.216.34"
+    assert vpn["streamSettings"][f"{security}Settings"]["serverName"] == cfg.sni
 
 
 def test_build_xray_config_bad_proxy(cfg_vless: Config) -> None:
@@ -3840,6 +3877,37 @@ async def test_https_probe_breaks_when_deadline_already_passed(monkeypatch) -> N
     reader.read.assert_not_awaited()
 
 
+@pytest.mark.asyncio
+async def test_https_probe_moves_on_when_drain_spends_address_budget(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A slow write must leave the second address its share of the timeout."""
+    loop = asyncio.get_running_loop()
+    clock = ManualClock(loop.time())
+    monkeypatch.setattr(loop, "time", clock.monotonic)
+    addresses = ["93.184.216.34", "93.184.216.35"]
+    monkeypatch.setattr(
+        xray_probe, "_validated_probe_addresses", AsyncMock(return_value=addresses)
+    )
+    slow_reader, slow_writer = AsyncMock(), MagicMock()
+    slow_writer.drain = AsyncMock(side_effect=lambda: clock.advance(5.1))
+    slow_writer.wait_closed = AsyncMock()
+    reader = _reader_returning_once(b"HTTP/1.1 204 No Content\r\n\r\n")
+    writer = MagicMock()
+    writer.drain = AsyncMock()
+    writer.wait_closed = AsyncMock()
+    connect = AsyncMock(side_effect=[(slow_reader, slow_writer), (reader, writer)])
+    monkeypatch.setattr(asyncio, "open_connection", connect)
+
+    assert await _https_probe_response(
+        probe_url="https://example.com", timeout=10.0
+    ) == (204, "")
+    assert [call.args[0] for call in connect.await_args_list] == addresses
+    slow_reader.read.assert_not_awaited()
+    slow_writer.wait_closed.assert_awaited_once()
+    writer.wait_closed.assert_awaited_once()
+
+
 def test_stream_settings_rejects_tls_options_on_non_tls_security() -> None:
     pin = "aabbccddeeff00112233445566778899aabbccddeeff00112233445566778899"
     assert _stream_settings(_make_cfg(security="none", tls_insecure=True)) is None
@@ -4466,6 +4534,22 @@ def test_probe_output_secrets_cover_credentials_and_proxy_userinfo() -> None:
     assert xray_probe._probe_output_secrets(cfg, "socks5://[bad:1080") == (
         "vpn-password-9",
     )
+
+
+def test_probe_output_masks_singbox_obfuscation_password() -> None:
+    cfg = _make_cfg(
+        protocol="hysteria2",
+        uuid_or_password="auth-test-value",
+        obfs="salamander",
+        obfs_password="obfs-test-value",
+    )
+    secrets = xray_probe._probe_output_secrets(cfg, None)
+    redacted = xray_probe._redact_probe_output(
+        "salamander failed: obfs-test-value, user auth-test-value", secrets
+    )
+    assert "obfs-test-value" not in redacted
+    assert "auth-test-value" not in redacted
+    assert "salamander failed" in redacted
 
 
 def test_malformed_proxy_is_reported_once_per_url(caplog) -> None:

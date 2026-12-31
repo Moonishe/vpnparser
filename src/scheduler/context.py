@@ -6,11 +6,40 @@ polluting the orchestrator.
 
 from __future__ import annotations
 
+from collections import Counter
 from dataclasses import dataclass, field
 from typing import Any
 
 from src.parsers.base import Config
 from src.scheduler.settings import Settings
+
+_ConfigKey = tuple[str, str, int, str]
+
+
+@dataclass(repr=False)
+class RuSourceContribution:
+    """Run-local provenance. Only aggregate counts may enter a summary."""
+
+    eligible: dict[tuple[str, str], set[_ConfigKey]] = field(default_factory=dict)
+    passed: set[_ConfigKey] = field(default_factory=set)
+    combined: set[_ConfigKey] = field(default_factory=set)
+
+    def summary(self) -> dict[str, dict[str, dict[str, int]]]:
+        # Match across lists: a mirror must get credit even if deduplication
+        # chose another source's copy to probe or write.
+        owners = Counter(key for keys in self.eligible.values() for key in keys)
+        report: dict[str, dict[str, dict[str, int]]] = {}
+        for (name, group), keys in self.eligible.items():
+            exclusive = {key for key in keys if owners[key] == 1}
+            report.setdefault(name, {})[group] = {
+                "eligible": len(keys),
+                "exclusive": len(exclusive),
+                "shared": len(keys) - len(exclusive),
+                "passed": len(keys & self.passed),
+                "combined": len(keys & self.combined),
+                "combined_exclusive": len(exclusive & self.combined),
+            }
+        return report
 
 
 @dataclass
@@ -34,6 +63,7 @@ class PipelineContext:
     health_history: dict[str, Any] | None = None
     proxy_health_history: Any = None
     proxy_health_file: str | None = None
+    ru_contribution: RuSourceContribution | None = None
 
 
 @dataclass

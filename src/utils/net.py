@@ -810,7 +810,7 @@ class PinnedAsyncTransport(httpx.AsyncBaseTransport):
             host,
             timeout=self._request_resolve_timeout(request),
         )
-        if answers is None or not answers:
+        if answers is None:
             raise self._refusal(host)
 
         validated: list[str] = []
@@ -826,8 +826,6 @@ class PinnedAsyncTransport(httpx.AsyncBaseTransport):
                 raise self._refusal(host)
             if canonical not in validated:
                 validated.append(canonical)
-        if not validated:
-            raise self._refusal(host)
         return validated[: self._max_addresses]
 
     @staticmethod
@@ -906,7 +904,8 @@ class PinnedAsyncTransport(httpx.AsyncBaseTransport):
                     raise
         if last_error is not None:
             raise last_error
-        raise RuntimeError
+        # A resolver can return an empty list without raising a DNS error.
+        raise self._refusal(host)
 
     async def aclose(self) -> None:
         await self._transport.aclose()

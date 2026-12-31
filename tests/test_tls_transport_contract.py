@@ -768,6 +768,42 @@ def test_header_on_a_non_tcp_transport_is_refused() -> None:
     assert "plain TCP" in verdict.reason
 
 
+def test_raw_transport_preserves_reality_and_deduplicates_with_tcp() -> None:
+    assert normalize_transport(" RAW ") == "tcp"
+    link = (
+        f"vless://{_UUID}@a.example:443?type=raw&security=reality"
+        "&sni=cdn.example&fp=chrome&pbk=test-key&sid=abcd&flow=xtls-rprx-vision"
+    )
+    cfg = _parse(link)
+    tcp = _parse(link.replace("type=raw", "type=tcp"))
+    assert cfg.network == "tcp"
+    assert cfg.raw_link == link
+    assert cfg.dedup_key == tcp.dedup_key
+    assert cfg.flow == "xtls-rprx-vision"
+    stream = _stream_settings(cfg)
+    assert stream is not None and stream == _stream_settings(tcp)
+    assert stream["network"] == "tcp"
+    assert stream["realitySettings"]["serverName"] == "cdn.example"
+    assert stream["realitySettings"]["shortId"] == "abcd"
+
+
+def test_raw_transport_preserves_http_header_and_rejects_unknown_headers() -> None:
+    link = f"vless://{_UUID}@a.example:443?type=raw&path=/t&host=cdn.example"
+    cfg = _parse(link + "&headerType=http")
+    stream = _stream_settings(cfg)
+    assert stream is not None
+    request = stream["tcpSettings"]["header"]["request"]
+    assert request["path"] == ["/t"]
+    assert request["headers"] == {"Host": ["cdn.example"]}
+
+    refused = _parse(link + "&headerType=unknown")
+    assert refused.header_type == "unknown"
+    assert not is_xray_supported(refused)
+    assert not publish_gate(refused).allowed
+    assert _clash(refused) is None
+    assert refused.raw_link not in generate_plain([refused])
+
+
 def test_absent_transport_means_plain_tcp() -> None:
     """A hand-built Config with no transport is the plain-TCP default.
 

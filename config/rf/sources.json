@@ -1,0 +1,63 @@
+{
+  "sources": [
+    {
+      "name": "freegate-all",
+      "list_type": "blacklist",
+      "type": "url",
+      "url": "https://raw.githubusercontent.com/notsawadawa177/vpn-keys-checker/subs/all.txt",
+      "enabled": true
+    },
+    {
+      "name": "igareck-black-vless-mobile",
+      "list_type": "blacklist",
+      "type": "url",
+      "url": "https://raw.githubusercontent.com/igareck/vpn-configs-for-russia/main/BLACK_VLESS_RUS_mobile.txt",
+      "enabled": true
+    },
+    {
+      "name": "freegate-whitelist",
+      "list_type": "whitelist",
+      "type": "url",
+      "url": "https://raw.githubusercontent.com/notsawadawa177/vpn-keys-checker/subs/whitelist.txt",
+      "enabled": true
+    },
+    {
+      "name": "tiagorrg-vless-checker-black",
+      "list_type": "blacklist",
+      "type": "url",
+      "format": "vless-checker",
+      "url": "https://raw.githubusercontent.com/tiagorrg/vless-checker/main/docs/keys.json",
+      "enabled": true
+    },
+    {
+      "name": "tiagorrg-vless-checker-white",
+      "list_type": "whitelist",
+      "type": "url",
+      "format": "vless-checker",
+      "url": "https://raw.githubusercontent.com/tiagorrg/vless-checker/main/docs/keys.json",
+      "enabled": true
+    },
+    {
+      "name": "myapp-mobile",
+      "list_type": "whitelist",
+      "type": "url",
+      "url": "https://raw.githubusercontent.com/indelingDanil/MyAppVPN-subs/output/mobile.txt",
+      "enabled": true
+    },
+    {
+      "name": "igareck-white-vless-reality-mobile",
+      "list_type": "whitelist",
+      "type": "url",
+      "url": "https://raw.githubusercontent.com/igareck/vpn-configs-for-russia/main/Vless-Reality-White-Lists-Rus-Mobile.txt",
+      "default_country": "RU",
+      "enabled": true
+    },
+    {
+      "name": "myapp-reality",
+      "list_type": "blacklist",
+      "type": "url",
+      "url": "https://raw.githubusercontent.com/indelingDanil/MyAppVPN-subs/output/reality.txt",
+      "enabled": false
+    }
+  ]
+}

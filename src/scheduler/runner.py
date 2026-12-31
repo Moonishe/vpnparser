@@ -39,7 +39,7 @@ import yaml
 from src.aggregator.output import is_publishable, is_watermark_vmess
 from src.parsers.base import Config
 from src.publisher.github import GitHubPublishError, PublishOutcome
-from src.scheduler.context import PipelineContext, PipelineState
+from src.scheduler.context import PipelineContext, PipelineState, RuSourceContribution
 from src.scheduler.health_history import HealthHistory
 from src.scheduler.settings import Settings, load_settings, load_settings_strict
 from src.scheduler.stages.aggregate import DEFAULT_MAX_CONFIGS_IN_OUTPUT, Aggregator
@@ -49,7 +49,7 @@ from src.scheduler.stages.filter import (
     PreprocessFilter,
 )
 from src.scheduler.stages.liveness import LivenessValidator
-from src.scheduler.stages.parse import LinkParser
+from src.scheduler.stages.parse import LinkParser, _result_name
 from src.scheduler.stages.quality import QualityFilter
 from src.scheduler.stages.write import OutputWriter
 from src.scheduler.stats_history import canonical_liveness_counts
@@ -587,6 +587,7 @@ class PipelineRunner:
         try:
             return await self._pipeline_body(results, output_file, publish)
         finally:
+            self._context.ru_contribution = None
             # A cancellation arriving during a save must not skip the other
             # one: the verdicts of this run are the only thing kept from it.
             # Both saves are attempted and a BaseException (CancelledError is
@@ -613,6 +614,12 @@ class PipelineRunner:
         publish: bool,
     ) -> int:
         start = self._prepare_run_state()
+        if self._section("validator").get("ru_transfer_check") is True:
+            contribution = RuSourceContribution()
+            for result in results:
+                source_list = normalize_list_type(getattr(result, "list_type", "mixed"))
+                contribution.eligible[(_result_name(result), source_list)] = set()
+            self._context.ru_contribution = contribution
 
         if not results:
             logger.warning("No source results fetched — pipeline produced nothing.")
@@ -662,6 +669,10 @@ class PipelineRunner:
         validated_by_list = await self._validate_liveness_by_list(
             preprocessed_by_list,
         )
+        if self._context.ru_contribution is not None:
+            self._context.ru_contribution.passed = {
+                cfg.dedup_key for group in validated_by_list.values() for cfg in group
+            }
         preprocessed_by_list = validated_by_list
         if not preprocessed_by_list:
             logger.warning("No configs survived liveness validation.")
@@ -1535,6 +1546,12 @@ class PipelineRunner:
         reports on a written file spells it out, so no second spelling can drift.
         """
         allow_insecure_tls = self._writer.allow_insecure_tls
+        if name == "combined" and self._context.ru_contribution is not None:
+            self._context.ru_contribution.combined = {
+                cfg.dedup_key
+                for cfg in configs
+                if is_publishable(cfg, allow_insecure_tls=allow_insecure_tls)
+            }
         country_counts = Counter(
             str(cfg.country).upper()
             for cfg in configs
@@ -1948,12 +1965,16 @@ class PipelineRunner:
             "validation": validation,
             "settings_file": self._repo_path_for(self.settings_path)
             or Path(self.settings_path).name,
+            "sources_file": self._repo_path_for(self.sources_path)
+            or Path(self.sources_path).name,
             "telegram": {
                 key: value
                 for key, value in self._section("telegram").items()
                 if key in {"alert_min_alive", "enabled"}
             },
         }
+        if self._context.ru_contribution is not None:
+            payload["sources"]["by_source"] = self._context.ru_contribution.summary()
         # Certificate-verification / transport policy outcome, recorded by the
         # write stage over the pool it published. Only present once a pool
         # existed to decide about, so an empty run's summary is unchanged.

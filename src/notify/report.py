@@ -226,7 +226,7 @@ def _publish_state(
 
 def _format_publish_headline(state: str) -> str:
     headlines = {
-        "published": "Конфиг опубликован",
+        "published": "Подписка обновлена",
         "metadata_only": "Метаданные опубликованы, подписка не изменилась",
         "unchanged": "Конфиги не изменились",
         "failed": "Публикация не удалась",
@@ -535,6 +535,19 @@ def _format_trend_alert(status_file: str = "") -> str:
     if prev_pool >= 6 and cur_pool * 2 < prev_pool:
         lines.append(f"🧦 Прокси-пул просел: {_b(cur_pool)} против {_b(prev_pool)}")
     return "\n".join(lines)
+
+
+def _format_manual_import_check(summary: dict[str, Any]) -> str:
+    imported = summary.get("manual_import")
+    if not isinstance(imported, dict):
+        return ""
+    count = imported.get("validated_count")
+    if type(count) is not int or count <= 0:
+        return ""
+    return (
+        f"{_b('🧪 Проверка из РФ')}: добавлено {_b(count)} проверенных конфигов. "
+        "Прежние записи сохранены и в этот прогон не входили."
+    )
 
 
 def _format_validation_section(summary: dict[str, Any]) -> str:

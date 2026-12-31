@@ -22,6 +22,7 @@ from __future__ import annotations
 
 import hashlib
 import logging
+from collections import Counter
 from typing import Any
 
 import yaml
@@ -36,6 +37,7 @@ from src.parsers.base import (
     publish_gate,
     tcp_http_obfuscated,
 )
+from src.parsers.vmess import _alter_id
 from src.utils.paths import write_text_atomic
 
 logger = logging.getLogger(__name__)
@@ -416,32 +418,16 @@ def config_to_clash_proxy(
     elif protocol == "vmess":
         proxy["type"] = "vmess"
         proxy["uuid"] = cfg.uuid_or_password
-        raw_aid = cfg.alter_id
-        if isinstance(raw_aid, bool):
-            # A bool is not a numeric alterId: int(True) == 1 would publish
-            # a working-looking entry for junk input instead of skipping it.
-            # Checked before `== 0` because False == 0 in Python.
-            return None
-        if raw_aid is None or raw_aid in (0, "0"):
+        raw_aid: object = cfg.alter_id
+        if raw_aid is None or (isinstance(raw_aid, str) and not raw_aid.strip()):
             proxy["alterId"] = 0
-        elif isinstance(raw_aid, int):
-            proxy["alterId"] = raw_aid
-        elif isinstance(raw_aid, float):
-            if not raw_aid.is_integer():
-                return None
-            proxy["alterId"] = int(raw_aid)
         else:
-            try:
-                text = str(raw_aid).strip()
-                if not text:
-                    proxy["alterId"] = 0
-                else:
-                    digits = text.lstrip("+-")
-                    if not digits or not digits.isascii() or not digits.isdigit():
-                        return None
-                    proxy["alterId"] = int(digits)
-            except (TypeError, ValueError):
+            # Use the parser's range and spelling rules even for hand-built
+            # configs. Stripping signs used to turn an invalid "-64" into 64.
+            aid = _alter_id(raw_aid)
+            if aid is None:
                 return None
+            proxy["alterId"] = aid
         proxy["cipher"] = "auto"
         if cfg.fp:
             # The probe validated the config with this uTLS fingerprint;
@@ -571,6 +557,7 @@ def configs_to_clash(
     configs: list[Config],
     *,
     allow_insecure_tls: bool = False,
+    country_counts: Counter[str] | None = None,
 ) -> list[dict[str, Any]]:
     """Convert configs to Mihomo proxy entries, skipping inexpressible ones.
 
@@ -599,6 +586,8 @@ def configs_to_clash(
             continue
         if proxy is not None:
             proxies.append(proxy)
+            if country_counts is not None and cfg.country:
+                country_counts[str(cfg.country).upper()] += 1
     return proxies
 
 
@@ -624,6 +613,7 @@ def write_clash_subscription(
     output_file: str,
     *,
     allow_insecure_tls: bool = False,
+    country_counts: Counter[str] | None = None,
 ) -> int:
     """Write the Mihomo YAML proxy list; returns the proxy count.
 
@@ -650,7 +640,12 @@ def write_clash_subscription(
     as if it were this run's output. Letting the exception reach the stage
     makes it empty the file and drop the path from publication instead.
     """
-    proxies = configs_to_clash(configs, allow_insecure_tls=allow_insecure_tls)
+    # Count the accepted entries in the same conversion pass. Do not expose
+    # counts for an unwritten document if serialization or the write fails.
+    counts: Counter[str] = Counter()
+    proxies = configs_to_clash(
+        configs, allow_insecure_tls=allow_insecure_tls, country_counts=counts
+    )
     document: dict[str, Any] = {"proxies": proxies}
     # Serialize then delegate to the atomic writer so a crash mid-write cannot
     # publish a broken YAML file.
@@ -661,4 +656,6 @@ def write_clash_subscription(
         default_flow_style=False,
     )
     write_text_atomic(output_file, payload, encoding="utf-8")
+    if country_counts is not None:
+        country_counts.update(counts)
     return len(proxies)

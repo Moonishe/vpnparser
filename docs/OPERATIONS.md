@@ -204,6 +204,15 @@ exit `0`, including unchanged and metadata-only runs. Missing credentials or
 fails makes the step fail. A dispatch with `skip_publish: true` sends no
 notification.
 
+The workflow edits one Telegram report and caches its message ID across runs.
+Set the repository variable `TELEGRAM_REPORT_MESSAGE_ID` to adopt an existing
+message sent by the bot in the configured chat or to seed the ID after cache
+expiry. When the stored message has been deleted, the bot posts a replacement.
+Update the repository variable if it still points to the deleted message.
+Transient delivery errors fail the step without creating a follow-up post.
+Use **Update Configs → Run workflow → report** on the default branch to refresh
+Telegram from the published files without revalidating or republishing them.
+
 1. Check the local count in `Verify output`, then read `publish.published` and
    `publish.failed_paths` in the final local summary. Use
    `git log -1 --format=%cI -- output/subscription.txt`

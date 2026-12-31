@@ -799,130 +799,6 @@ class TestCountCountriesFromFile:
         assert result == {}
 
 
-# ── _load_facts_history ─────────────────────────────────────────────────
-
-
-class TestLoadFactsHistory:
-    """Cover lines 545-555."""
-
-    def test_file_not_found_returns_empty(self, tmp_path, monkeypatch) -> None:
-        monkeypatch.setattr(
-            telegram_module,
-            "resolve_safe_output_path",
-            lambda p: tmp_path / "nonexistent.json",
-        )
-        assert telegram_module._load_facts_history() == []
-
-    def test_json_decode_error_returns_empty(self, tmp_path, monkeypatch) -> None:
-        f = tmp_path / "facts_history.json"
-        f.write_text("not json", encoding="utf-8")
-        monkeypatch.setattr(
-            telegram_module,
-            "resolve_safe_output_path",
-            lambda p: f,
-        )
-        assert telegram_module._load_facts_history() == []
-
-    def test_other_exception_returns_empty(self, tmp_path, monkeypatch) -> None:
-        monkeypatch.setattr(
-            telegram_module,
-            "resolve_safe_output_path",
-            lambda p: (_ for _ in ()).throw(OSError("boom")),
-        )
-        assert telegram_module._load_facts_history() == []
-
-    def test_non_list_data_returns_empty(self, tmp_path, monkeypatch) -> None:
-        f = tmp_path / "facts_history.json"
-        f.write_text('"string"', encoding="utf-8")
-        monkeypatch.setattr(
-            telegram_module,
-            "resolve_safe_output_path",
-            lambda p: f,
-        )
-        assert telegram_module._load_facts_history() == []
-
-    def test_non_string_entries_are_dropped(self, tmp_path, monkeypatch) -> None:
-        """A hand-edited or older-format history must not crash the rotation.
-
-        The file is a tracked repository artifact, so it can hold anything: a
-        number, an object, ``null``. The rotation calls ``.lower()`` on every
-        entry it reads, so a single such element aborted the whole
-        notification with an ``AttributeError`` raised several frames away
-        from the unreadable file. Non-strings are dropped instead, which only
-        costs one rotation entry.
-        """
-        f = tmp_path / "facts_history.json"
-        f.write_text(
-            json.dumps(["kept fact", 42, None, {"a": 1}, ["nested"]]),
-            encoding="utf-8",
-        )
-        monkeypatch.setattr(
-            telegram_module,
-            "resolve_safe_output_path",
-            lambda p: f,
-        )
-        assert telegram_module._load_facts_history() == ["kept fact"]
-        # And the rotation survives it end to end.
-        assert isinstance(telegram_module._generate_fun_fact(save=False), str)
-
-    def test_all_non_string_entries_yield_an_empty_history(
-        self, tmp_path, monkeypatch
-    ) -> None:
-        f = tmp_path / "facts_history.json"
-        f.write_text(json.dumps([1, 2, 3]), encoding="utf-8")
-        monkeypatch.setattr(
-            telegram_module,
-            "resolve_safe_output_path",
-            lambda p: f,
-        )
-        assert telegram_module._load_facts_history() == []
-
-
-# ── _save_fact ──────────────────────────────────────────────────────────
-
-
-class TestSaveFact:
-    """Cover lines 560-570."""
-
-    def test_save_fact_success(self, tmp_path, monkeypatch) -> None:
-        f = tmp_path / "facts_history.json"
-        monkeypatch.setattr(
-            telegram_module,
-            "resolve_safe_output_path",
-            lambda p: f,
-        )
-        telegram_module._save_fact("test fact")
-        data = json.loads(f.read_text(encoding="utf-8"))
-        assert "test fact" in data
-
-    def test_save_fact_exception_logged(self, monkeypatch, caplog) -> None:
-        monkeypatch.setattr(
-            telegram_module,
-            "resolve_safe_output_path",
-            lambda p: (_ for _ in ()).throw(PermissionError("denied")),
-        )
-        caplog.set_level("WARNING")
-        telegram_module._save_fact("test fact")
-        assert "Could not save fact history" in caplog.text
-
-    def test_save_fact_truncates_history(self, tmp_path, monkeypatch) -> None:
-        f = tmp_path / "facts_history.json"
-        existing = [f"fact-{i}" for i in range(49)]
-        f.write_text(json.dumps(existing), encoding="utf-8")
-        monkeypatch.setattr(
-            telegram_module,
-            "resolve_safe_output_path",
-            lambda p: f,
-        )
-        telegram_module._save_fact("new fact")
-        data = json.loads(f.read_text(encoding="utf-8"))
-        assert len(data) <= 50
-        assert "new fact" in data
-
-
-# ── _call_llm ────────────────────────────────────────────────────────
-
-
 class FakeResponse:
     """Reusable fake HTTP response for urllib."""
 
@@ -938,47 +814,6 @@ class FakeResponse:
 
     def __exit__(self, *args: object) -> None:
         return None
-
-
-# ── _generate_fun_fact ──────────────────────────────────────────────────
-
-
-class TestGenerateFunFact:
-    """Rotation over static facts, deduplicated against saved history."""
-
-    def test_returns_fact_and_saves_it(self, monkeypatch) -> None:
-        monkeypatch.setattr(telegram_module, "_load_facts_history", lambda: [])
-        saved = []
-        monkeypatch.setattr(telegram_module, "_save_fact", lambda f: saved.append(f))
-        result = telegram_module._generate_fun_fact()
-        assert isinstance(result, str)
-        assert len(result) > 0
-        assert result in saved
-
-    def test_skips_facts_already_in_history(self, monkeypatch) -> None:
-        history = [telegram_module._FACT_FALLBACK_NO_KEY]
-        history.extend(telegram_module._FACT_FALLBACKS[:-1])
-        monkeypatch.setattr(telegram_module, "_load_facts_history", lambda: history)
-        saved = []
-        monkeypatch.setattr(telegram_module, "_save_fact", lambda f: saved.append(f))
-        result = telegram_module._generate_fun_fact()
-        # The only unseen fact left is the last fallback.
-        assert result == telegram_module._FACT_FALLBACKS[-1]
-        assert result in saved
-
-    def test_all_used_restarts_rotation(self, monkeypatch) -> None:
-        all_facts = [telegram_module._FACT_FALLBACK_NO_KEY]
-        all_facts.extend(telegram_module._FACT_FALLBACKS)
-        monkeypatch.setattr(
-            telegram_module,
-            "_load_facts_history",
-            lambda: list(all_facts),
-        )
-        saved = []
-        monkeypatch.setattr(telegram_module, "_save_fact", lambda f: saved.append(f))
-        result = telegram_module._generate_fun_fact()
-        assert result in all_facts
-        assert result in saved
 
 
 # ── _send_telegram ──────────────────────────────────────────────────────
@@ -1414,14 +1249,12 @@ class TestSendNotification:
         monkeypatch.setenv("TELEGRAM_BOT_TOKEN", "123456789:ABCDEFGHIJKLMNOPQRST")
         monkeypatch.setenv("TELEGRAM_CHAT_ID", "-100123")
         monkeypatch.setattr(telegram_module, "_send_telegram", lambda t, c, text: True)
-        monkeypatch.setattr(telegram_module, "_generate_fun_fact", lambda: "fact")
         assert telegram_module.send_notification(configs_count="42")  # type: ignore[arg-type]
 
     def test_configs_count_conversion_failure_defaults_zero(self, monkeypatch) -> None:
         monkeypatch.setenv("TELEGRAM_BOT_TOKEN", "123456789:ABCDEFGHIJKLMNOPQRST")
         monkeypatch.setenv("TELEGRAM_CHAT_ID", "-100123")
         monkeypatch.setattr(telegram_module, "_send_telegram", lambda t, c, text: True)
-        monkeypatch.setattr(telegram_module, "_generate_fun_fact", lambda: "fact")
         assert telegram_module.send_notification(configs_count="invalid")  # type: ignore[arg-type]
 
     def test_configs_count_and_countries_reach_the_message(self, monkeypatch) -> None:
@@ -1433,7 +1266,6 @@ class TestSendNotification:
         """
         monkeypatch.setenv("TELEGRAM_BOT_TOKEN", "123456789:ABCDEFGHIJKLMNOPQRST")
         monkeypatch.setenv("TELEGRAM_CHAT_ID", "-100123")
-        monkeypatch.setattr(telegram_module, "_generate_fun_fact", lambda: "fact")
         sent: dict[str, str] = {}
 
         def fake_send(_token, _chat_id, text) -> bool:
@@ -1455,7 +1287,6 @@ class TestSendNotification:
         monkeypatch.setenv("TELEGRAM_BOT_TOKEN", "123456789:ABCDEFGHIJKLMNOPQRST")
         monkeypatch.setenv("TELEGRAM_CHAT_ID", "-100123")
         monkeypatch.setattr(telegram_module, "_send_telegram", lambda t, c, text: True)
-        monkeypatch.setattr(telegram_module, "_generate_fun_fact", lambda: "fact")
         monkeypatch.setenv("GITHUB_OWNER", "owner")
         monkeypatch.setenv("GITHUB_REPO", "repo")
         monkeypatch.setenv("GITHUB_BRANCH", "main")
@@ -1578,9 +1409,7 @@ class TestMain:
             },
         }
         monkeypatch.setattr(telegram_module, "_load_run_summary", lambda _: summary)
-        monkeypatch.setattr(telegram_module, "_generate_fun_fact", lambda **_: "факт")
         monkeypatch.setattr(telegram_module, "_format_trend_alert", lambda _: "")
-        monkeypatch.setattr(telegram_module, "_save_fact", Mock())
         monkeypatch.setattr(
             telegram_module, "_current_subscription_lines", lambda _: set()
         )
@@ -1596,7 +1425,7 @@ class TestMain:
         warning = "Не удалось подтвердить результат на GitHub"  # noqa: RUF001
         if verification_failed:
             assert warning in message
-            assert "Конфиг опубликован" in message
+            assert "Подписка обновлена" in message
             previous.assert_not_called()
         else:
             assert "часть файлов уже опубликована" in message
@@ -1822,27 +1651,6 @@ class TestRemainingCoverage:
             "",
         )
         assert "<b>Локации</b>: 2 файлов, до 50 серверов" in result
-
-    # -- Line 636: All fallbacks in history (no API key) --
-
-    def test_no_api_key_all_fallbacks_used(self, monkeypatch) -> None:
-        """Line 636: all fallbacks are in history, picks random from all."""
-        all_fallbacks = [telegram_module._FACT_FALLBACK_NO_KEY]
-        all_fallbacks.extend(telegram_module._FACT_FALLBACKS)
-        monkeypatch.setattr(
-            telegram_module,
-            "_load_facts_history",
-            lambda: list(all_fallbacks),
-        )
-        saved = []
-
-        def fake_save(fact: str) -> None:
-            saved.append(fact)
-
-        monkeypatch.setattr(telegram_module, "_save_fact", fake_save)
-        result = telegram_module._generate_fun_fact()
-        assert result in all_fallbacks
-        assert result in saved
 
 
 # --- low-alive alert ---------------------------------------------------------
@@ -2163,7 +1971,6 @@ def test_send_notification_includes_alerts_and_delta(monkeypatch) -> None:
         "sources": {"errors": [{"source": "src-x", "error": "empty or not found"}]},
     }
     monkeypatch.setattr(telegram_module, "_load_run_summary", lambda p: summary)
-    monkeypatch.setattr(telegram_module, "_generate_fun_fact", lambda: "факт")
     monkeypatch.setattr(telegram_module, "_format_trend_alert", lambda p: "")
     monkeypatch.setattr(
         telegram_module,
@@ -2722,19 +2529,17 @@ class TestSendNotificationOrdering:
         monkeypatch.setattr(telegram_module, "_send_telegram", fake_send)
         return sent
 
-    def test_links_come_before_fun_fact(self, monkeypatch) -> None:
-        monkeypatch.setattr(telegram_module, "_generate_fun_fact", lambda: "ФАКТ-XYZ")
+    def test_subscription_links_come_before_details(self, monkeypatch) -> None:
         monkeypatch.setattr(telegram_module, "_load_run_summary", lambda p: {})
         monkeypatch.setattr(telegram_module, "_format_trend_alert", lambda p: "")
         sent = self._capture_send(monkeypatch)
         assert telegram_module.send_notification(configs_count=5)
         text = sent["text"]
-        assert text.index("📋 Подписки") < text.index("ФАКТ-XYZ")
-        # The fact is the very last block: truncation cuts it, not the links.
-        assert text.rstrip().endswith("ФАКТ-XYZ")
+        assert text.index("📋 Подписки") < text.index("🧪 Проверка")
+        assert "🔮" not in text
+        assert '<a href="https://t.me/kyosui">@kyosui</a>' in text
 
     def test_trend_alert_is_appended_to_validation_section(self, monkeypatch) -> None:
-        monkeypatch.setattr(telegram_module, "_generate_fun_fact", lambda: "fact")
         monkeypatch.setattr(telegram_module, "_load_run_summary", lambda p: {})
         monkeypatch.setattr(
             telegram_module,
@@ -2767,7 +2572,7 @@ class TestBotAuthorOverride:
 
 
 def test_publish_headline_is_conditional() -> None:
-    assert telegram_module._format_publish_headline("published") == "Конфиг опубликован"
+    assert telegram_module._format_publish_headline("published") == "Подписка обновлена"
     assert (
         telegram_module._format_publish_headline("unchanged") == "Конфиги не изменились"
     )
@@ -2925,48 +2730,9 @@ def test_alert_floor_reads_valid_value_from_settings_file(tmp_path) -> None:
     assert telegram_module._alert_min_alive({}, str(settings)) == 17
 
 
-def test_fact_is_saved_only_after_successful_notification(monkeypatch) -> None:
-    monkeypatch.setenv("TELEGRAM_BOT_TOKEN", "123456789:ABCDEFGHIJKLMNOPQRST")
-    monkeypatch.setenv("TELEGRAM_CHAT_ID", "-100123")
-    monkeypatch.setattr(
-        telegram_module,
-        "_generate_fun_fact",
-        lambda *, save=True: "fact" if save else "new fact",
-    )
-    monkeypatch.setattr(telegram_module, "_load_run_summary", lambda _path: {})
-    monkeypatch.setattr(telegram_module, "_format_trend_alert", lambda _path: "")
-    monkeypatch.setattr(
-        telegram_module, "_current_subscription_lines", lambda _path: set()
-    )
-    monkeypatch.setattr(
-        telegram_module, "_previous_published_lines", lambda _path: set()
-    )
-    saved: list[str] = []
-    monkeypatch.setattr(telegram_module, "_save_fact", saved.append)
-    outcomes = iter([False, True])
-    sent: list[str] = []
-
-    def send(_token: str, _chat_id: str, text: str) -> bool:
-        sent.append(text)
-        return next(outcomes)
-
-    monkeypatch.setattr(telegram_module, "_send_telegram", send)
-
-    assert telegram_module.send_notification(configs_count=1) is False
-    assert saved == []
-    assert "new fact" in sent[0]
-    assert telegram_module.send_notification(configs_count=1) is True
-    assert saved == ["new fact"]
-
-
 def test_notification_renders_metadata_only_publish_state(monkeypatch) -> None:
     monkeypatch.setenv("TELEGRAM_BOT_TOKEN", "123456789:ABCDEFGHIJKLMNOPQRST")
     monkeypatch.setenv("TELEGRAM_CHAT_ID", "-100123")
-    monkeypatch.setattr(
-        telegram_module,
-        "_generate_fun_fact",
-        lambda *, save=True: "fact",
-    )
     monkeypatch.setattr(telegram_module, "_load_run_summary", lambda _path: {})
     monkeypatch.setattr(telegram_module, "_format_trend_alert", lambda _path: "")
     monkeypatch.setattr(

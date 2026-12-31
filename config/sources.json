@@ -8,10 +8,10 @@
       "enabled": true
     },
     {
-      "name": "luxxuria-harvester-top-600",
+      "name": "freegate-all",
       "list_type": "blacklist",
       "type": "url",
-      "url": "https://raw.githubusercontent.com/luxxuria/harvester/main/top_600.txt",
+      "url": "https://raw.githubusercontent.com/notsawadawa177/vpn-keys-checker/subs/all.txt",
       "enabled": true
     },
     {
@@ -199,10 +199,26 @@
       "enabled": true
     },
     {
-      "name": "blastvpn-freevpn",
+      "name": "freegate-whitelist",
       "list_type": "whitelist",
       "type": "url",
-      "url": "https://raw.githubusercontent.com/BlastVPN/FreeVPN/main/BLASTVPN-CONFIGS.txt",
+      "url": "https://raw.githubusercontent.com/notsawadawa177/vpn-keys-checker/subs/whitelist.txt",
+      "enabled": true
+    },
+    {
+      "name": "tiagorrg-vless-checker-black",
+      "list_type": "blacklist",
+      "type": "url",
+      "format": "vless-checker",
+      "url": "https://raw.githubusercontent.com/tiagorrg/vless-checker/main/docs/keys.json",
+      "enabled": true
+    },
+    {
+      "name": "tiagorrg-vless-checker-white",
+      "list_type": "whitelist",
+      "type": "url",
+      "format": "vless-checker",
+      "url": "https://raw.githubusercontent.com/tiagorrg/vless-checker/main/docs/keys.json",
       "enabled": true
     },
     {

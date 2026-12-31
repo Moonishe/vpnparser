@@ -134,6 +134,9 @@ validator:
   # leaves NO verdict (retried first next run), never a dead mark.
   tls_per_config_timeout_seconds: 90
   xray_enabled: true
+  # The direct RU check requires a Russian egress and the dedicated probe
+  # settings in config/rf/settings.yaml. Hosted Actions cannot attest to it.
+  ru_transfer_check: false
   xray_required: true
   # "Unsupported" here means "no verdict possible", not "known dead": the Xray
   # stage cannot express the config at all. That includes every link asking to
@@ -153,16 +156,11 @@ validator:
     blacklist: 0
     whitelist: 0
   # Same rule as tcp_max_alive: the per-list values below override this one.
-  # 300 instead of the former 200: both lists hit the cap every run with ~3000
-  # candidates left unprobed, and a bigger verified pool decays slower for
-  # subscribers because configs die unevenly. Costs ~20-30 min of Xray stage.
-  # Kept equal to aggregator.max_configs_in_output (300): probing far past
-  # the output cap wastes Xray startups, probing far below it starves the
-  # subscription — change both together.
-  xray_max_alive: 300
+  # Keep the per-list stop target aligned with the subscription output cap.
+  xray_max_alive: 100
   xray_max_alive_by_list:
-    blacklist: 300
-    whitelist: 300
+    blacklist: 100
+    whitelist: 100
   xray_timeout_seconds: 15
   xray_startup_timeout_seconds: 5
   # Hard ceiling for ONE config's whole probe (all URL attempts + subprocess),
@@ -391,9 +389,8 @@ quality:
 
 # --- Aggregator ---
 aggregator:
-  # Match xray_max_alive (300): throwing away half of the proven-alive configs
-  # only shrinks the subscription.
-  max_configs_in_output: 300
+  # Match the per-list Xray stop target.
+  max_configs_in_output: 100
   sort_by: "country"
   max_per_country: 200
 

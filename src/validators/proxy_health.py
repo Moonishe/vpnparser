@@ -784,13 +784,16 @@ class ProxyHealthHistory:
         self,
         records: dict[str, dict[str, Any]] | None = None,
         *,
-        window: int = 5,
+        window: int = _DEFAULT_WINDOW,
         ban_after_consecutive_failures: int = 3,
         max_latency_ms: float = 8000.0,
         ban_seconds: float = 3600.0,
     ) -> None:
         self.records: dict[str, dict[str, Any]] = records or {}
-        self.window = max(1, window)
+        try:
+            self.window = max(1, int(window))
+        except (TypeError, ValueError, OverflowError):
+            self.window = _DEFAULT_WINDOW
         self.ban_after_consecutive_failures = max(1, ban_after_consecutive_failures)
         self.max_latency_ms = max(1.0, max_latency_ms)
         # A proxy ban is time-boxed, not permanent: the counter alone excluded
@@ -840,23 +843,19 @@ class ProxyHealthHistory:
     def load(cls, path: str | Path, **kwargs: Any) -> ProxyHealthHistory:
         from src.utils.paths import resolve_safe_output_path
 
+        history = cls(**kwargs)
         try:
             target = resolve_safe_output_path(path)
         except ValueError as exc:
             logger.warning("Unsafe proxy health path %r: %s", path, exc)
-            return cls(**kwargs)
+            return history
         if not target.exists():
-            return cls(**kwargs)
+            return history
         try:
             with target.open("r", encoding="utf-8") as fh:
                 data = json.load(fh)
-            if not isinstance(data, dict):
-                return cls(**kwargs)
-            try:
-                window = max(1, int(kwargs.get("window", _DEFAULT_WINDOW)))
-            except (TypeError, ValueError):
-                window = _DEFAULT_WINDOW
-            return cls(_sanitize_records(data, window), **kwargs)
+            if isinstance(data, dict):
+                history.records = _sanitize_records(data, history.window)
         except (json.JSONDecodeError, UnicodeDecodeError, OSError) as exc:
             # UnicodeDecodeError is a ValueError, not an OSError: one corrupt
             # byte used to escape here and abort LivenessValidator init, so
@@ -868,7 +867,7 @@ class ProxyHealthHistory:
                 target,
                 exc,
             )
-            return cls(**kwargs)
+        return history
 
     def _adopt_disk_records(self, target: Path) -> None:
         """Merge the on-disk records into this instance's history.
@@ -1016,7 +1015,7 @@ class ProxyHealthHistory:
         success: bool,
         latency_ms: float | None = None,
     ) -> None:
-        if not proxy_url or not proxy_url.strip():
+        if not proxy_url:
             return
         key = self._key(proxy_url)
         if not key:

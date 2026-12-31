@@ -365,6 +365,7 @@ class OutputWriter(PipelineStage):
             logger.exception("Unsafe Clash output path %r rejected", clash_output_file)
             return None
         write_failed = False
+        country_counts: Counter[str] = Counter()
         try:
             from src.aggregator.clash import write_clash_subscription
 
@@ -372,6 +373,7 @@ class OutputWriter(PipelineStage):
                 configs,
                 str(safe_path),
                 allow_insecure_tls=self.allow_insecure_tls,
+                country_counts=country_counts,
             )
         except Exception:
             # An unwritten file would keep serving the previous run's
@@ -387,25 +389,6 @@ class OutputWriter(PipelineStage):
         # Same shape the other outputs get via _record_output_stats: an empty
         # run's clash entry used to differ from a success run's (count source
         # and countries), making run-summary comparisons asymmetric.
-        # Countries are counted over exactly the set the YAML writer keeps
-        # (alive + raw link + expressible): counting dead or inexpressible
-        # (shadowtls, bad network, reality w/o pbk, tuic v4) configs inflated
-        # the sum past the file's count.
-        from src.aggregator.clash import config_to_clash_proxy
-
-        country_counts = Counter(
-            str(cfg.country).upper()
-            for cfg in configs
-            if cfg.raw_link
-            and cfg.is_alive is not False
-            and config_to_clash_proxy(
-                cfg,
-                set(),
-                allow_insecure_tls=self.allow_insecure_tls,
-            )
-            is not None
-            and getattr(cfg, "country", None)
-        )
         self.context.output_stats["clash"] = {
             "file": clash_output_file,
             "count": count,

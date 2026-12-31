@@ -115,3 +115,110 @@ proxies:
   reality-opts:
     public-key: i3F_hP7yc9VpcUC2Vn1oAqLyW3hZayGdTybl-VnWdz0
     short-id: 02827ef87f4a23c0
+- name: 🇩🇪50Mb
+  server: 178.104.65.172
+  port: 443
+  type: vless
+  uuid: 3090c842-d8cc-471e-ab47-23ac2ecdc031
+  client-fingerprint: chrome
+  tls: true
+  servername: www.cloudflare.com
+  skip-cert-verify: false
+  reality-opts:
+    public-key: K9gfrPLqa7i0LiikIKrSp6qcUlGsUZ2vRL8at4LFoSs
+    short-id: 11e4c4d6bca470a5
+  network: xhttp
+  xhttp-opts:
+    path: /
+- name: 🇫🇷 France | 🌐 | [BL]
+  server: 3.173.53.133
+  port: 443
+  type: vless
+  uuid: ca4281a7-6331-4c16-ad73-482aa56d47e6
+  client-fingerprint: chrome
+  tls: true
+  servername: d14jyezfrcyf60.cloudfront.net
+  alpn:
+  - http/1.1
+  skip-cert-verify: false
+  network: ws
+  ws-opts:
+    path: /
+    headers:
+      Host: d14jyezfrcyf60.cloudfront.net
+- name: 🇬🇧57Mb
+  server: 18.239.83.219
+  port: 443
+  type: vless
+  uuid: 3021ba56-3ed4-40b4-93a1-d5f4cee3d119
+  client-fingerprint: chrome
+  tls: true
+  servername: uk.marzex-special.sbs
+  alpn:
+  - h3
+  skip-cert-verify: false
+  network: xhttp
+  xhttp-opts:
+    path: /
+    host: uk.marzex-special.sbs
+- name: 🇳🇴 Norway | [*CIDR]-RU
+  server: 176.108.243.97
+  port: 9881
+  type: vless
+  uuid: 277dd0f2-2a43-43bd-b5f1-a5c5d44c3124
+  client-fingerprint: firefox
+  tls: true
+  servername: dl.google.com
+  skip-cert-verify: false
+  reality-opts:
+    public-key: Dfgu8Ey0M8Hz4gXGZAwQ3H9jLt2HByVsjAOTWiuKDB0
+    short-id: aabb
+  network: grpc
+  grpc-opts:
+    grpc-service-name: grpc-tunnel
+- name: 🇩🇪 Germany, Frankfurt am Main | [BL]
+  server: 172.217.117.24
+  port: 443
+  type: vless
+  uuid: 800a232e-97a0-4025-a3ab-afe7636ccacb
+  client-fingerprint: firefox
+  tls: true
+  servername: play.google.com
+  alpn:
+  - http/1.1
+  skip-cert-verify: false
+  network: ws
+  ws-opts:
+    path: /
+    headers:
+      Host: tm-google-cloud-260151848748.europe-west3.run.app
+- name: 🇬🇧141Mb
+  server: 18.239.83.183
+  port: 443
+  type: vless
+  uuid: 3021ba56-3ed4-40b4-93a1-d5f4cee3d119
+  client-fingerprint: chrome
+  tls: true
+  servername: uk.marzex-special.sbs
+  alpn:
+  - h3
+  skip-cert-verify: false
+  network: xhttp
+  xhttp-opts:
+    path: /
+    host: uk.marzex-special.sbs
+- name: '🇳🇴 Norway | [*CIDR]-RU #2'
+  server: 176.108.243.97
+  port: 9881
+  type: vless
+  uuid: 277dd0f2-2a43-43bd-b5f1-a5c5d44c3124
+  client-fingerprint: qq
+  tls: true
+  servername: dl.google.com
+  skip-cert-verify: false
+  reality-opts:
+    public-key: Dfgu8Ey0M8Hz4gXGZAwQ3H9jLt2HByVsjAOTWiuKDB0
+    short-id: aabb
+  network: grpc
+  grpc-opts:
+    grpc-service-name: grpc-tunnel

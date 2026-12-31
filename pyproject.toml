@@ -25,6 +25,7 @@ classifiers = [
 ]
 
 dependencies = [
+    "h11>=0.16.0",
     "httpx>=0.27",
     "PyYAML>=6.0",
     "python-socks[asyncio]>=2.5",

@@ -732,6 +732,58 @@ async def test_singbox_probe_joins_the_child_and_closes_the_job(monkeypatch) -> 
     assert _one_job().closes == 1
 
 
+@pytest.mark.parametrize("engine", ["xray", "singbox"])
+@pytest.mark.parametrize(
+    ("responses", "expected"),
+    [
+        ([(200, ""), (None, ""), (204, "")], True),
+        ([(200, ""), (None, ""), (None, "")], None),
+        ([(None, "")], False),
+    ],
+)
+async def test_transfer_reconnect_uses_the_same_tunnel(
+    monkeypatch: pytest.MonkeyPatch,
+    engine: str,
+    responses: list[tuple[int | None, str]],
+    expected: bool | None,
+) -> None:
+    from src.validators.transfer_probe import (
+        RECONNECT_FALLBACK_URL,
+        RECONNECT_PROBE_URL,
+        TRANSFER_PROBE_URL,
+    )
+
+    _install_recording_job(monkeypatch, xp if engine == "xray" else sb)
+    probe = AsyncMock(side_effect=responses)
+    monkeypatch.setattr(xp, "_https_probe_response", probe)
+    monkeypatch.setattr(sb, "_https_probe_response", probe)
+    targets = [TRANSFER_PROBE_URL, RECONNECT_PROBE_URL]
+    settings = {"probe_urls": targets, "min_probe_successes": 2, "timeout": 1.0}
+
+    async def check() -> float | None:
+        if engine == "xray":
+            return await xp.xray_probe_check(_xray_cfg(), xray_path="/x", **settings)
+        return await sb.singbox_probe_check(
+            _singbox_cfg(), singbox_path="/x", **settings
+        )
+
+    if expected is None:
+        with pytest.raises(xp._TransferReconnectError):
+            await check()
+    else:
+        assert (await check() is not None) is expected
+
+    requests = [call.kwargs for call in probe.await_args_list]
+    assert [request["probe_url"] for request in requests] == [
+        *targets,
+        RECONNECT_FALLBACK_URL,
+    ][: len(responses)]
+    assert requests[0]["strict_reconnect"] is False
+    assert all(request["strict_reconnect"] for request in requests[1:])
+    assert {request["socks_port"] for request in requests} == {18080}
+    assert _one_job().closes == 1
+
+
 async def test_probe_closes_the_job_when_the_child_cannot_start(monkeypatch) -> None:
     _install_recording_job(monkeypatch, xp)
     monkeypatch.setattr(

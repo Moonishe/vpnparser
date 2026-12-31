@@ -12,13 +12,14 @@ on:
         default: "false"
         type: boolean
       mode:
-        description: "full = fetch all sources, fast = revalidate published set"
+        description: "full = fetch all sources, fast = revalidate published set, report = update Telegram only"
         required: false
         default: "full"
         type: choice
         options:
           - full
           - fast
+          - report
 
 permissions:
   contents: read
@@ -36,6 +37,7 @@ env:
 jobs:
   validate:
     name: Validate and test
+    if: inputs.mode != 'report'
     runs-on: ubuntu-latest
     timeout-minutes: 45
     permissions:
@@ -268,14 +270,14 @@ jobs:
           test -x bin/singbox/sing-box
           bin/singbox/sing-box version
 
-      - name: Restore facts cache
+      - name: Restore Telegram report state
+        if: inputs.skip_publish != true
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         continue-on-error: true
         with:
-          path: facts_history.json
-          key: facts-history
-          restore-keys: |
-            facts-history
+          path: .telegram-report.json
+          key: telegram-report-v1-${{ github.run_id }}-${{ github.run_attempt }}
+          restore-keys: telegram-report-v1-
 
       - name: Restore health-history cache
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
@@ -511,16 +513,18 @@ jobs:
           GITHUB_VERIFICATION_OUTCOME: ${{ steps.verify_github.outcome }}
           TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
           TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
+          TELEGRAM_EDIT_REPORT: "1"
+          TELEGRAM_REPORT_MESSAGE_ID: ${{ vars.TELEGRAM_REPORT_MESSAGE_ID }}
           GITHUB_OWNER: ${{ github.repository_owner }}
           GITHUB_BRANCH: ${{ env.PUBLISH_BRANCH }}
 
-      - name: Save facts cache
-        if: always() && inputs.skip_publish != true && hashFiles('facts_history.json') != ''
+      - name: Save Telegram report state
+        if: always() && inputs.skip_publish != true && hashFiles('.telegram-report.json') != ''
         uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         continue-on-error: true
         with:
-          path: facts_history.json
-          key: facts-history-${{ github.run_id }}
+          path: .telegram-report.json
+          key: telegram-report-v1-${{ github.run_id }}-${{ github.run_attempt }}
 
       - name: Save health-history cache
         if: always() && inputs.skip_publish != true && hashFiles('output/health-history.json') != ''
@@ -578,3 +582,75 @@ jobs:
         if: failure()
         run: |
           echo "::error::Update failed. Check the failing step and docs/OPERATIONS.md"
+
+  report:
+    name: Update Telegram from the published subscription
+    if: github.event_name == 'workflow_dispatch' && inputs.mode == 'report' && !inputs.skip_publish
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Reject untrusted or stale dispatch
+        env:
+          DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
+          WORKFLOW_REF: ${{ github.workflow_ref }}
+          REPO_URL: ${{ github.event.repository.html_url }}
+        run: |
+          set -euo pipefail
+          expected_ref="refs/heads/${DEFAULT_BRANCH}"
+          test "$GITHUB_REF" = "$expected_ref"
+          test "${WORKFLOW_REF##*@}" = "$expected_ref"
+          current_sha="$(git ls-remote --exit-code "$REPO_URL" "$expected_ref" | cut -f1)"
+          test "$current_sha" = "$GITHUB_SHA"
+
+      - name: Checkout published commit
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: 2
+          persist-credentials: false
+
+      - name: Setup Python
+        uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97 # v7.0.0
+        with:
+          python-version: "3.12"
+
+      - name: Install locked dependencies
+        run: python -m pip install --require-hashes -r requirements-dev.lock
+
+      - name: Restore Telegram report state
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        continue-on-error: true
+        with:
+          path: .telegram-report.json
+          key: telegram-report-v1-${{ github.run_id }}-${{ github.run_attempt }}
+          restore-keys: telegram-report-v1-
+
+      - name: Edit or initialize the Telegram report
+        env:
+          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+          TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
+          TELEGRAM_EDIT_REPORT: "1"
+          TELEGRAM_REPORT_MESSAGE_ID: ${{ vars.TELEGRAM_REPORT_MESSAGE_ID }}
+          GITHUB_OWNER: ${{ github.repository_owner }}
+          GITHUB_BRANCH: ${{ env.PUBLISH_BRANCH }}
+        run: |
+          set -euo pipefail
+          : "${TELEGRAM_BOT_TOKEN:?Telegram bot token is required}"
+          : "${TELEGRAM_CHAT_ID:?Telegram chat ID is required}"
+          test -s output/subscription.txt
+          test -s output/run-summary.json
+          configs_count="$(python -c 'import json; print(json.load(open("output/run-summary.json", encoding="utf-8"))["outputs"]["combined"]["count"])')"
+          GITHUB_SHA="$(git rev-parse HEAD^)" python -m src.notify.telegram \
+            --configs "$configs_count" \
+            --file output/subscription.txt \
+            --status-file output/run-summary.json \
+            --settings config/settings.yaml
+          test -s .telegram-report.json
+
+      - name: Save Telegram report state
+        if: success() && hashFiles('.telegram-report.json') != ''
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        continue-on-error: true
+        with:
+          path: .telegram-report.json
+          key: telegram-report-v1-${{ github.run_id }}-${{ github.run_attempt }}

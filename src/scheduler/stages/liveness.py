@@ -10,6 +10,7 @@ from typing import Any
 from src.parsers.base import Config
 from src.scheduler.context import PipelineContext
 from src.scheduler.health_history import HealthHistory
+from src.scheduler.settings import validate_ru_transfer_settings
 from src.scheduler.stages.base import PipelineStage
 from src.scheduler.stages.liveness_pool import LivenessPoolMixin, PoolPrecheck
 from src.scheduler.stages.liveness_stages import (
@@ -22,6 +23,27 @@ from src.validators.address_guard import clear_verdict_cache
 from src.validators.proxy_pool import proxy_url_is_usable
 
 logger = logging.getLogger(__name__)
+
+
+def _watchdog_checked_count(stats: dict[str, Any], input_count: int) -> int:
+    # Built-in stages set "checked" to a flag. Older callers supply a count.
+    # Use the last measured stage: engines split candidates between them,
+    # whereas TCP and TLS can both have examined the same config.
+    def count(key: str) -> int:
+        value = stats.get(key)
+        return (
+            value
+            if isinstance(value, int) and not isinstance(value, bool) and value > 0
+            else 0
+        )
+
+    return (
+        count("checked")
+        or count("xray_checked") + count("singbox_checked")
+        or count("tls_checked")
+        or count("tcp_checked")
+        or input_count
+    )
 
 
 class LivenessValidator(LivenessPoolMixin, LivenessStagesMixin, PipelineStage):
@@ -382,6 +404,13 @@ class LivenessValidator(LivenessPoolMixin, LivenessStagesMixin, PipelineStage):
         xray_enabled = self._as_bool(vcfg.get("xray_enabled"), False)
         singbox_enabled = self._as_bool(vcfg.get("singbox_enabled"), False)
         pool_cfg = self._proxy_pool_config()
+        ru_transfer = self._as_bool(vcfg.get("ru_transfer_check"), False)
+        if ru_transfer:
+            from src.validators.ru_network import verify_ru_network
+            from src.validators.transfer_probe import TRANSFER_BYTES
+
+            validate_ru_transfer_settings(vcfg)
+            await verify_ru_network(vcfg)
         self.context.liveness_stats = {
             "tcp_enabled": tcp_enabled,
             "tls_enabled": tls_enabled,
@@ -446,22 +475,11 @@ class LivenessValidator(LivenessPoolMixin, LivenessStagesMixin, PipelineStage):
                     xray_enabled=xray_enabled,
                     singbox_enabled=singbox_enabled,
                 )
-                # The degraded watchdog must measure survivors against the
-                # configs actually PROBED, not the raw input list: candidate
-                # caps and xray_max_alive legitimately cut 200 inputs down to
-                # 30 checks, and 30/30 alive is a healthy pool, not a collapse.
                 list_stats = self.context.liveness_stats.get("lists", {}).get(
-                    list_type, {}
+                    normalize_list_type(list_type), {}
                 )
-                checked = (
-                    list_stats.get("checked") if isinstance(list_stats, dict) else None
-                )
-                checked_count = (
-                    checked
-                    if isinstance(checked, int)
-                    and not isinstance(checked, bool)
-                    and checked > 0
-                    else len(configs)
+                checked_count = _watchdog_checked_count(
+                    list_stats if isinstance(list_stats, dict) else {}, len(configs)
                 )
                 if alive:
                     validated[list_type] = alive
@@ -477,6 +495,29 @@ class LivenessValidator(LivenessPoolMixin, LivenessStagesMixin, PipelineStage):
                         alive_count=0,
                         checked_count=checked_count,
                     )
+            if ru_transfer:
+                # Recheck before the writer sees any results. Routing can change
+                # during a long run, e.g. on switching networks or starting a VPN.
+                await verify_ru_network(vcfg)
+                required_attempts = vcfg["xray_min_attempt_successes"]
+                if any(
+                    not cfg.xray_was_checked
+                    or not cfg.is_alive
+                    or (cfg.xray_attempt_successes or 0) < required_attempts
+                    for group in validated.values()
+                    for cfg in group
+                ):
+                    message = "RU transfer check returned an unverified config"
+                    raise RuntimeError(message)
+                self.context.liveness_stats["ru_transfer_check"] = {
+                    "origin_country": "RU",
+                    "bytes_per_download": TRANSFER_BYTES,
+                    "reconnect_required": True,
+                    "min_attempt_successes": required_attempts,
+                    "passed_by_list": {
+                        name: len(validated.get(name, [])) for name in configs_by_list
+                    },
+                }
             return validated
         finally:
             self._flush_source_health()

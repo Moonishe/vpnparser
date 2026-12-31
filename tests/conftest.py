@@ -458,3 +458,16 @@ def _block_real_network(monkeypatch: pytest.MonkeyPatch) -> Iterator[None]:
     """
     install_network_guard(monkeypatch)
     yield
+
+
+@pytest.fixture
+def github_api_dns(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Resolve only the GitHub API for tests with a mocked publisher."""
+    guarded = socket.getaddrinfo
+
+    def resolve(host, *args, **kwargs):
+        if host == "api.github.com":
+            host = "140.82.112.6"
+        return guarded(host, *args, **kwargs)
+
+    monkeypatch.setattr(socket, "getaddrinfo", resolve)

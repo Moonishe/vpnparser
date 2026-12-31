@@ -76,6 +76,7 @@ coverage/
 .codex/
 tsui-auto.user.js
 facts_history.json
+.telegram-report.json
 pipeline.err.log
 # NOTE: no pipeline.log entry — the pipeline logs to stdout only (there is
 # no pipeline.log file), so ignoring it would only hide a real file.

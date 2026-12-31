@@ -9,6 +9,8 @@ import tempfile
 from dataclasses import replace
 from pathlib import Path
 
+import pytest
+
 # Ensure src is importable
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
@@ -377,6 +379,7 @@ def test_edge7_publish_files_dedup(monkeypatch):
     print("EDGE 7: PASS - dict.fromkeys deduplicates correctly")
 
 
+@pytest.mark.usefixtures("github_api_dns")
 def test_empty_run_publishes_only_metadata_even_with_the_floor_disabled(
     tmp_path, monkeypatch
 ):

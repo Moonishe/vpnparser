@@ -130,7 +130,8 @@ def github_branch(default: str = "main") -> str:
             return branch
         # An EMPTY candidate contributes nothing; an INVALID one is skipped
         # rather than ending the search.
-    return default
+    # Even the caller-supplied fallback can be invalid.
+    return "main"
 
 
 def _branch_from_github_ref() -> str | None:
@@ -183,45 +184,25 @@ def _slug_from_remote_url(url: str) -> str | None:
 
     # Exact-host match only: "evilgithub.com/owner/repo" contains the
     # substring "github.com/" but must not be accepted as our slug.
-    tail: str | None = None
+    # urlsplit silently removes embedded newlines and tabs from hostnames.
+    if any(c in cleaned for c in "\r\n\t"):
+        return None
     if cleaned.startswith("git@"):
         # scp-style git@github.com:owner/repo
         host_part, _, path_part = cleaned[4:].partition(":")
-        if host_part.lower() == "github.com":
-            tail = path_part
-        else:
+        if host_part.lower() != "github.com":
             return None
     else:
         try:
-            host = (urlsplit(cleaned).hostname or "").lower()
+            parsed = urlsplit(cleaned)
         except ValueError:
             return None
-        if host != "github.com":
+        if (parsed.hostname or "").lower() != "github.com":
             return None
-        # hostname lowercases, but the URL may spell the host "GitHub.com":
-        # a case-sensitive split("github.com") would then miss and raise
-        # IndexError, crashing every caller. Locate the host
-        # case-insensitively instead.
-        marker = cleaned.lower().find("github.com")
-        if marker == -1:
-            return None
-        tail = cleaned[marker + len("github.com") :].lstrip("/:")
+        # The parsed path excludes credentials, port, query and fragment.
+        path_part = parsed.path
 
-    if not tail:
-        return None
-    if cleaned.startswith("git@"):
-        # scp-style: tail is already "owner/repo" (query-free by syntax).
-        parts = tail.strip("/").split("/")
-    else:
-        # HTTP: urlsplit.path drops query/fragment so "?a=b/c" cannot fake
-        # a second segment. ".git" was already stripped from the full URL
-        # above only when it terminated the string, so "repo.git?x=1" keeps
-        # the suffix (pinned by tests).
-        try:
-            path_only = urlsplit(cleaned).path
-        except ValueError:
-            return None
-        parts = path_only.strip("/").split("/")
+    parts = path_part.strip("/").split("/")
     if len(parts) < 2:
         return None
     owner = parts[0].strip()

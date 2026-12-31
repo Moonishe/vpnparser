@@ -35,6 +35,12 @@ from src.validators.address_guard import (
     is_blocked_literal,
     resolve_pinned_addresses,
 )
+from src.validators.transfer_probe import (
+    TRANSFER_PROBE_URL,
+    TRANSFER_PROBE_URLS,
+    is_transfer_reconnect,
+    transfer_attempt_urls,
+)
 from src.validators.xray_probe import (
     _DEFAULT_ACCEPTED_STATUS_CODES,
     _PROBE_TIMEOUT_FRACTION,
@@ -44,12 +50,14 @@ from src.validators.xray_probe import (
     _close_probe_logs,
     _free_local_port,
     _https_probe_response,
+    _https_transfer_reconnect,
     _is_rooted_path,
     _log_probe_output,
     _MalformedDialProxyError,
     _normalize_probe_urls,
     _NoVerdictError,
     _probe_output_secrets,
+    _ProbeTimeoutError,
     _quarantine_local_port,
     _raise_if_timeout_only,
     _reject_malformed_dial_proxy,
@@ -59,6 +67,7 @@ from src.validators.xray_probe import (
     _server_name,
     _sweep_stale_probe_dirs,
     _terminate_probe_process,
+    _TransferReconnectError,
     _wait_for_port,
     _which_in_path,
 )
@@ -396,6 +405,7 @@ async def singbox_probe_check(
     timeout: float = 12.0,
     startup_timeout: float = 4.0,
     pin_address: bool = True,
+    pinned_offset: int = 0,
     resolve_timeout: float = 5.0,
     per_config_timeout: float | None = None,
     allow_insecure_tls: bool = False,
@@ -419,6 +429,7 @@ async def singbox_probe_check(
             timeout=timeout,
             startup_timeout=startup_timeout,
             pin_address=pin_address,
+            pinned_offset=pinned_offset,
             resolve_timeout=resolve_timeout,
             allow_insecure_tls=allow_insecure_tls,
         )
@@ -435,6 +446,7 @@ async def singbox_probe_check(
                 timeout=timeout,
                 startup_timeout=startup_timeout,
                 pin_address=pin_address,
+                pinned_offset=pinned_offset,
                 resolve_timeout=resolve_timeout,
                 allow_insecure_tls=allow_insecure_tls,
             )
@@ -463,6 +475,7 @@ async def _singbox_probe_check_body(
     timeout: float = 12.0,
     startup_timeout: float = 4.0,
     pin_address: bool = True,
+    pinned_offset: int = 0,
     resolve_timeout: float = 5.0,
     allow_insecure_tls: bool = False,
 ) -> float | None:
@@ -494,7 +507,8 @@ async def _singbox_probe_check_body(
     else:
         pinned_addresses = [None]
 
-    for pinned_address in pinned_addresses:
+    offset = pinned_offset % len(pinned_addresses)
+    for pinned_address in pinned_addresses[offset:] + pinned_addresses[:offset]:
         result = await _singbox_probe_pinned(
             cfg,
             singbox_path=singbox_path,
@@ -612,23 +626,47 @@ async def _singbox_probe_pinned(
                 saw_definitive_failure = False
                 for url in urls:
                     probe_started = time.monotonic()
-                    status_code, _body = await _https_probe_response(
-                        socks_port=socks_port,
-                        probe_url=url,
-                        timeout=timeout,
-                        verify_tls=verify_probe_tls,
+                    strict_reconnect = is_transfer_reconnect(url, urls)
+                    after_transfer = (
+                        strict_reconnect
+                        and len(urls) == 2
+                        and urls[0] in TRANSFER_PROBE_URLS
+                        and successes == 1
                     )
+                    reconnect_latency = None
+                    if after_transfer:
+                        reconnect_latency = await _https_transfer_reconnect(
+                            socks_port=socks_port,
+                            probe_url=url,
+                            timeout=timeout,
+                            verify_tls=verify_probe_tls,
+                        )
+                        status_code = 204 if reconnect_latency is not None else None
+                    else:
+                        status_code, _body = await _https_probe_response(
+                            socks_port=socks_port,
+                            probe_url=url,
+                            timeout=timeout,
+                            verify_tls=verify_probe_tls,
+                            strict_reconnect=strict_reconnect,
+                        )
                     if proc.returncode is not None:
                         # The child died mid-request: log what it said before
                         # the temp dir and its output go away.
                         _log_probe_stderr(err_fh, tool="sing-box", secrets=secrets)
                         _log_probe_stdout(out_fh, tool="sing-box", secrets=secrets)
                         raise _NoVerdictError("sing-box exited during probe")
+                    if after_transfer and reconnect_latency is None:
+                        raise _TransferReconnectError(
+                            "sing-box transfer succeeded but neither reconnect verified"
+                        )
                     elapsed = time.monotonic() - probe_started
                     if status_code in accepted:
                         consecutive_full_timeouts = 0
                         successes += 1
-                        success_latency = time.monotonic() - probe_started
+                        success_latency = (
+                            reconnect_latency if after_transfer else elapsed
+                        )
                         if successes >= required_successes:
                             verdict = success_latency
                             break
@@ -828,6 +866,9 @@ async def validate_configs_singbox(
             failures_allowed = attempts - required_attempts
             attempt_successes = 0
             attempt_failures = 0
+            download_failures = 0
+            transfer_timeouts = 0
+            reconnect_unverified = False
             successful_latencies: list[float] = []
             attempt_proxies = (
                 _rotated_proxy_urls_for_config(cfg, proxy_urls) if proxy_urls else []
@@ -879,13 +920,16 @@ async def validate_configs_singbox(
                     probe_latency = await singbox_probe_check(
                         cfg,
                         singbox_path=singbox_path,
-                        probe_urls=probe_targets,
+                        probe_urls=transfer_attempt_urls(
+                            probe_targets, download_failures
+                        ),
                         min_probe_successes=min_probe_successes,
                         dial_proxy_url=dial_proxy_url,
                         verify_probe_tls=verify_probe_tls,
                         timeout=timeout,
                         startup_timeout=startup_timeout,
                         pin_address=check_hostnames,
+                        pinned_offset=transfer_timeouts,
                         resolve_timeout=resolve_timeout,
                         per_config_timeout=remaining,
                         allow_insecure_tls=allow_insecure_tls,
@@ -895,11 +939,24 @@ async def validate_configs_singbox(
                     unusable_proxies.add(exc.proxy_url)
                     malformed_skips += 1
                     continue
-                except _NoVerdictError:
-                    cfg.xray_was_checked = False
-                    cfg.is_alive = None
-                    no_verdict_count += 1
-                    return
+                except _TransferReconnectError:
+                    reconnect_unverified = True
+                    attempt_failures += 1
+                    if attempt_failures > failures_allowed:
+                        break
+                    continue
+                except _NoVerdictError as exc:
+                    if not isinstance(exc, _ProbeTimeoutError) or (
+                        TRANSFER_PROBE_URL not in probe_targets
+                    ):
+                        cfg.xray_was_checked = False
+                        cfg.is_alive = None
+                        no_verdict_count += 1
+                        return
+                    # Match Xray: retry a stalled transfer within the attempt
+                    # budget, without counting it as evidence of a dead node.
+                    transfer_timeouts += 1
+                    probe_latency = None
                 if probe_latency is not None:
                     raw_ms = float(probe_latency) * 1000.0
                     try:
@@ -919,9 +976,17 @@ async def validate_configs_singbox(
                     continue
 
                 attempt_failures += 1
+                download_failures += 1
                 if attempt_failures > failures_allowed:
                     break
 
+            if (
+                transfer_timeouts or reconnect_unverified
+            ) and attempt_successes < required_attempts:
+                cfg.xray_was_checked = False
+                cfg.is_alive = None
+                no_verdict_count += 1
+                return
             if malformed_skips >= attempts:
                 # Every attempt was skipped because the pool entries it could
                 # use are malformed: the config itself was never probed, so it
@@ -994,19 +1059,18 @@ async def validate_configs_singbox(
                 if not task.done():
                     task.cancel()
             done_task.cancel()
-    try:
-        results = await gather_task
-    except asyncio.CancelledError:
-        for task in tasks:
-            if not task.done():
-                task.cancel()
-        with contextlib.suppress(asyncio.CancelledError):
+        # A second cancellation during early-stop cleanup can interrupt
+        # process termination and leak an occupied port.
+        try:
+            results = await asyncio.shield(gather_task)
+        except asyncio.CancelledError:
             await gather_task
-        raise
-    if max_alive > 0:
-        # Reap the watcher: cancel() only requests cancellation.
-        with contextlib.suppress(asyncio.CancelledError):
-            await done_task
+            raise
+        finally:
+            await asyncio.gather(done_task, return_exceptions=True)
+    else:
+        # With no prior early stop, gather cancels and reaps its own workers.
+        results = await gather_task
     for cfg, result in zip(configs, results, strict=False):
         if isinstance(result, BaseException):
             cfg.xray_was_checked = False

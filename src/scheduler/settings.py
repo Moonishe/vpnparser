@@ -84,6 +84,7 @@ _ALLOWED_KEYS: dict[str, frozenset[str]] = {
             "tls_per_config_timeout_seconds",
             "xray_enabled",
             "xray_required",
+            "ru_transfer_check",
             "xray_drop_unsupported",
             "xray_candidate_limit",
             "xray_candidate_limit_by_list",
@@ -246,22 +247,6 @@ _RESERVED_RUN_FILES = (
     ("proxy health history", "output/proxy-health-history.json"),
     ("config health history", "output/health-history.json"),
 )
-_PATH_KEYS = {
-    ("validator", "proxy_url"),
-    ("validator", "xray_executable"),
-    ("validator", "xray_location_asset"),
-    ("validator", "singbox_executable"),
-    ("validator", "singbox_location_asset"),
-    ("validator", "geoip_mmdb_file"),
-    ("validator", "geoip_mmdb_url"),
-    ("validator", "geoip_api_url"),
-    ("quality", "health_history_file"),
-    ("publisher", "output_file"),
-    ("publisher", "mix_output_file"),
-    ("publisher", "clash_output_file"),
-    ("publisher", "location_output_dir"),
-    ("publisher", "status_output_file"),
-}
 _NUMBER_KEYS = {
     ("sources", "max_concurrent_fetches"),
     ("sources", "max_links_per_file"),
@@ -471,6 +456,7 @@ _BOOL_KEYS = {
     ("validator", "allow_insecure_tls"),
     ("validator", "xray_enabled"),
     ("validator", "xray_required"),
+    ("validator", "ru_transfer_check"),
     ("validator", "xray_drop_unsupported"),
     ("validator", "xray_probe_via_proxies"),
     ("validator", "xray_require_distinct_outbound_ip"),
@@ -546,9 +532,7 @@ def _validate_mapping(value: Any, location: str) -> dict[str, Any]:
     return value
 
 
-def _validate_string(value: Any, location: str, *, nullable: bool = False) -> None:
-    if value is None and nullable:
-        return
+def _validate_string(value: Any, location: str) -> None:
     if not isinstance(value, str) or not value.strip():
         raise _schema_error(location, "expected a non-empty string")
 
@@ -640,6 +624,8 @@ def _validate_list_map(value: Any, location: str, value_kind: str) -> None:
         item_location = f"{location}.{key}"
         if value_kind == "countries":
             _validate_list(item, item_location)
+        elif value_kind == "path":
+            _validate_string(item, item_location)
         elif value_kind == "bool":
             _validate_bool(item, item_location)
         else:
@@ -721,20 +707,44 @@ def _validate_proxy_pool(value: Any, location: str) -> None:
             _validate_string(item, item_location)
 
 
-def _validate_split_paths(value: Any, location: str) -> None:
-    mapping = _validate_mapping(value, location)
-    normalized: set[str] = set()
-    for key, item in mapping.items():
-        if not isinstance(key, str):
-            raise _schema_error(location, "list-type keys must be strings")
-        try:
-            list_type = normalize_config_list_type(key)
-        except (TypeError, ValueError) as exc:
-            raise _schema_error(location, str(exc)) from exc
-        if list_type in normalized:
-            raise _schema_error(location, f"duplicate list_type {key!r}")
-        normalized.add(list_type)
-        _validate_string(item, f"{location}.{key}")
+def validate_ru_transfer_settings(validator: dict[str, Any]) -> None:
+    """Require direct routing and full downloads for the RU profile."""
+    from src.validators.transfer_probe import RECONNECT_PROBE_URL, TRANSFER_PROBE_URL
+
+    location = "validator.ru_transfer_check"
+    if (
+        validator.get("proxy_pool", {}).get("enabled")
+        or validator.get("proxy_url")
+        or validator.get("xray_probe_via_proxies")
+        or any(validator.get("xray_probe_via_proxies_by_list", {}).values())
+        or validator.get("xray_proxy_probe_count")
+        or validator.get("xray_min_proxy_successes")
+    ):
+        raise _schema_error(location, "requires direct checks without proxies")
+    if (
+        not validator.get("xray_enabled")
+        or not validator.get("xray_required")
+        or not validator.get("xray_drop_unsupported", True)
+        or validator.get("fail_open_on_low_alive")
+        or validator.get("allow_insecure_tls")
+        or not validator.get("check_hostnames", True)
+    ):
+        raise _schema_error(location, "requires fail-closed, pinned tunnel checks")
+    attempts = validator.get("xray_attempts_per_config", 1)
+    required = validator.get("xray_min_attempt_successes", 1)
+    # Extra identity URLs would let another HTTP success replace the download.
+    if (
+        validator.get("xray_require_distinct_outbound_ip")
+        or validator.get("xray_probe_urls") != [TRANSFER_PROBE_URL, RECONNECT_PROBE_URL]
+        or validator.get("xray_min_probe_successes") != 2
+        or validator.get("verification_ttl_minutes", 0) != 0
+        or not 2 <= required <= attempts
+    ):
+        raise _schema_error(
+            location,
+            "requires a full download and reconnect in at least two attempts "
+            "without the short TTL check (see config/rf/settings.yaml)",
+        )
 
 
 def validate_settings_schema(data: Any) -> dict[str, Any]:
@@ -749,11 +759,6 @@ def validate_settings_schema(data: Any) -> dict[str, Any]:
         _validate_keys(section, allowed, section_name)
         for key, value in section.items():
             location = f"{section_name}.{key}"
-            if (section_name, key) in _PATH_KEYS:
-                if (section_name, key) in _OPTIONAL_STRING_KEYS:
-                    _validate_optional_string(value, location)
-                else:
-                    _validate_string(value, location)
             if (section_name, key) in _STRING_KEYS:
                 _validate_string(value, location)
             if (section_name, key) in _OPTIONAL_STRING_KEYS:
@@ -788,7 +793,9 @@ def validate_settings_schema(data: Any) -> dict[str, Any]:
             if section_name == "validator" and key == "proxy_pool":
                 _validate_proxy_pool(value, location)
             if section_name == "publisher" and key == "split_output_files":
-                _validate_split_paths(value, location)
+                _validate_list_map(value, location, "path")
+    if root.get("validator", {}).get("ru_transfer_check"):
+        validate_ru_transfer_settings(root["validator"])
     return root
 
 
@@ -799,9 +806,9 @@ def validate_settings(data: Any) -> dict[str, Any]:
 
 def _validate_setting_file(
     value: Any, location: str, base_dir: str | Path | None
-) -> None:
+) -> Path:
     try:
-        resolve_safe_config_path(value, base_dir=base_dir)
+        return resolve_safe_config_path(value, base_dir=base_dir)
     except (TypeError, ValueError) as exc:
         raise _schema_error(location, str(exc)) from exc
 
@@ -828,6 +835,8 @@ def _reject_output_path_collisions(
     reserved = (*_RESERVED_RUN_FILES, *extra_reserved)
     candidates: list[tuple[str, str]] = []
     for key in _FILE_SETTING_KEYS[2:]:
+        if key[1] == "location_output_dir":
+            continue
         value = publisher.get(key[1])
         if isinstance(value, str) and value.strip():
             candidates.append((f"publisher.{key[1]}", value))
@@ -838,22 +847,8 @@ def _reject_output_path_collisions(
                 candidates.append((f"publisher.split_output_files.{key}", value))
     if publisher.get("location_outputs_enabled", True):
         location_dir = publisher.get("location_output_dir") or "output/locations"
-        for other_location, other_value in list(candidates):
-            other_path = _ntfs_canonical(
-                resolve_safe_config_path(other_value, base_dir=base_dir).resolve()
-            )
-            location_path = _ntfs_canonical(
-                resolve_safe_config_path(location_dir, base_dir=base_dir).resolve()
-            )
-            if other_path.startswith(
-                location_path + ("\\" if os.name == "nt" else "/")
-            ):
-                raise _schema_error(
-                    other_location,
-                    "resolves inside publisher.location_output_dir; location "
-                    "cleanup would overwrite another published artifact at the "
-                    "same path",
-                )
+        # Check the directory last so both exact aliases and files within
+        # the cleanup tree can be compared with all published artifacts.
         candidates.append(("publisher.location_output_dir", location_dir))
     resolved: dict[str, str] = {}
     for label, value in reserved:
@@ -867,15 +862,18 @@ def _reject_output_path_collisions(
         # is reported against the named artifact, not silently accepted.
         resolved[canonical] = label
     for location, value in candidates:
-        try:
-            canonical = _ntfs_canonical(
-                resolve_safe_config_path(value, base_dir=base_dir).resolve()
-            )
-        except (TypeError, ValueError):
-            # Path validation already reported this one; do not mask it.
-            continue
+        canonical = _ntfs_canonical(_validate_setting_file(value, location, base_dir))
         if location == "publisher.location_output_dir":
-            continue
+            for other_path, other_location in resolved.items():
+                if other_location.startswith("publisher.") and other_path.startswith(
+                    canonical + os.sep
+                ):
+                    raise _schema_error(
+                        other_location,
+                        "resolves inside publisher.location_output_dir; location "
+                        "cleanup would overwrite another published artifact at "
+                        "the same path",
+                    )
         previous = resolved.get(canonical)
         if previous is not None:
             raise _schema_error(
@@ -935,16 +933,6 @@ def validate_settings_paths(
         _reject_output_path_collisions(
             publisher, base_dir, extra_reserved=tuple(extra_reserved)
         )
-    splits = (
-        publisher.get("split_output_files") if isinstance(publisher, dict) else None
-    )
-    if isinstance(splits, dict):
-        for key, value in splits.items():
-            if value is None:
-                continue
-            _validate_setting_file(
-                value, f"publisher.split_output_files.{key}", base_dir
-            )
     return root
 
 

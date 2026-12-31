@@ -502,16 +502,21 @@ def proxy_url_is_usable(proxy_url: str) -> bool:
     # the pool and every probe through them read as "server dead".
     # ``parse_proxy_url`` returns ``(ProxyType, host, port, user, password)``.
     if not isinstance(parsed, tuple) or len(parsed) < 3:
-        return True
-    proxy_type, _host, port = parsed[0], parsed[1], parsed[2]
-    scheme_name = getattr(proxy_type, "name", "").lower()
+        return False
+    proxy_type, host, port = parsed[0], parsed[1], parsed[2]
+    scheme_name = str(getattr(proxy_type, "name", "")).lower()
     # SOCKS4 belongs here: python-socks dials it, and the TCP/TLS stages go
     # through python-socks, so refusing it dropped a proxy those stages had
     # been using successfully. The Xray stage cannot express SOCKS4 — that is
     # handled there, per entry, as a malformed dial proxy it skips.
     if scheme_name not in {"socks5", "socks", "socks4", "http"}:
         return False
-    return 1 <= int(port) <= 65535
+    return (
+        isinstance(host, str)
+        and bool(host.strip())
+        and type(port) is int
+        and 1 <= port <= 65535
+    )
 
 
 async def _proxy_connects_to(
@@ -731,14 +736,15 @@ async def validate_proxy_candidates(
         done_task.cancel()
 
     try:
-        results = await gather_task
+        # The early stop already cancelled pending workers. A simultaneous
+        # shutdown must not cancel them a second time inside socket cleanup.
+        results = await asyncio.shield(gather_task)
     except asyncio.CancelledError:
-        for task in tasks:
-            if not task.done():
-                task.cancel()
-        with contextlib.suppress(asyncio.CancelledError):
-            await gather_task
+        await gather_task
         raise
+    finally:
+        # Reap the watcher without swallowing an outer cancellation.
+        await asyncio.gather(done_task, return_exceptions=True)
     # gather(..., return_exceptions=True) reports faults as VALUES. Dropping
     # them silently let a candidate disappear from the pool with no log and no
     # health verdict; surface unexpected exceptions like xray_probe does.
@@ -751,9 +757,6 @@ async def validate_proxy_candidates(
             len(proxies),
             ", ".join(f"{type(item).__name__}: {item}" for item in unexpected[:3]),
         )
-    # Reap the watcher: cancel() only requests cancellation.
-    with contextlib.suppress(asyncio.CancelledError):
-        await done_task
     if config_error_urls:
         logger.error(
             "Proxy pool self-check could not attempt %d of %d candidate(s) "

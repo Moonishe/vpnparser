@@ -23,12 +23,14 @@ from weakref import WeakKeyDictionary
 
 import httpx
 
+from src.parsers.base import find_all_links
 from src.scheduler.settings import Settings, load_settings_strict
 from src.sources.github import (
     GitHubClient,
     SourceBudget,
     _retry_after_delay,
     charge_source_content,
+    count_source_links,
 )
 from src.sources.list_types import (
     DEFAULT_LIST_TYPE,
@@ -240,6 +242,7 @@ _SOURCE_FIELDS = frozenset(
     {
         "name",
         "type",
+        "format",
         "list_type",
         "group",
         "category",
@@ -428,6 +431,18 @@ def validate_source_definition(
     source_type = source.get("type")
     if source_type is not None:
         _source_string(source_type, f"{location}.type")
+    if "format" in source:
+        if (
+            source["format"] != "vless-checker"
+            or str(source_type).strip().lower() != "url"
+        ):
+            _source_error(
+                f"{location}.format", "expected vless-checker on a url source"
+            )
+        if not normalized_types or DEFAULT_LIST_TYPE in normalized_types:
+            _source_error(
+                f"{location}.list_type", "vless-checker requires blacklist or whitelist"
+            )
     if "path" in source:
         _source_repo_path(
             source["path"],
@@ -528,6 +543,63 @@ class SourceResult:
         return self.error is None
 
 
+def _vless_checker_lists(content: str, budget: SourceBudget) -> dict[str, str]:
+    """Read tiagorrg/vless-checker docs/keys.json without following metadata URLs."""
+    size = len(content.encode("utf-8"))
+    if size > 1024 * 1024 or not budget.fits(byte_count=size, file_count=1):
+        msg = "vless-checker document exceeds its size or file budget"
+        raise ValueError(msg)
+    try:
+        doc = json.loads(content, object_pairs_hook=_json_object)
+    except (ValueError, RecursionError):
+        msg = "invalid vless-checker JSON"
+        raise ValueError(msg) from None
+    if not isinstance(doc, dict):
+        msg = "expected a vless-checker object"
+        raise TypeError(msg)
+
+    countries = ("baltics", "finland", "germany", "sweden", "netherlands", "poland")
+    black = [doc.get(key) for key in countries]
+    other = doc.get("other_countries")
+    if isinstance(other, dict):
+        black.extend(other.values())
+    white = [doc.get(f"w_{key}") for key in (*countries, "other")]
+    white.append(doc.get("russia"))
+    output: dict[str, str] = {}
+    link_count = 0
+    for kind, groups in (("blacklist", black), ("whitelist", white)):
+        # best repeats the first top10 entry. Keep distinct transports, paths
+        # and credentials on the same endpoint for the regular parser.
+        unique: dict[str, None] = {}
+        for group in groups:
+            if not isinstance(group, dict):
+                continue
+            keys = [group.get("best")]
+            top = group.get("top10")
+            if isinstance(top, list):
+                keys.extend(row.get("key") for row in top[:10] if isinstance(row, dict))
+            for key in keys:
+                if (
+                    isinstance(key, str)
+                    and key.startswith("vless://")
+                    and key.count("://") == 1
+                    and not re.search(r"[\x00-\x1f\x7f-\x9f\ud800-\udfff]", key)
+                    and find_all_links(key) == [key]
+                ):
+                    unique[key] = None
+                    link_count += 1
+        output[kind] = "\n".join(unique)
+    # JSON escapes can hide scheme delimiters from the raw link counter.
+    if not budget.charge(
+        byte_count=size,
+        file_count=1,
+        link_count=max(link_count, count_source_links(content)),
+    ):
+        msg = "vless-checker document exceeds its fetch budget"
+        raise ValueError(msg)
+    return output
+
+
 class SourceManager:
     """Loads config and fetches from all enabled GitHub sources concurrently."""
 
@@ -545,6 +617,9 @@ class SourceManager:
         self.settings: dict[str, Any] = self._load_settings()
         self.sources: list[dict[str, Any]] = self._load_sources()
         self._run_budget = self._new_run_budget()
+        self._checker_feeds: (
+            dict[tuple[str, float, int], asyncio.Task[dict[str, str]]] | None
+        ) = None
 
         # Concurrency control ------------------------------------------------
         max_concurrent = self._settings_sources().get("max_concurrent_fetches", 10)
@@ -696,7 +771,12 @@ class SourceManager:
         tasks = [self._fetch_with_semaphore(s) for s in enabled]
         # return_exceptions=True so one raising task can never discard the
         # results of all the others — fulfils the "never propagate" contract.
-        raw_results = await asyncio.gather(*tasks, return_exceptions=True)
+        # Both list types must come from one snapshot and charge its budget once.
+        self._checker_feeds = {}
+        try:
+            raw_results = await asyncio.gather(*tasks, return_exceptions=True)
+        finally:
+            self._checker_feeds = None
         results: list[SourceResult] = []
         for source, raw in zip(enabled, raw_results, strict=False):
             if isinstance(raw, Exception):
@@ -767,6 +847,28 @@ class SourceManager:
         async with self._semaphore:
             return await self.fetch_source(source)
 
+    async def _fetch_checker_lists(
+        self, source: dict[str, Any], budget: SourceBudget
+    ) -> dict[str, str]:
+        url = str(source["url"])
+        options = self._direct_fetch_overrides(source)
+        key = (
+            url,
+            options.get("timeout", DEFAULT_FETCH_TIMEOUT),
+            options.get("attempts", DEFAULT_FETCH_ATTEMPTS),
+        )
+
+        async def download() -> dict[str, str]:
+            content = await self._fetch_direct_url(url, **options)
+            return _vless_checker_lists(content, budget)
+
+        cache = self._checker_feeds
+        if cache is None:
+            return await download()
+        if key not in cache:
+            cache[key] = asyncio.create_task(download())
+        return await cache[key]
+
     async def fetch_source(self, source: dict[str, Any]) -> SourceResult:
         """Fetch one source; invalid definitions raise ``SourceConfigError``.
 
@@ -802,6 +904,23 @@ class SourceManager:
             url = source.get("url", "")
             list_type = infer_source_list_type(source)
             default_country = self._source_default_country(source)
+
+            if source.get("format") == "vless-checker":
+                groups = await self._fetch_checker_lists(source, budget)
+                text = groups[list_type]
+                if not text:
+                    return SourceResult(
+                        source_name=name,
+                        error=f"vless-checker has no {list_type} links",
+                        list_type=list_type,
+                        default_country=default_country,
+                    )
+                return SourceResult(
+                    source_name=name,
+                    files=[(f"{list_type}.txt", text)],
+                    list_type=list_type,
+                    default_country=default_country,
+                )
 
             if stype == "url" or (stype == "subscription" and url):
                 content = await self._fetch_direct_url(

@@ -207,9 +207,7 @@ def test_telegram_message_uses_html_links_and_escapes_dynamic_text(monkeypatch) 
     monkeypatch.setenv("GITHUB_OWNER", "owner")
     monkeypatch.setenv("GITHUB_REPO", "repo")
     monkeypatch.setenv("GITHUB_BRANCH", "main")
-    monkeypatch.setattr(
-        telegram_module, "_generate_fun_fact", lambda: "опасный <tag> & факт"
-    )
+    monkeypatch.setenv("TELEGRAM_BOT_AUTHOR", "@owner<tag>")
 
     def fake_send(token: str, chat_id: str, text: str) -> bool:
         captured["token"] = token
@@ -222,13 +220,13 @@ def test_telegram_message_uses_html_links_and_escapes_dynamic_text(monkeypatch) 
     assert telegram_module.send_notification(configs_count=1)
 
     text = captured["text"]
-    assert "🤖 <b>Я — vpnparser бот</b>" in text
-    assert '<a href="https://github.com/owner/repo">owner/repo</a>' in text
+    assert "🤖 <b>vpnparser</b>" in text
+    assert '<a href="https://github.com/owner/repo">GitHub</a>' in text
     assert (
         '<a href="https://raw.githubusercontent.com/owner/repo/main/output/'
-        'subscription-blacklist.txt">Рабочий blacklist</a>'
+        'subscription-blacklist.txt">Blacklist</a>'
     ) in text
-    assert "опасный &lt;tag&gt; &amp; факт" in text
+    assert "@owner&lt;tag&gt;" in text
     assert "&lt;b&gt;" not in text
 
 
@@ -295,6 +293,7 @@ def test_send_telegram_uses_html_parse_mode(monkeypatch) -> None:
         "chat_id": "-100123",
         "text": "<b>hello</b>",
         "parse_mode": "HTML",
+        "link_preview_options": {"is_disabled": True},
     }
     assert captured["timeout"] == 10
 
@@ -1375,7 +1374,9 @@ def test_xray_probe_can_dial_vpn_through_socks_proxy() -> None:
     assert built is not None
     vpn, proxy = built["outbounds"]
     assert vpn["tag"] == "vpn"
-    assert vpn["proxySettings"] == {"tag": "dial-proxy"}
+    assert "proxySettings" not in vpn
+    assert vpn["streamSettings"]["sockopt"]["dialerProxy"] == proxy["tag"]
+    assert vpn["streamSettings"]["tlsSettings"]["serverName"] == cfg.sni
     assert proxy["tag"] == "dial-proxy"
     assert proxy["protocol"] == "socks"
     assert proxy["settings"]["servers"][0]["address"] == "proxy.example"

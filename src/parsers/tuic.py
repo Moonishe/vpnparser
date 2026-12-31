@@ -151,7 +151,7 @@ class TuicParser(BaseParser):
                 congestion_control=_cc,
                 udp_relay_mode=_urm,
                 remark=remark,
-                raw_link=_rewrite_userinfo(normalized, userinfo)
+                raw_link=_rewrite_userinfo(normalized, userinfo, split_before_path=True)
                 if userinfo_changed
                 else link.strip(),
             )

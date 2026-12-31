@@ -58,6 +58,10 @@ $copy = @(
     'bin/LICENSE',
     'config/settings.yaml',
     'config/sources.json',
+    'config/rf/README.ru.md',
+    'config/rf/published.json',
+    'config/rf/settings.yaml',
+    'config/rf/sources.json',
     'docs/OPERATIONS.md',
     'docs/history/FIXES_REPORT-2026-08-28.md',
     'pyproject.toml',
@@ -122,9 +126,11 @@ $copy = @(
     'src/validators/geoip.py',
     'src/validators/proxy_health.py',
     'src/validators/proxy_pool.py',
+    'src/validators/ru_network.py',
     'src/validators/singbox_probe.py',
     'src/validators/tcp_check.py',
     'src/validators/tls_check.py',
+    'src/validators/transfer_probe.py',
     'src/validators/xray_probe.py',
     'tools/DeployVpnParser/DeployVpnParser.psm1',
     'tools/_harness.py',
@@ -136,7 +142,7 @@ $copy = @(
     'tools/deploy_vpnparser.wrapper.ps1',
     'tools/e2e_run.py'
 )
-$expectedCopyCount = 99
+$expectedCopyCount = 105
 
 # Validate the target BEFORE the PAT is read: a URL that fails here must not
 # have had the credential in scope at all.

@@ -207,17 +207,16 @@ def _cap_link_fragment(link: str) -> str | None:
     if not isinstance(link, str):
         return None
     head, sep, frag = link.partition("#")
+    # VMess clients may display the payload name even when a URL fragment
+    # is present. Bound both names independently.
+    if head.startswith("vmess://"):
+        head = _cap_vmess_ps(head)
+    return _cap_url_fragment(head, sep, frag)
+
+
+def _cap_url_fragment(head: str, sep: str, frag: str) -> str:
     if not sep:
-        # A vmess link carries its display name in the payload's ``ps`` rather
-        # than in a fragment, so there is no ``#`` to partition on and the
-        # early return below let a 400-character name straight through —
-        # extract_remark's 256-char bound applies to that field too, and every
-        # other path through this function enforces it. Every other scheme's
-        # name lives in the fragment, and a link with no fragment has no name
-        # to bound, so only vmess needs the round trip.
-        if link.startswith("vmess://"):
-            return _cap_vmess_ps(link)
-        return link
+        return head
     decoded = _safe_unquote(frag)
     if len(decoded) <= 256:
         # The DECODED remark is already within the bound, so the fragment is
@@ -226,7 +225,7 @@ def _cap_link_fragment(link: str) -> str | None:
         # a Cyrillic character is three bytes, i.e. nine characters once
         # percent-encoded, and cutting the encoded text at 256 truncated such
         # a remark to roughly a quarter of its allowance.
-        return link
+        return f"{head}#{frag}"
     # Over the bound: re-encode the truncated remark. Re-encoding is what makes
     # the cut safe (it cannot land inside a %XX escape) and keeps the bound in
     # the same units extract_remark measures.
@@ -284,18 +283,21 @@ def _cap_vmess_ps(link: str) -> str:
     if isinstance(ps, str) and len(ps_text) <= 256:
         return link
     obj[ps_key] = ps_text[:256]
-    _drop_surrogates_in_place(obj)
-    encoded = base64.b64encode(
-        json.dumps(obj, ensure_ascii=False).encode("utf-8")
-    ).decode("ascii")
+    encoded = _encode_vmess_payload(obj)
     return f"vmess://{encoded}{query_sep}{query}"
 
 
-def _drop_surrogates_in_place(obj: dict[str, object]) -> None:
-    """Replace lone surrogates so ``json.dumps(...).encode()`` cannot raise."""
+def _encode_vmess_payload(obj: dict[str, object]) -> str:
+    """Clean invalid text fields and preserve unknown metadata as JSON."""
     for key, value in obj.items():
         if isinstance(value, str) and has_surrogate(value):
             obj[key] = drop_surrogates(value)
+    # Escaped surrogates can also occur in nested metadata and object keys.
+    # Re-escape those code points without changing other UTF-8 characters.
+    data = json.dumps(obj, ensure_ascii=False).encode(
+        "utf-8", errors="backslashreplace"
+    )
+    return base64.b64encode(data).decode("ascii")
 
 
 def _vmess_with_country(link: str, code: str) -> str | None:
@@ -343,30 +345,9 @@ def _vmess_with_country(link: str, code: str) -> str | None:
             keep = 256 - len(stamp) - 1
             stamped = f"{name[:keep]}-{stamp}" if keep > 0 else stamp
         obj[ps_key] = stamped
-        # The payload's own ``ps`` is re-read here, so it can still carry the
-        # character a strict encode cannot spell (a lone surrogate from a
-        # ``\uXXXX`` escape). ``json.dumps(..., ensure_ascii=False).encode(
-        # "utf-8")`` then raised UnicodeEncodeError — a ValueError subclass, so
-        # the handler below swallowed it and returned the link with NO country
-        # suffix, which is the label the fast-track reparse depends on. Dropping
-        # it to U+FFFD keeps the stamp; the config itself is refused by
-        # publish_gate if the surrogate sits in a field that matters.
-        # Every string field, not a fixed list: a surrogate in an unlisted key
-        # ("scy", "net", "type") still made the encode below raise, and the
-        # handler returned the link with NO country suffix — exactly the
-        # symptom this cleaning exists to prevent.
-        _drop_surrogates_in_place(obj)
-        encoded = base64.b64encode(
-            json.dumps(obj, ensure_ascii=False).encode("utf-8")
-        ).decode("ascii")
+        encoded = _encode_vmess_payload(obj)
         out = f"vmess://{encoded}{query_sep}{query}"
-        if sep and fragment:
-            out = f"{out}#{fragment}"
-        # The URL fragment is preserved verbatim (see docstring), so it needs
-        # the same 256-char cap every other stamped/un-stamped path applies —
-        # a long source fragment used to ride into the published artifact
-        # untouched here.
-        return _cap_link_fragment(out)
+        return _cap_url_fragment(out, sep, fragment)
     except (binascii.Error, UnicodeDecodeError, ValueError, json.JSONDecodeError):
         return _cap_link_fragment(link)
 

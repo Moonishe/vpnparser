@@ -81,17 +81,6 @@ def _count(value: Any) -> int:
     return max(0, _num(value))
 
 
-def _first_count(item: Mapping[str, Any], keys: Sequence[str]) -> int:
-    for key in keys:
-        value = _count(item.get(key))
-        if value:
-            return value
-    for key in keys:
-        if key in item:
-            return _count(item.get(key))
-    return 0
-
-
 def canonical_liveness_counts(
     liveness_stats: Mapping[str, Any],
     item: Mapping[str, Any],
@@ -99,81 +88,33 @@ def canonical_liveness_counts(
 ) -> tuple[int, int]:
     """Return the canonical alive/checked pair for one list."""
     status = str(liveness_stats.get("status") or "").lower()
-    enabled_flags = (
-        "tcp_enabled",
-        "tls_enabled",
-        "xray_enabled",
-        "singbox_enabled",
-    )
-    has_mode_flags = any(flag in liveness_stats for flag in enabled_flags)
+    backends = ("xray", "singbox", "tls", "tcp")
+    has_mode_flags = any(f"{name}_enabled" in liveness_stats for name in backends)
+    enabled = tuple(name for name in backends if liveness_stats.get(f"{name}_enabled"))
     if status in {"disabled", "validation_disabled"} or (
-        has_mode_flags
-        and not any(bool(liveness_stats.get(flag)) for flag in enabled_flags)
+        has_mode_flags and not enabled
     ):
         return 0, 0
 
-    def _backend_keys(suffix: str) -> tuple[str, ...] | None:
-        if not has_mode_flags:
-            return None
-        if bool(liveness_stats.get("xray_enabled")) and bool(
-            liveness_stats.get("singbox_enabled")
-        ):
-            return (f"xray_{suffix}", f"singbox_{suffix}")
-        for flag, prefix in (
-            ("xray_enabled", "xray"),
-            ("singbox_enabled", "singbox"),
-            ("tls_enabled", "tls"),
-            ("tcp_enabled", "tcp"),
-        ):
-            if bool(liveness_stats.get(flag)):
-                return (f"{prefix}_{suffix}",)
-        return ()
+    # Xray and sing-box measure disjoint sets. TLS and TCP are earlier
+    # filters and must never be added to a tunnel count.
+    selected = enabled[:2] if enabled[:2] == ("xray", "singbox") else enabled[:1]
+    stages = tuple(dict.fromkeys((*selected, "tls", "tcp"))) if selected else backends
 
     def _backend_count(suffix: str) -> int:
-        selected = _backend_keys(suffix)
-        if selected is None:
-            pair = (f"xray_{suffix}", f"singbox_{suffix}")
-            if all(key in item for key in pair):
-                return sum(_count(item.get(key)) for key in pair)
-            return _first_count(
-                item,
-                (*pair, f"tls_{suffix}", f"tcp_{suffix}"),
-            )
-        if len(selected) == 2:
-            return sum(_count(item.get(key)) for key in selected)
-        total = 0
-        measured = False
-        for key in selected:
-            if key in item:
-                total += _count(item.get(key))
-                measured = True
-        # ``xray_enabled: true`` with NO xray binary records ``xray_checked: 0``
-        # and does the real measuring under ``tls_*``/``tcp_*``. Reading only
-        # the enabled-but-absent backend reported checked=0 for a list that HAD
-        # been measured: alive_pct became uncomputable and the degraded-reason
-        # check (which keys off ``checked``) let a completely dead list —
-        # 0 alive of 90 — be recorded as "ok".
-        if not measured or total == 0:
-            for fallback in (f"tls_{suffix}", f"tcp_{suffix}"):
-                if fallback in item:
-                    fallback_value = _count(item.get(fallback))
-                    if fallback_value:
-                        return fallback_value
-        return total if measured else 0
+        pair = (f"xray_{suffix}", f"singbox_{suffix}")
+        if len(selected) == 2 or (not selected and all(key in item for key in pair)):
+            return sum(_count(item.get(key)) for key in pair)
+        # An unavailable binary may leave zero checks. Fall back only until
+        # a stage actually ran: zero survivors there is a real measurement.
+        for name in stages:
+            total = _count(item.get(f"{name}_{suffix}"))
+            if total or _count(item.get(f"{name}_checked")):
+                return total
+        return 0
 
     def _has_backend_count(suffix: str) -> bool:
-        selected = _backend_keys(suffix)
-        keys: tuple[str, ...]
-        if selected is None:
-            keys = (
-                f"xray_{suffix}",
-                f"singbox_{suffix}",
-                f"tls_{suffix}",
-                f"tcp_{suffix}",
-            )
-        else:
-            keys = selected
-        return any(key in item for key in keys)
+        return any(f"{name}_{suffix}" in item for name in selected or backends)
 
     if final_configs is not None:
         # Only an explicit True is a survivor: None means "no verdict"

@@ -40,12 +40,12 @@ import sys
 import time
 import traceback
 from collections.abc import Callable, Sequence
-from pathlib import Path
 from typing import TYPE_CHECKING, Any, TextIO
 
 from src.env import load_dotenv_if_available
 from src.scheduler.runner import _UTC_SUMMARY_TIME_FORMAT
 from src.sources.manager import _safe_error_message
+from src.utils.paths import resolve_safe_output_path
 
 
 class _RedactedTracebackError(Exception):
@@ -482,13 +482,16 @@ def main() -> int:
         # exit code was 0. A ``..`` component is refused for the same reason
         # the settings paths are: the artifact would land outside the project
         # tree, where no publish step can reach it.
-        if any(part == ".." for part in Path(str(args.output)).parts):
+        # Resolve relative paths against the same project root as the writer.
+        try:
+            output_path = resolve_safe_output_path(str(args.output))
+        except (OSError, RuntimeError, ValueError):
             logger.error(
                 "--output must stay inside the project directory (got %r).",
                 args.output,
             )
             return EXIT_USAGE
-        if Path(str(args.output)).expanduser().is_dir():
+        if output_path.is_dir():
             logger.error(
                 "--output must name a FILE, not a directory (got %r).",
                 args.output,

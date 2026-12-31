@@ -21,6 +21,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 from src.aggregator.output import _watermark_link
 from src.parsers.base import Config
 from src.publisher.github import GitHubPublishError, PublishOutcome
+from src.scheduler.context import RuSourceContribution
 from src.scheduler.runner import (
     PipelineRunner,
     _canonical_output_path,
@@ -30,6 +31,7 @@ from src.scheduler.settings import load_settings
 from src.scheduler.stages.aggregate import Aggregator
 from src.scheduler.stages.filter import GarbageFilter
 from src.scheduler.stages.write import OutputWriter
+from src.sources.manager import SourceResult
 from src.utils.paths import resolve_safe_output_path
 
 # ---------------------------------------------------------------------------
@@ -748,6 +750,8 @@ def test_run_summary_persists_mixed_xray_singbox_canonical_counts(
     assert path is not None
     payload = json.loads(resolve_safe_output_path(path).read_text(encoding="utf-8"))
     item = payload["validation"]["lists"]["blacklist"]
+    # External source paths must not expose the operator's local directories.
+    assert payload["sources_file"] == "sources.json"
     assert item["alive"] == 5
     assert item["checked"] == 5
 
@@ -1222,6 +1226,116 @@ def _make_success_runner(
         monkeypatch.setattr(r, "_publish_files", fake_publish_files)
 
     return r
+
+
+@pytest.mark.asyncio
+async def test_ru_source_contribution_before_dedup_and_after_quality(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _use_tmp_project_root(tmp_path, monkeypatch)
+    report = tmp_path / "status.json"
+    runner = _make_runner(tmp_path, f"publisher:\n  status_output_file: {report}\n")
+    runner.settings["validator"].update(
+        ru_transfer_check=True, allowed_countries=["DE"]
+    )
+    sources = [
+        SourceResult(source_name=source, list_type=group)
+        for source, group in (
+            ("one", "blacklist"),
+            ("two", "blacklist"),
+            ("three", "whitelist"),
+            ("empty", "whitelist"),
+        )
+    ]
+
+    def candidate(name: str, source: str, country: str = "DE") -> Config:
+        cfg = _mk(f"{name}.example.net", country)
+        cfg.source_name = source
+        return cfg
+
+    parsed = {
+        "blacklist": [
+            candidate("common", "one"),
+            candidate("common", "one"),
+            candidate("common", "two"),
+            candidate("slow", "one"),
+            candidate("failed", "one"),
+            candidate("unique", "two"),
+        ],
+        "whitelist": [candidate("common", "three"), candidate("geo", "empty", "JP")],
+    }
+    monkeypatch.setattr(runner, "_parse_all_by_list", AsyncMock(return_value=parsed))
+
+    def exclude(data: dict[str, list[Config]], name: str) -> dict[str, list[Config]]:
+        return {
+            label: [cfg for cfg in rows if not cfg.address.startswith(name)]
+            for label, rows in data.items()
+        }
+
+    async def validate(data: dict[str, list[Config]]) -> dict[str, list[Config]]:
+        assert len(data["blacklist"]) == 4
+        return exclude(data, "failed")
+
+    monkeypatch.setattr(runner, "_validate_liveness_by_list", validate)
+    monkeypatch.setattr(
+        runner, "_apply_quality_filters", lambda data: exclude(data, "slow")
+    )
+    path = str(tmp_path / "subscription.txt")
+    await runner._pipeline(sources, path, publish=False)
+    payload = json.loads(report.read_text(encoding="utf-8"))
+    scores = payload["sources"]["by_source"]
+    assert scores["one"]["blacklist"] == {
+        "eligible": 3,
+        "exclusive": 2,
+        "shared": 1,
+        "passed": 2,
+        "combined": 1,
+        "combined_exclusive": 0,
+    }
+    assert scores["two"]["blacklist"] == {
+        "eligible": 2,
+        "exclusive": 1,
+        "shared": 1,
+        "passed": 2,
+        "combined": 2,
+        "combined_exclusive": 1,
+    }
+    assert scores["three"]["whitelist"]["shared"] == 1
+    assert scores["three"]["whitelist"]["combined_exclusive"] == 0
+    assert not any(scores["empty"]["whitelist"].values())
+    assert "example.net" not in json.dumps(scores)
+    assert runner._context.ru_contribution is None
+
+    # A fresh run must report zeros, even if it stops before validation.
+    monkeypatch.setattr(runner, "_parse_all_by_list", AsyncMock(return_value={}))
+    await runner._pipeline(sources[:1], path, publish=False)
+    scores = json.loads(report.read_text(encoding="utf-8"))["sources"]["by_source"]
+    assert set(scores) == {"one"}
+    assert not any(scores["one"]["blacklist"].values())
+    runner.settings["validator"]["ru_transfer_check"] = False
+    await runner._pipeline(sources[:1], path, publish=False)
+    assert "by_source" not in json.loads(report.read_text(encoding="utf-8"))["sources"]
+
+
+@pytest.mark.asyncio
+async def test_clear_ru_contribution_when_history_flush_is_cancelled(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    runner = _make_runner(tmp_path)
+    runner._context.ru_contribution = RuSourceContribution()
+    monkeypatch.setattr(runner, "_pipeline_body", AsyncMock(return_value=1))
+    save = MagicMock(side_effect=OSError("output unavailable"))
+    save_proxy = MagicMock(side_effect=asyncio.CancelledError)
+    monkeypatch.setattr(runner, "_write_health_history", save)
+    monkeypatch.setattr(runner, "_save_proxy_health_history", save_proxy)
+
+    with pytest.raises(asyncio.CancelledError):
+        await runner._pipeline([], str(tmp_path / "out.txt"), publish=False)
+
+    assert runner._context.ru_contribution is None
+    save.assert_called_once_with()
+    save_proxy.assert_called_once_with()
+    assert "Could not persist health history after the run" in caplog.text
 
 
 @pytest.mark.asyncio
@@ -1807,6 +1921,7 @@ def test_configured_subscription_output_paths(tmp_path: Path) -> None:
 
 
 @pytest.mark.asyncio
+@pytest.mark.usefixtures("github_api_dns")
 async def test_finish_empty_run_records_publish_outcome(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
@@ -1841,6 +1956,7 @@ async def test_finish_empty_run_records_publish_outcome(
 
 
 @pytest.mark.asyncio
+@pytest.mark.usefixtures("github_api_dns")
 async def test_publish_files_dedups_separator_variants(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,

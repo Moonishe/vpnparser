@@ -531,12 +531,14 @@ class GitHubPublisher:
         repo = quote(_clean_owner_repo(self.repo, "repo"), safe="")
         return f"/repos/{owner}/{repo}/git"
 
-    def _ref_url(self) -> str:
+    def _ref_url(self, *, update: bool = False) -> str:
         raw_branch = str(self.branch).strip().strip("/")
         if not raw_branch or "/../" in f"/{raw_branch}/" or raw_branch in {".", ".."}:
             raise ValueError(f"unsafe GitHub branch: {self.branch!r}")
         branch = quote(raw_branch, safe="/")
-        return f"{self._git_repo_url()}/ref/heads/{branch}"
+        # GitHub uses the singular path for GET and the plural for PATCH.
+        segment = "refs" if update else "ref"
+        return f"{self._git_repo_url()}/{segment}/heads/{branch}"
 
     async def _request_response(
         self,
@@ -742,10 +744,6 @@ class GitHubPublisher:
                     "GitHub repository has no branch head after bootstrap "
                     f"(HTTP {response.status_code})"
                 )
-        if response.status_code == 404:
-            raise GitHubPublishError(
-                "GitHub repository has no branch head after bootstrap (HTTP 404)"
-            )
         data = self._response_json(response, "ref lookup")
         obj = data.get("object")
         if isinstance(obj, dict):
@@ -1005,10 +1003,7 @@ class GitHubPublisher:
             )
         changed: list[str] = []
         unchanged: list[str] = []
-        # Set once a commit for this batch has been created on the remote. On a
-        # retry an empty ``changed`` then means "our commit is already there",
-        # not "nothing to do".
-        commit_created = False
+        created_commit_sha: str | None = None
         published_paths: list[str] = []
         try:
             for conflict_attempt in range(_CONFLICT_RETRIES + 1):
@@ -1028,44 +1023,14 @@ class GitHubPublisher:
                         changed.append(path)
 
                 if not changed:
-                    # Every file is already on the branch — but on a RETRY that
-                    # can be because OUR commit landed (a PATCH that applied
-                    # and answered 5xx is retried, and the second answer is a
-                    # 422; the conflict loop then re-reads the head it created).
-                    # A no-op outcome there told the caller "no remote commit
-                    # was created" while the commit existed.
-                    if commit_created:
-                        logger.info(
-                            "GitHub batch: the branch head already holds the "
-                            "commit this batch created; reporting it as published.",
-                        )
-                        # Same fields the normal success return sets: the
-                        # metadata-only flag is read from the outcome, and a
-                        # bypass here used to report the batch as a full
-                        # subscription publish.
-                        # A path cannot be both changed and unchanged: on a
-                        # retry the recomputed head makes every file look
-                        # unchanged, including the ones OUR commit published.
-                        # run-summary used to receive two mutually exclusive
-                        # lists for the same file.
-                        return PublishOutcome(
-                            requested=True,
-                            succeeded=True,
-                            changed=list(published_paths),
-                            unchanged=[
-                                path
-                                for path in unchanged
-                                if path not in published_paths
-                            ],
-                            published=list(published_paths),
-                            metadata_only=bool(
-                                published_paths
-                                and metadata
-                                and not any(
-                                    path in subscriptions for path in published_paths
-                                )
-                            ),
-                        )
+                    # A retried PATCH can report a conflict after succeeding.
+                    # A concurrent writer can also have published identical files.
+                    if base_commit == created_commit_sha:
+                        changed = published_paths
+                        unchanged = [
+                            path for path in unchanged if path not in published_paths
+                        ]
+                        break
                     logger.info(
                         "GitHub batch no-op: all requested files are unchanged."
                     )
@@ -1126,7 +1091,7 @@ class GitHubPublisher:
                 new_commit_sha = self._required_sha(commit_data, "commit creation")
                 # The commit object exists on the remote from here on, whether
                 # or not the ref update below is answered successfully.
-                commit_created = True
+                created_commit_sha = new_commit_sha
                 published_paths = list(changed)
 
                 # retry_transient stays ON here. A 429/403 rate limit or a
@@ -1139,7 +1104,7 @@ class GitHubPublisher:
                 try:
                     ref_response = await self._request_response(
                         "patch",
-                        self._ref_url(),
+                        self._ref_url(update=True),
                         allow_status=_REF_HEAD_CONFLICT_STATUSES,
                         json={"sha": new_commit_sha, "force": False},
                     )

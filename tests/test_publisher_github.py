@@ -710,7 +710,7 @@ async def test_publish_files_refreshes_head_after_ref_conflict(monkeypatch) -> N
             raise AssertionError("unexpected POST during batch retry")
 
         async def patch(self, url: str, **_kwargs: object) -> _FakeResp:
-            assert "/git/ref/heads/main" in url
+            assert "/git/refs/heads/main" in url
             self.patch_count += 1
             if self.patch_count == 1:
                 return _FakeResp(409, text="Conflict")
@@ -2541,7 +2541,7 @@ async def test_metadata_only_batch_has_typed_atomic_outcome(monkeypatch) -> None
             return _FakeResp(201, {"sha": "commit-new"})
 
         async def patch(self, url: str, **_kwargs: object) -> _FakeResp:
-            assert "/git/ref/" in url
+            assert "/git/refs/heads/main" in url
             self.refs_patched = True
             return _FakeResp(200, {})
 
@@ -2647,7 +2647,7 @@ class _RefUpdateClient:
         return _FakeResp(201, {"sha": f"commit-{self.patch_calls + 1}"})
 
     async def patch(self, url: str, **kwargs: object) -> _FakeResp:
-        assert "/git/ref/heads/main" in url
+        assert "/git/refs/heads/main" in url
         body = kwargs.get("json")
         assert isinstance(body, dict)
         assert body["force"] is False

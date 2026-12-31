@@ -192,6 +192,11 @@ class PreprocessFilter(PipelineStage):
             return []
         configs = self.country.filter_countries(configs, list_type=label)
         logger.info("%s after country filter: %d configs.", label, len(configs))
+        contribution = self.context.ru_contribution
+        if contribution is not None:
+            for cfg in configs:
+                source = (cfg.source_name or "unknown", label)
+                contribution.eligible.setdefault(source, set()).add(cfg.dedup_key)
         configs = self.dedup.dedup_only(configs)
         logger.info("%s after dedup: %d configs.", label, len(configs))
         max_to_process = self.settings.as_int(

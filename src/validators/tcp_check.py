@@ -462,6 +462,11 @@ async def validate_configs_tcp(
                     if max_alive > 0 and len(alive_list) >= max_alive:
                         done_event.set()
 
+    # A queued check can be cancelled before it ever enters _check_one.
+    # Do not carry an earlier run's success or latency into that case.
+    for cfg in configs:
+        cfg.is_alive = None
+        cfg.latency_ms = None
     tasks = [asyncio.create_task(_check_one(i, c)) for i, c in enumerate(configs)]
 
     # Race the checks against the max_alive event instead of re-registering
@@ -500,15 +505,9 @@ async def validate_configs_tcp(
             # Cancelling an already-completed waiter is a no-op, so this is
             # safe on both race outcomes.
             done_task.cancel()
-    try:
-        results = await gather_task
-    except asyncio.CancelledError:
-        for task in tasks:
-            if not task.done():
-                task.cancel()
-        with contextlib.suppress(asyncio.CancelledError):
-            await gather_task
-        raise
+    # Unlike asyncio.wait above, cancelling a directly awaited gather
+    # cancels and reaps its children before propagating CancelledError.
+    results = await gather_task
     if max_alive > 0:
         # Reap the watcher: cancel() only requests cancellation.
         with contextlib.suppress(asyncio.CancelledError):

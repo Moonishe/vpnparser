@@ -876,6 +876,7 @@ class TestEmptySliceProtection:
         """
         r = _runner(tmp_path, "publisher:\n  output_file: output/sub.txt\n")
         monkeypatch.chdir(tmp_path)
+        (tmp_path / "output").mkdir(exist_ok=True)
         (tmp_path / "outside.txt").write_text("c3Vic2NyaXB0aW9u\n", encoding="utf-8")
         # Decodes to a body with no link: zero publishable configs.
         assert r._publishable_link_count("output/../outside.txt") == 0

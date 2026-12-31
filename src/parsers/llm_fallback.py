@@ -416,7 +416,7 @@ class LLMFallbackParser:
             not).
         """
         if not isinstance(remark, str) or not remark.strip():
-            return remark if isinstance(remark, str) else ""
+            return remark[:_REMARK_MAX_LENGTH] if isinstance(remark, str) else ""
 
         # Same hardening as extract_links: the remark comes from untrusted
         # sources and used to be interpolated raw into the prompt — an attacker

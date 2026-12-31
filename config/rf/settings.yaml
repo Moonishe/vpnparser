@@ -1,0 +1,160 @@
+# Локальный профиль Windows. Только для осознанного запуска из нужной сети.
+# Прямые проверки раскрывают исходящий IP узлам. Проверьте VALIDATOR_PROXY и .env.
+sources:
+  max_concurrent_fetches: 10
+  github_api_base: https://api.github.com
+  max_links_per_file: 20000
+  max_link_chars: 16384
+  max_total_links: 100000
+  max_total_link_bytes: 67108864
+  max_bytes_per_source: 16777216
+  max_links_per_source: 50000
+  max_files_per_source: 200
+  max_bytes_per_run: 134217728
+  max_links_per_run: 200000
+  max_files_per_run: 1000
+validator:
+  allowed_countries: []
+  allowed_countries_by_list:
+    blacklist:
+    - DE
+    - FI
+    - NL
+    - US
+    - GB
+    - FR
+    - JP
+    - CA
+    whitelist:
+    - RU
+    - DE
+    - FI
+    - NL
+    - FR
+  whitelist_ru_ratio: 0.8
+  whitelist_eu_countries:
+  - DE
+  - FI
+  - NL
+  - FR
+  max_configs_to_validate: 0
+  check_hostnames: true
+  resolve_timeout: 5.0
+  tcp_enabled: true
+  tls_enabled: true
+  tcp_timeout_seconds: 4
+  tcp_concurrency: 24
+  tcp_candidate_limit: 0
+  tcp_search_rounds: 3
+  tcp_max_alive: 0
+  tcp_max_alive_by_list:
+    blacklist: 0
+    whitelist: 0
+  min_alive_to_filter: 10
+  fail_open_on_low_alive: false
+  drop_unchecked_after_tls: false
+  proxy_attempts_per_config: 3
+  tls_proxy_attempts_per_config: 3
+  tls_timeout_seconds: 10
+  tls_concurrency: 24
+  tls_verify_certificates: false
+  tls_candidate_limit: 0
+  tls_per_config_timeout_seconds: 90
+  xray_enabled: true
+  xray_required: true
+  # Сверяем страну сети до и после проверки туннелей, без подмены пути через SOCKS.
+  ru_transfer_check: true
+  xray_drop_unsupported: true
+  xray_candidate_limit: 0
+  xray_candidate_limit_by_list:
+    blacklist: 0
+    whitelist: 0
+  xray_max_alive: 100
+  xray_max_alive_by_list:
+    blacklist: 100
+    whitelist: 100
+  xray_timeout_seconds: 15
+  xray_startup_timeout_seconds: 5
+  xray_per_config_timeout_seconds: 160
+  xray_stage_budget_minutes: 45
+  xray_concurrency: 6
+  verification_ttl_minutes: 0
+  xray_attempts_per_config: 4
+  xray_min_attempt_successes: 2
+  xray_min_probe_successes: 2
+  xray_probe_via_proxies: false
+  xray_proxy_probe_count: 0
+  xray_min_proxy_successes: 0
+  xray_require_distinct_outbound_ip: false
+  xray_probe_urls:
+  - https://speed.cloudflare.com/__down?bytes=131072
+  - https://www.gstatic.com/generate_204
+  singbox_enabled: true
+  singbox_executable: bin/singbox/sing-box.exe
+  singbox_timeout_seconds: 15
+  singbox_concurrency: 4
+  proxy_pool:
+    enabled: false
+    required: false
+    health:
+      health_enabled: false
+      health_history_file: output/rf-local/proxy-health-history.json
+  geoip_enabled: true
+  geoip_mmdb_file: data/GeoLite2-Country.mmdb
+  geoip_mmdb_url: https://github.com/P3TERX/GeoLite.mmdb/releases/download/2026.09.22/GeoLite2-Country.mmdb
+  geoip_mmdb_sha256: 7ca6753b093a69441a5e9185f498ee1e767c24ef6c0915494d1f68090cca032d
+  geoip_api_url: ''
+  geoip_requests_per_minute: 40
+  geoip_max_lookups: 300
+  xray_executable: bin/xray.exe
+quality:
+  health_history_enabled: true
+  health_history_file: output/rf-local/health-history.json
+  health_history_retention_days: 30
+  health_history_max_records: 20000
+  health_recent_window: 5
+  ban_after_consecutive_failures: 2
+  ban_cooldown_hours: 12
+  max_latency_ms: 10000
+  drop_slow_configs: true
+  min_alive_to_skip_slow_drop: 1
+  min_consecutive_passes: 2
+  stability_min_alive: 10
+  stability_enforce_fraction: 0.3
+  stability_exempt_first_pass: true
+  health_ban_min_alive: 3
+  source_health_enabled: true
+  source_min_checked: 20
+  source_bad_alive_rate: 0.02
+  source_good_alive_rate: 0.2
+  source_bad_runs_to_ban: 2
+  source_bad_runs_to_disable: 0
+  source_ban_cooldown_hours: 12
+aggregator:
+  max_configs_in_output: 100
+  sort_by: country
+  max_per_country: 200
+publisher:
+  output_file: output/rf-local/subscription.txt
+  mix_output_file: output/rf-local/subscription-mix.txt
+  clash_output_file: output/rf-local/subscription-clash.yaml
+  location_outputs_enabled: true
+  location_output_dir: output/rf-local/locations
+  location_output_limit: 50
+  status_output_file: output/rf-local/run-summary.json
+  split_output_files:
+    blacklist: output/rf-local/subscription-blacklist.txt
+    whitelist: output/rf-local/subscription-whitelist.txt
+  commit_message: auto-update configs [{timestamp}] [skip ci]
+  min_publish_configs: 5
+telegram:
+  alert_min_alive: 10
+  enabled: false
+llm:
+  enabled: false
+  provider: dashscope
+  model: qwen-plus
+  api_key_env: LLM_API_KEY
+  min_text_length: 100
+  max_calls_per_run: 50
+  max_calls_per_source: 10

@@ -461,14 +461,37 @@ class LivenessStagesMixin:
                 label,
             )
         if not fail_open_active:
-            tls_checkable = [c for c in current if _is_tls_checkable(c)]
+            # A plain TLS ClientHello cannot authenticate REALITY. Only
+            # the mandatory Xray transfer can give these a verdict.
+            defer_reality = (
+                xray_enabled
+                and vcfg.get("ru_transfer_check") is True
+                and vcfg.get("xray_enabled") is True
+                and vcfg.get("xray_required") is True
+            )
+            tls_checkable: list[Config] = []
+            tls_passthrough: list[Config] = []
+            deferred_reality: list[Config] = []
+            for cfg in current:
+                if not _is_tls_checkable(cfg):
+                    tls_passthrough.append(cfg)
+                elif defer_reality and str(cfg.security).lower() == "reality":
+                    # Don't credit a TCP success if Xray cannot run.
+                    cfg.is_alive = None
+                    cfg.xray_was_checked = False
+                    cfg.xray_attempt_successes = 0
+                    deferred_reality.append(cfg)
+                else:
+                    tls_checkable.append(cfg)
+            if defer_reality:
+                list_stats["tls_reality_deferred_to_xray"] = len(deferred_reality)
+            if tls_checkable or deferred_reality:
+                list_stats["tls_unchecked_passthrough"] = len(tls_passthrough)
+                list_stats["tls_drop_unchecked"] = drop_unchecked_after_tls
             if tls_checkable:
                 from src.validators.tls_check import validate_configs_tls
 
                 before_tls = list(current)
-                tls_passthrough = [c for c in current if not _is_tls_checkable(c)]
-                list_stats["tls_unchecked_passthrough"] = len(tls_passthrough)
-                list_stats["tls_drop_unchecked"] = drop_unchecked_after_tls
                 if drop_unchecked_after_tls:
                     tls_passthrough = []
                 tls_min_alive = self._liveness_min_alive(len(tls_checkable))
@@ -617,6 +640,10 @@ class LivenessStagesMixin:
                             )
                             list_stats["tls_capped_dropped"] = len(tls_capped_skipped)
                     current = alive_tls + tls_passthrough + kept_tail
+                    if deferred_reality:
+                        current = self._merge_unsupported(
+                            before_tls, current, deferred_reality
+                        )
                     list_stats["filtered"] = True
                     list_stats["output_after_tls"] = len(current)
                     logger.info(
@@ -624,6 +651,14 @@ class LivenessStagesMixin:
                         label,
                         len(current),
                     )
+            elif deferred_reality:
+                list_stats["tls_candidates"] = 0
+                list_stats["tls_checked"] = 0
+                list_stats["tls_alive"] = 0
+                if drop_unchecked_after_tls:
+                    current = deferred_reality
+                    list_stats["filtered"] = True
+                list_stats["output_after_tls"] = len(current)
             elif drop_unchecked_after_tls:
                 list_stats["checked"] = True
                 list_stats["tls_candidates"] = 0
@@ -1654,8 +1689,13 @@ class LivenessStagesMixin:
             cfg for cfg in singbox_configs if getattr(cfg, "xray_was_checked", False)
         ]
         list_stats["xray_checked"] = len(xray_attempted)
+        # Timeouts and exhausted budgets are inconclusive, not dead tunnels.
+        list_stats["xray_no_verdict"] = len(supported) - len(xray_attempted)
         if singbox_path and singbox_configs:
             list_stats["singbox_checked"] = len(singbox_attempted)
+            list_stats["singbox_no_verdict"] = len(singbox_configs) - len(
+                singbox_attempted
+            )
             list_stats["singbox_alive"] = len(alive_singbox)
         probe_log.add([*xray_attempted, *singbox_attempted])
         self._xray_stage_consumed_probe_log = True

@@ -383,7 +383,7 @@ async def test_publisher_batch_path_keeps_every_bearer_request_pinned(
             return httpx.Response(201, json={"sha": "new-tree"})
         if request.method == "POST" and path.endswith("/git/commits"):
             return httpx.Response(201, json={"sha": "new-commit"})
-        if request.method == "PATCH" and path.endswith("/git/ref/heads/main"):
+        if request.method == "PATCH" and path.endswith("/git/refs/heads/main"):
             return httpx.Response(200, json={})
         raise AssertionError(f"unexpected publisher request: {request.method} {path}")
 

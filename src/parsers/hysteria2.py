@@ -54,7 +54,8 @@ def _validate_port_spec(value: str) -> tuple[str | None, int] | None:
         single = value.isascii() and value.isdigit()
         if not single:
             return None
-    first_port: int | None = None
+    # split(",") always yields at least one entry and zero is not a port.
+    first_port = 0
     hopping = "," in value
     for entry in value.split(","):
         parts = entry.split("-")
@@ -80,10 +81,7 @@ def _validate_port_spec(value: str) -> tuple[str | None, int] | None:
             return None
         if not (1 <= start <= 65535 and 1 <= end <= 65535 and start <= end):
             return None
-        if first_port is None:
-            first_port = start
-    if first_port is None:
-        return None
+        first_port = first_port or start
     return (value if hopping else None, first_port)
 
 
@@ -258,6 +256,7 @@ class Hysteria2Parser(BaseParser):
             if mport and parsed_mport is None:
                 return None
 
+            hostport = hostport.strip()
             authority_port = _authority_port(hostport)
             parsed_authority: tuple[str | None, int] | None = None
             if authority_port is not None:
@@ -289,6 +288,11 @@ class Hysteria2Parser(BaseParser):
                 # merged spec the authority spelling is not what gets dialled.
                 if hostport.startswith("["):
                     close = hostport.find("]")
+                    # A query port must not silently replace malformed text
+                    # attached to the closing bracket of an IPv6 literal.
+                    suffix = hostport[close + 1 :]
+                    if close == -1 or (suffix and not suffix.startswith(":")):
+                        return None
                     hostport = f"{hostport[: close + 1]}:{port}"
                 else:
                     hostport = f"{hostport.rsplit(':', 1)[0]}:{port}"
@@ -354,7 +358,7 @@ class Hysteria2Parser(BaseParser):
                 ),
                 hopping_port_range=hopping_range,
                 remark=remark,
-                raw_link=_rewrite_userinfo(normalized, userinfo)
+                raw_link=_rewrite_userinfo(normalized, userinfo, split_before_path=True)
                 if userinfo_changed
                 else link.strip(),
             )

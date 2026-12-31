@@ -1,4 +1,4 @@
-"""Telegram notifier with rotating fun VPN facts.
+"""Telegram subscription report and crash alerts.
 
 Sends a message to a Telegram chat after each pipeline run with:
 - Config count and countries, freshness timestamp, publish delta
@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import argparse
 import contextlib
+import hmac
 import json
 import logging
 import os
@@ -106,7 +107,8 @@ _link = _report._link
 
 #: Handle credited in the bot intro. Overridable so a fork does not advertise
 #: this deployment's author; the default keeps the current behaviour.
-_DEFAULT_BOT_AUTHOR = "@dutysissy"
+_DEFAULT_BOT_AUTHOR = "@kyosui"
+_REPORT_STATE_FILE = ".telegram-report.json"
 
 
 def _bot_author() -> str:
@@ -117,42 +119,14 @@ def _bot_author() -> str:
 def _bot_intro() -> str:
     repo_slug = _repo_slug()
     repo_url = f"https://github.com/{repo_slug}"
-    return (
-        f"🤖 {_b('Я — vpnparser бот')} от {_h(_bot_author())}\n"
-        "📡 Парсю публичные VPN конфиги каждый час\n"
-        f"🔗 {_link(repo_slug, repo_url)}"
+    author = _bot_author()
+    handle = author.removeprefix("@").removeprefix("https://t.me/")
+    contact = (
+        _link(f"@{handle}", f"https://t.me/{handle}")
+        if re.fullmatch(r"[A-Za-z0-9_]{1,32}", handle)
+        else _h(author)
     )
-
-
-_FACT_HISTORY_FILE = "facts_history.json"
-_FACT_HISTORY_MAX = 50  # keep last 50 facts
-
-_FACT_FALLBACK_NO_KEY = (
-    "VPN расшифровывается как Very Private Network "
-    "(шутка, на самом деле Virtual Private Network)."
-)
-
-# Multiple fallback facts — rotate so consecutive messages don't repeat.
-_FACT_FALLBACKS = [
-    "Первый VPN был создан в 1996 году компанией Microsoft. С тех пор мы прячемся от провайдеров уже 30 лет.",  # noqa: E501
-    "Слово VPN на латыни звучит бы как 'privatus iter', что примерно переводится как 'тайный путь'. Римляне бы оценили.",  # noqa: E501
-    "Если бы VPN был человеком, он бы носил плащ, шляпу и говорил бы 'я не был здесь' каждому встречному.",  # noqa: E501
-    "В некоторых странах за использование VPN можно получить штраф. В других — просто нормальный интернет.",  # noqa: E501
-    "VPN не делает вас анонимным. Он делает вас 'труднодоступным'. Это как прятаться за ширмой — видно ноги, но не лицо.",  # noqa: E501
-    "Самый популярный пароль для WiFi в 2024 году — '12345678'. VPN хотя бы пытается вас защитить.",  # noqa: E501
-    "Без VPN ваш провайдер знает каждый сайт, который вы посещаете. С VPN — он знает только что вы зашли в туннель.",  # noqa: E501
-    "VPN-протокол WireGuard состоит всего из 4000 строк кода. OpenVPN — из 70 000. Иногда меньше — значит лучше.",  # noqa: E501
-    "Первый протокол VPN (PPTP) был создан Microsoft в 1996 году. Сейчас его не рекомендуют даже сами разработчики.",  # noqa: E501
-    "Tor и VPN — это не одно и то же. Tor — это лук, VPN — это труба. Оба прячут, но по-разному.",  # noqa: E501
-    "В Китае более 700 миллионов пользователей VPN. Это больше, чем население всей Европы.",  # noqa: E501
-    "VPN-серверы в Швейцарии и Исландии популярны из-за строгих законов о приватности. Банки данных — не банки денег.",  # noqa: E501
-    "Самый дорогой VPN стоит около $15 в месяц. Самый дешёвый — ваш сосед с OpenVPN на Raspberry Pi.",  # noqa: E501
-    "Слово 'туннелирование' в VPN — это не метафора. Ваш трафик реально упаковывается в другой пакет, как матрёшка.",  # noqa: E501
-    "Если вы используете бесплатный VPN, вы — товар. Ваш данные могут продаваться. К счастью, наш парсер находит бесплатные серверы, а не бесплатный VPN-сервис.",  # noqa: E501
-]
-
-
-#: Repo-relative paths used when the run summary does not name the outputs.
+    return f"🤖 {_b('vpnparser')} · {contact} · {_link('GitHub', repo_url)}"
 
 
 def _load_run_summary(filepath: str) -> dict[str, Any]:
@@ -344,86 +318,6 @@ def _count_countries_from_file(filepath: str) -> dict[str, int]:
     return dict(countries.most_common())
 
 
-def _load_facts_history() -> list[str]:
-    """Load previously generated facts from cache file.
-
-    The file is written by :func:`_save_fact`, but it is also a tracked
-    repository artifact, so it can hold anything a hand edit (or an older
-    format) left there.  Only a list of *strings* is usable: the rotation
-    calls ``.lower()`` on every entry, so a stray number or object used to
-    abort the whole notification with an ``AttributeError`` several frames
-    away from the actual cause.  Such a file is treated as empty.
-    """
-    try:
-        with resolve_safe_output_path(_FACT_HISTORY_FILE).open(
-            "r",
-            encoding="utf-8",
-        ) as f:
-            data = json.load(f)
-    except (FileNotFoundError, json.JSONDecodeError):
-        return []
-    except Exception:
-        return []
-    if not isinstance(data, list):
-        return []
-    return [entry for entry in data if isinstance(entry, str)]
-
-
-def _save_fact(fact: str) -> None:
-    """Append fact to history file, keeping last _FACT_HISTORY_MAX entries.
-
-    No FileLock: the notifier is a single-writer step and the write itself
-    is atomic (tmp file + os.replace), so a crash cannot tear the file —
-    only a lost-update race between two concurrent notifiers remains. Retry
-    once on failure to ride out that race.
-    """
-    for _ in range(2):
-        try:
-            history = _load_facts_history()
-            history.append(fact)
-            history = history[-_FACT_HISTORY_MAX:]
-            # Atomic like every other state file: a crash mid-write used to be
-            # able to truncate the only non-atomic state artifact, silently
-            # resetting the rotation.
-            write_text_atomic(
-                resolve_safe_output_path(_FACT_HISTORY_FILE),
-                json.dumps(history, ensure_ascii=False, indent=2),
-            )
-            return
-        except Exception as exc:
-            logger.warning("Could not save fact history: %s", exc)
-    return
-
-
-def _generate_fun_fact(*, save: bool = True) -> str:
-    """Pick a fun VPN fact, rotating so consecutive messages don't repeat.
-
-    The LLM-generated facts were removed: the only configured key was a
-    Yandex one that every supported provider rejects with 401, so every call
-    wasted seconds before falling back anyway. History-based rotation of the
-    static fallbacks keeps the same variety for free.
-
-    Args:
-        save: Record the pick immediately (legacy default, keeps existing
-            callers/tests green). The pipeline passes ``save=False`` and
-            records only after a successful send, so a failed send does not
-            burn a fact the subscribers never saw.
-    """
-    import random
-
-    history = _load_facts_history()
-    all_facts = [_FACT_FALLBACK_NO_KEY, *_FACT_FALLBACKS]
-    seen = {h.lower().strip() for h in history}
-    available = [f for f in all_facts if f.lower().strip() not in seen]
-    if not available:
-        # Everything has been shown once — restart the rotation.
-        available = all_facts
-    fact = random.choice(available)
-    if save:
-        _save_fact(fact)
-    return fact
-
-
 def _redact_token(text: str, token: str) -> str:
     """Mask the bot token (raw and percent-encoded) in *text*."""
     if not text or not token:
@@ -586,23 +480,22 @@ def _alert_min_alive(
         if value:
             candidates.append(value)
     candidates.append("config/settings.yaml")
-    try:
-        import yaml
-
-        for candidate in candidates:
+    for candidate in candidates:
+        try:
             path = Path(candidate)
             if not path.is_absolute():
                 path = resolve_safe_output_path(".", strict=True) / path
             with path.open("r", encoding="utf-8") as fh:
                 loaded = yaml.safe_load(fh) or {}
-            section = loaded.get("telegram") if isinstance(loaded, dict) else None
-            if isinstance(section, dict) and section.get("alert_min_alive") is not None:
-                try:
-                    return _bounded_alert_floor(section["alert_min_alive"])
-                except (TypeError, ValueError, OverflowError):
-                    continue
-    except Exception:
-        logger.debug("active settings unreadable; using default alert floor")
+        except (OSError, ValueError, RuntimeError, yaml.YAMLError):
+            logger.debug("settings unreadable; checking next alert floor candidate")
+            continue
+        section = loaded.get("telegram") if isinstance(loaded, dict) else None
+        if isinstance(section, dict) and section.get("alert_min_alive") is not None:
+            try:
+                return _bounded_alert_floor(section["alert_min_alive"])
+            except (TypeError, ValueError, OverflowError):
+                continue
     return 10
 
 
@@ -723,25 +616,22 @@ def _previous_published_lines(subscription_file: str) -> set[str]:
 
 
 def _send_telegram(token: str, chat_id: str, text: str) -> bool:
-    """Send a message to Telegram via Bot API.
+    """Send a standalone notification."""
+    result, _ = _telegram_request(token, chat_id, text)
+    return result
 
-    A flood limit (HTTP 429) is retried once after the ``retry_after`` delay
-    Telegram sends with it; 5xx and transport errors (URLError) get one retry
-    with backoff (``_SEND_ATTEMPTS`` total attempts) — Telegram flakes with
-    502s often enough that giving up immediately lost notifications. Other
-    4xx give up immediately, and so does a connection the peer already
-    dropped (reset/aborted/broken pipe): retrying a socket the remote closed
-    cannot succeed and only delays the failure.
 
-    Returns True on success, False on failure.
-    """
+def _telegram_request(
+    token: str, chat_id: str, text: str, *, message_id: int | None = None
+) -> tuple[bool, int | None]:
+    """Return success and the report ID, or zero for a confirmed missing edit target."""
     # Fail fast on empty credentials — otherwise we make a guaranteed-to-fail
     # network request that blocks for the full timeout (10s) before returning
     # False.  A negative ``chat_id`` is legitimate (Telegram groups/supergroups),
     # so only emptiness is rejected here.
     if not token or not str(token).strip() or not chat_id or not str(chat_id).strip():
         logger.warning("Telegram send skipped — empty token or chat_id")
-        return False
+        return False, None
 
     token = str(token).strip()
     chat_id = str(chat_id).strip()
@@ -767,20 +657,23 @@ def _send_telegram(token: str, chat_id: str, text: str) -> bool:
         or not _URL_FORBIDDEN_CHARS.isdisjoint(token)
     ):
         logger.warning("Telegram token has invalid format — expected '<digits>:<hash>'")
-        return False
+        return False, None
 
-    data = json.dumps(
-        {
-            "chat_id": chat_id,
-            "text": text,
-            "parse_mode": "HTML",
-        },
-    ).encode("utf-8")
-
+    payload: dict[str, str | int | dict[str, bool]] = {
+        "chat_id": chat_id,
+        "text": text,
+        "parse_mode": "HTML",
+        "link_preview_options": {"is_disabled": True},
+    }
+    method = "sendMessage"
+    if message_id is not None:
+        payload["message_id"] = message_id
+        method = "editMessageText"
+    data = json.dumps(payload).encode("utf-8")
     for attempt in range(1, _SEND_ATTEMPTS + 1):
         try:
             req = urllib.request.Request(
-                f"https://api.telegram.org/bot{quote(token, safe='')}/sendMessage",
+                f"https://api.telegram.org/bot{quote(token, safe='')}/{method}",
                 data=data,
                 headers={
                     "Content-Type": "application/json",
@@ -796,7 +689,13 @@ def _send_telegram(token: str, chat_id: str, text: str) -> bool:
             # {"ok": true} would count as a delivered notification.
             with _open_url(req, timeout=10) as resp:
                 result = json.loads(resp.read().decode("utf-8"))
-                return bool(result.get("ok", False))
+                if not result.get("ok", False):
+                    return False, None
+                message = result.get("result")
+                sent_id = (
+                    message.get("message_id") if isinstance(message, dict) else None
+                )
+                return True, _positive_message_id(sent_id)
         except urllib.error.HTTPError as exc:
             # HTTPError is file-like — read Telegram's error description. The
             # body is redacted before it reaches the log: it echoes the request
@@ -805,6 +704,13 @@ def _send_telegram(token: str, chat_id: str, text: str) -> bool:
                 body = exc.read().decode("utf-8", errors="replace")
             except Exception:
                 body = ""
+            if message_id is not None and exc.code == 400:
+                with contextlib.suppress(ValueError, AttributeError):
+                    description = str(json.loads(body).get("description", "")).lower()
+                    if description.startswith("bad request: message is not modified"):
+                        return True, message_id
+                    if description == "bad request: message to edit not found":
+                        return False, 0
             logger.warning(
                 "Telegram API returned HTTP %d: %s",
                 exc.code,
@@ -833,7 +739,7 @@ def _send_telegram(token: str, chat_id: str, text: str) -> bool:
                 )
                 time.sleep(wait)
                 continue
-            return False
+            return False, None
         except urllib.error.URLError as exc:
             # URLError wraps everything from "could not connect" to "the peer
             # reset the connection after the body was on the wire". Only the
@@ -846,7 +752,7 @@ def _send_telegram(token: str, chat_id: str, text: str) -> bool:
                     "Telegram send read-timed out — not retrying "
                     "(the message may have been delivered)"
                 )
-                return False
+                return False, None
             elif isinstance(
                 exc.reason,
                 (ConnectionResetError, ConnectionAbortedError, BrokenPipeError),
@@ -856,7 +762,7 @@ def _send_telegram(token: str, chat_id: str, text: str) -> bool:
                     "(the message may have been delivered): %s",
                     _redact_token(str(exc.reason), token),
                 )
-                return False
+                return False, None
             else:
                 # exc.reason can quote the request URL, token included.
                 logger.warning(
@@ -873,7 +779,7 @@ def _send_telegram(token: str, chat_id: str, text: str) -> bool:
                 )
                 time.sleep(wait)
                 continue
-            return False
+            return False, None
         except TimeoutError as exc:
             # A READ-phase timeout (connect succeeded, response never came):
             # the request may still have been delivered, so retrying could
@@ -885,7 +791,7 @@ def _send_telegram(token: str, chat_id: str, text: str) -> bool:
                 "may have been delivered): %s",
                 _redact_token(str(exc), token),
             )
-            return False
+            return False, None
         except (ConnectionResetError, ConnectionAbortedError, BrokenPipeError) as exc:
             # The same drop as the URLError branch above, arriving bare: urllib
             # wraps only ``h.request`` in URLError, so a reset during
@@ -897,7 +803,7 @@ def _send_telegram(token: str, chat_id: str, text: str) -> bool:
                 "not retrying (the message may have been delivered): %s",
                 _redact_token(str(exc), token),
             )
-            return False
+            return False, None
         except Exception as exc:
             # Unexpected errors from urllib quote the request URL, which carries
             # the bot token in BOTH raw and percent-encoded form.
@@ -905,8 +811,67 @@ def _send_telegram(token: str, chat_id: str, text: str) -> bool:
                 "Telegram send failed unexpectedly: %s",
                 _redact_token(str(exc), token),
             )
+            return False, None
+    return False, None  # pragma: no cover - the last attempt always returns above
+
+
+def _positive_message_id(value: object) -> int | None:
+    if type(value) is int and value > 0:
+        return value
+    return None
+
+
+def _send_report(token: str, chat_id: str, text: str) -> bool:
+    if os.environ.get("TELEGRAM_EDIT_REPORT") != "1":
+        return _send_telegram(token, chat_id, text)
+
+    path = resolve_safe_output_path(_REPORT_STATE_FILE)
+    # Actions caches may be readable from pull requests. Keep the chat ID
+    # out of the cache and scope the saved message to this bot and chat.
+    chat_key = hmac.digest(token.encode(), chat_id.encode(), "sha256").hex()
+    saved_id = None
+    try:
+        with path.open(encoding="utf-8") as stream:
+            state = json.loads(stream.read(4096))
+        if isinstance(state, dict) and state.get("chat_key") == chat_key:
+            saved_id = _positive_message_id(state.get("message_id"))
+    except FileNotFoundError:
+        pass
+    except (OSError, ValueError) as exc:
+        logger.warning("Cannot read Telegram report state: %s", type(exc).__name__)
+        return False
+
+    override = (os.environ.get("TELEGRAM_REPORT_MESSAGE_ID") or "").strip()
+    if saved_id is None and override:
+        if re.fullmatch(r"[0-9]{1,19}", override) and int(override) > 0:
+            saved_id = int(override)
+        else:
+            logger.warning("Invalid Telegram report message ID")
             return False
-    return False  # pragma: no cover - the last attempt always returns above
+
+    if saved_id is not None:
+        ok, result_id = _telegram_request(token, chat_id, text, message_id=saved_id)
+        if ok:
+            return _save_report_id(path, chat_key, saved_id, action="edit")
+        if result_id != 0:
+            return False
+
+    ok, new_id = _telegram_request(token, chat_id, text)
+    if ok and new_id is not None:
+        return _save_report_id(path, chat_key, new_id, action="send")
+    return False
+
+
+def _save_report_id(path: Path, chat_key: str, message_id: int, *, action: str) -> bool:
+    try:
+        write_text_atomic(
+            path, json.dumps({"chat_key": chat_key, "message_id": message_id})
+        )
+    except OSError as exc:
+        logger.warning("Cannot save Telegram report state: %s", type(exc).__name__)
+        return False
+    logger.info("Telegram report action=%s message_id=%d", action, message_id)
+    return True
 
 
 def send_notification(
@@ -969,17 +934,10 @@ def _send_notification(
     if not isinstance(configs_count, int):
         try:
             configs_count = int(configs_count)
-        except (TypeError, ValueError):
+        except (TypeError, ValueError, OverflowError):
             configs_count = 0
     configs_count = max(configs_count, 0)
 
-    # Generate fun fact without recording yet — saved only after a
-    # successful send (see below), so failures don't burn the rotation.
-    # Tolerate legacy zero-arg test doubles.
-    try:
-        fact = _generate_fun_fact(save=False)
-    except TypeError:
-        fact = _generate_fun_fact()
     urls = _subscription_urls(
         summary,
         repo_slug=_repo_slug(),
@@ -987,15 +945,18 @@ def _send_notification(
     )
 
     validation_section = _format_validation_section(summary)
-    low_alive_alert = _format_low_alive_alert(summary, settings_path)
-    if low_alive_alert:
-        validation_section = f"{validation_section}\n{low_alive_alert}"
-    trend_alert = _format_trend_alert(status_file)
-    if trend_alert:
-        validation_section = f"{validation_section}\n{trend_alert}"
-    source_alerts = _format_source_alerts(summary)
-    if source_alerts:
-        validation_section = f"{validation_section}\n{source_alerts}"
+    if manual_check := _report._format_manual_import_check(summary):
+        validation_section = manual_check
+    else:
+        low_alive_alert = _format_low_alive_alert(summary, settings_path)
+        if low_alive_alert:
+            validation_section = f"{validation_section}\n{low_alive_alert}"
+        trend_alert = _format_trend_alert(status_file)
+        if trend_alert:
+            validation_section = f"{validation_section}\n{trend_alert}"
+        source_alerts = _format_source_alerts(summary)
+        if source_alerts:
+            validation_section = f"{validation_section}\n{source_alerts}"
     subscriptions_section = _format_subscriptions_section(
         summary,
         subscription_file,
@@ -1014,13 +975,14 @@ def _send_notification(
             f"{_b('⚠️ Не удалось подтвердить результат на GitHub')}\n"
             f"Результат пайплайна: {message_headline}"
         )
-    elif state == "published":
-        message_headline += ", обновите конфигурацию."
-    repo_slug = _repo_slug()
-    repo_url = f"https://github.com/{repo_slug}"
-    # The message is sent seconds after publish, so send time == data
-    # freshness; subscribers decide by the clock whether to re-import.
-    updated_at = datetime.now(UTC).strftime("%d.%m %H:%M UTC")
+    report_time = datetime.now(UTC)
+    generated_at = summary.get("generated_at")
+    if isinstance(generated_at, str):
+        with contextlib.suppress(ValueError):
+            parsed_time = datetime.fromisoformat(generated_at)
+            if parsed_time.tzinfo is not None:
+                report_time = parsed_time.astimezone(UTC)
+    updated_at = report_time.strftime("%d.%m %H:%M UTC")
     mix_label = _mix_label(summary)
     delta_section = (
         ""
@@ -1036,35 +998,20 @@ def _send_notification(
         if state == "published" and not github_verification_failed
         else "Время отчёта"
     )
-    # The subscription links are the single actionable block of this message
-    # and truncation cuts from the tail — so the fun fact goes LAST, after
-    # the links. The previous order (fact then links) made an over-limit
-    # message lose exactly the links while keeping the trivia.
     message = (
-        f"{_bot_intro()}\n"
-        f"\n"
+        f"{_bot_intro()}\n\n"
         f"{message_headline}\n"
         f"🕒 {_b(timestamp_label)}: {_h(updated_at)}\n"
-        f"{delta_line}"
-        f"{validation_section}\n"
-        f"\n"
-        f"{subscriptions_section}\n"
-        f"\n"
-        f"{_b('📋 Подписки')} ({_link(repo_slug, repo_url)}):\n"
+        f"{delta_line}\n"
+        f"{_b('📋 Подписки')}\n"
         f"  🔗 {_link('Общая', urls['combined'])}\n"
-        f"  ⚫ {_link('Рабочий blacklist', urls['blacklist'])}\n"
-        f"  ⚪ {_link('Рабочий whitelist', urls['whitelist'])}\n"
-        f"  🧩 {_link(mix_label, urls['mix'])}\n"
-        f"\n"
-        f"{_b('🔮 Факт')}: {_h(fact)}\n"
+        f"  ⚫ {_link('Blacklist', urls['blacklist'])}\n"
+        f"  ⚪ {_link('Whitelist', urls['whitelist'])}\n"
+        f"  🧩 {_link(mix_label, urls['mix'])}\n\n"
+        f"{subscriptions_section}\n\n"
+        f"{validation_section}"
     )
-
-    ok = _send_telegram(token, chat_id, message)
-    if ok:
-        # Record the fact only when subscribers actually saw it — saving
-        # before the send burned one rotation entry per failed send.
-        _save_fact(fact)
-    return ok
+    return _send_report(token, chat_id, message)
 
 
 def send_crash_notification(

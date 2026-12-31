@@ -1458,7 +1458,9 @@ def split_host_port(hostport: str) -> tuple[str, int] | None:
     return (host, port)
 
 
-def _rewrite_userinfo(link: str, userinfo: str) -> str:
+def _rewrite_userinfo(
+    link: str, userinfo: str, *, split_before_path: bool = False
+) -> str:
     """Return *link* with a new (already encoded) userinfo before the ``@``.
 
     Used when the parser normalizes the credential: the writers publish
@@ -1487,14 +1489,14 @@ def _rewrite_userinfo(link: str, userinfo: str) -> str:
     first_at = authority.find("@")
     if first_at == -1:
         return link
-    path_start = authority.find("/", first_at + 1)
+    # The manual parsers split at the last '@' BEFORE removing a path.
+    # Apply that same boundary when rewriting e.g. a password with both
+    # '@' and '/'. URL-based parsers still ignore an '@' inside a path.
+    path_start = -1 if split_before_path else authority.find("/", first_at + 1)
     credential_end = len(authority) if path_start == -1 else path_start
-    head, at_sign, host_part = authority[:credential_end].rpartition("@")
-    if not at_sign:
-        return link
+    host_part = authority[:credential_end].rpartition("@")[2]
     if path_start != -1:
         suffix = authority[path_start:] + suffix
-    del head
     return f"{scheme}://{userinfo}@{host_part}{suffix}"
 
 
@@ -1632,7 +1634,7 @@ def parse_password_host_port(
             shadowtls_version=shadowtls_version,
             remark=remark,
             raw_link=(
-                _rewrite_userinfo(normalized, userinfo)
+                _rewrite_userinfo(normalized, userinfo, split_before_path=True)
                 if userinfo_changed
                 else link.strip()
             ),
@@ -1951,8 +1953,8 @@ _HOPPING_ENTRY_RE = re.compile(r"[0-9]{1,5}(?:[-,][0-9]{1,5})*")
 # TRANSPORT is not merely a renamed header, and publishing it would ship a
 # config whose transport nobody can express.
 #
-# ``splithttp`` and ``http`` are ALIASES, normalised by
-# :func:`normalize_transport`:
+# Aliases normalised by :func:`normalize_transport`:
+#   * Xray's TransportProtocol.Build maps both ``raw`` and ``tcp`` to TCP;
 #   * ``splithttp`` is the former name of xhttp;
 #   * ``http`` is the v2rayN ``type=http`` / ``net=http`` spelling of the
 #     HTTP/2 TRANSPORT — the same thing as ``h2``, and NOT the TCP header
@@ -1968,7 +1970,7 @@ _ALLOWED_SECURITIES = frozenset({"none", "tls", "reality"})
 #: Canonical transport spellings: every alias above is folded into one name, so
 #: ``net=http`` and ``net=h2`` cannot hash differently or take different paths
 #: through the writers.
-_TRANSPORT_ALIASES = {"splithttp": "xhttp", "http": "h2"}
+_TRANSPORT_ALIASES = {"raw": "tcp", "splithttp": "xhttp", "http": "h2"}
 
 #: The HTTP/2 transport, after alias folding. The pinned Xray core cannot load
 #: it any more (removed in v24.12.18) and the QUIC stage only serves

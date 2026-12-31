@@ -1498,7 +1498,15 @@ class GitHubClient:
         # Preferred: base64-encoded content payload.
         content_b64 = data.get("content")
         encoding = data.get("encoding", "base64")
-        if content_b64 and encoding == "base64":
+        if (
+            isinstance(content_b64, (str, bytes))
+            and content_b64
+            and encoding == "base64"
+        ):
+            # Some adapters return bytes. Apply the same size cap and wrapping
+            # rules to both forms, without coercing JSON numbers into base64.
+            if isinstance(content_b64, bytes):
+                content_b64 = content_b64.decode("ascii", errors="surrogateescape")
             # Explicit DECODED-size ceiling, derived from the raw-file cap and
             # decided from the ENCODED length before b64decode allocates
             # anything. The transfer ceiling (:data:`MAX_API_RESPONSE_BYTES`)
@@ -1507,12 +1515,7 @@ class GitHubClient:
             # parsers. A refusal is not a lost file — the download_url branch
             # below re-fetches it through fetch_raw_file, which enforces the
             # same ceiling while streaming.
-            decoded_bound = (
-                _base64_decoded_size_bound(content_b64)
-                if isinstance(content_b64, str)
-                else None
-            )
-            if decoded_bound is not None and decoded_bound > MAX_RAW_FILE_BYTES:
+            if _base64_decoded_size_bound(content_b64) > MAX_RAW_FILE_BYTES:
                 logger.warning(
                     "Contents API payload for %s decodes to >%d bytes — "
                     "refusing to buffer it (using the raw download instead).",
@@ -1521,16 +1524,7 @@ class GitHubClient:
                 )
             else:
                 try:
-                    raw_b64 = (
-                        content_b64
-                        if isinstance(content_b64, (str, bytes))
-                        else str(content_b64)
-                    )
-                    clean_b64: str | bytes
-                    if isinstance(raw_b64, str):
-                        clean_b64 = "".join(raw_b64.split())
-                    else:
-                        clean_b64 = raw_b64
+                    clean_b64 = "".join(content_b64.split())
                     # ``surrogateescape``, matching read_limited_text: a byte
                     # that is not valid UTF-8 must survive as U+DC80-U+DCFF so
                     # the pipeline can PROVE the source byte was undecodable.

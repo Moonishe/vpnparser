@@ -1,0 +1,18 @@
+{
+  "sources": [
+    {
+      "name": "vpnparser-current-blacklist",
+      "list_type": "blacklist",
+      "type": "url",
+      "url": "https://raw.githubusercontent.com/Moonishe/vpnparser/main/output/subscription-blacklist.txt",
+      "enabled": true
+    },
+    {
+      "name": "vpnparser-current-whitelist",
+      "list_type": "whitelist",
+      "type": "url",
+      "url": "https://raw.githubusercontent.com/Moonishe/vpnparser/main/output/subscription-whitelist.txt",
+      "enabled": true
+    }
+  ]
+}
