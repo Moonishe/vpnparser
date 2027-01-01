@@ -232,9 +232,12 @@ class TestLoadRunSummary:
         )
         assert telegram_module._load_run_summary(str(f)) == {}
 
-    def test_valid_dict_returns_data(self, tmp_path, monkeypatch) -> None:
+    @pytest.mark.parametrize("encoding", ["utf-8", "utf-8-sig"])
+    def test_valid_dict_returns_data(
+        self, tmp_path, monkeypatch, encoding: str
+    ) -> None:
         f = tmp_path / "run-summary.json"
-        f.write_text('{"key": "value"}', encoding="utf-8")
+        f.write_text('{"key": "value"}', encoding=encoding)
         monkeypatch.setattr(
             telegram_module,
             "resolve_safe_output_path",

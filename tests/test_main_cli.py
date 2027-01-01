@@ -8,6 +8,7 @@ PipelineRunner is replaced with an inline fake so no real pipeline runs.
 
 from __future__ import annotations
 
+import runpy
 import sys
 
 import pytest
@@ -161,12 +162,47 @@ def test_main_publish_failure_returns_nonzero(monkeypatch) -> None:
     assert main() == EXIT_PUBLISH_FAILED
 
 
+@pytest.mark.parametrize("continuous", [False, True])
+def test_main_reports_partial_publish_without_listing_paths(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture, continuous: bool
+) -> None:
+    argv = ["--run", "--publish", "--notify"]
+    if continuous:
+        argv.append("--continuous")
+    runner = _stub_main(monkeypatch, argv, _FakeRunner())
+    monkeypatch.setenv("GITHUB_TOKEN", "ghp_valid")
+    monkeypatch.setattr(
+        main_module.time, "sleep", lambda _: pytest.fail("unexpected retry")
+    )
+    states: list[object] = []
+
+    def notify(**kwargs: object) -> bool:
+        states.append(kwargs["publish_state"])
+        return True
+
+    monkeypatch.setattr("src.notify.telegram.send_notification", notify)
+    runner._publish_outcome = PublishOutcome(
+        requested=True,
+        published=["private/list.txt", "private/summary.json"],
+        failed_paths=["private/summary.json"],
+    )
+    assert main() == EXIT_PUBLISH_FAILED
+    assert len(runner.run_calls) == 1
+    assert states == ["failed"]
+    assert "2 file(s) were already published" in caplog.text
+    assert "final run-summary sync" in caplog.text
+    assert "publish.published" in caplog.text
+    assert "publish.failed_paths" in caplog.text
+    assert "private/" not in caplog.text
+    assert "stale" not in caplog.text
+    assert "fix credentials" not in caplog.text
+
+
 def test_main_publish_with_zero_configs_returns_0(monkeypatch) -> None:
     """An empty run with a successful publish must not fail.
 
-    PipelineRunner._finish_empty_run() publishes the empty artifacts and
-    records the outcome in ``_publish_ok``; a successful publish of an empty
-    run exits 0.
+    PipelineRunner._finish_empty_run() withholds empty subscriptions but can
+    still publish metadata successfully.
     """
     monkeypatch.setenv("GITHUB_TOKEN", "ghp_valid")
     runner = _stub_main(monkeypatch, ["--run", "--publish"], _FakeRunner())
@@ -176,7 +212,9 @@ def test_main_publish_with_zero_configs_returns_0(monkeypatch) -> None:
     assert runner.run_calls == [("output/subscription.txt", True)]
 
 
-def test_main_publish_with_zero_configs_failed_publish_returns_3(monkeypatch) -> None:
+def test_main_publish_with_zero_configs_failed_publish_returns_3(
+    monkeypatch, caplog
+) -> None:
     """An empty run whose publish failed must NOT exit 0.
 
     The previous, non-empty subscription stays live in the repository, so a
@@ -184,9 +222,20 @@ def test_main_publish_with_zero_configs_failed_publish_returns_3(monkeypatch) ->
     """
     monkeypatch.setenv("GITHUB_TOKEN", "ghp_valid")
     runner = _stub_main(monkeypatch, ["--run", "--publish"], _FakeRunner())
+    caplog.set_level("INFO")
     runner.run_return = 0
     runner._publish_ok = False
+    runner._publish_outcome = PublishOutcome(
+        requested=True, failed_paths=["private/summary.json"], metadata_only=True
+    )
+    monkeypatch.setattr(runner, "_last_summary_path", None, raising=False)
     assert main() == EXIT_PUBLISH_FAILED
+    assert "Publish or final run-summary sync failed" in caplog.text
+    assert "already published" not in caplog.text
+    assert "metadata" not in caplog.text
+    assert "local run summary" not in caplog.text
+    assert "private/" not in caplog.text
+    assert "stale" not in caplog.text
 
 
 def test_main_publish_with_zero_configs_logs_publish_note(monkeypatch, caplog) -> None:
@@ -309,7 +358,7 @@ def test_main_notify_survives_settings_without_publisher_section(monkeypatch) ->
     assert captured["status"] == ""
 
 
-def test_main_notify_failure_is_logged_not_fatal(monkeypatch) -> None:
+def test_main_notify_failure_is_logged_not_fatal(monkeypatch, caplog) -> None:
     runner = _stub_main(monkeypatch, ["--run", "--notify"], _FakeRunner())
     runner.run_return = 9
 
@@ -318,6 +367,8 @@ def test_main_notify_failure_is_logged_not_fatal(monkeypatch) -> None:
 
     monkeypatch.setattr("src.notify.telegram.send_notification", fake_send)
     assert main() == 0
+    assert "Telegram notification failed: RuntimeError" in caplog.text
+    assert "telegram down" not in caplog.text
 
 
 def test_main_notify_status_file_from_settings(monkeypatch) -> None:
@@ -364,7 +415,7 @@ def test_main_crash_with_notify_sends_crash_notification(monkeypatch) -> None:
     assert "pipeline exploded" in str(captured["message"])
 
 
-def test_main_crash_notification_failure_is_not_fatal(monkeypatch) -> None:
+def test_main_crash_notification_failure_is_not_fatal(monkeypatch, caplog) -> None:
     """A broken Telegram must not change the crash exit code."""
     monkeypatch.setattr(sys, "argv", ["main.py", "--run", "--notify"])
     monkeypatch.setattr(main_module, "load_dotenv_if_available", lambda: True)
@@ -375,11 +426,13 @@ def test_main_crash_notification_failure_is_not_fatal(monkeypatch) -> None:
 
     monkeypatch.setattr(main_module, "_run_once", crashing_run_once)
 
-    def broken_crash(_message: str) -> bool:
+    def broken_crash(_message: str, **_kwargs: object) -> bool:
         raise RuntimeError("telegram down")
 
     monkeypatch.setattr("src.notify.telegram.send_crash_notification", broken_crash)
     assert main() == 1
+    assert "Telegram crash notification failed: RuntimeError" in caplog.text
+    assert "telegram down" not in caplog.text
 
 
 # --- --revalidate-published -------------------------------------------------
@@ -533,6 +586,18 @@ def test_continuous_interrupt_between_runs_exits_130(monkeypatch) -> None:
     assert calls["n"] == 1
 
 
+def test_help_does_not_import_pipeline_dependencies(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(sys, "argv", ["main.py", "--help"])
+    monkeypatch.setitem(sys.modules, "src.scheduler.runner", None)
+    monkeypatch.setitem(sys.modules, "src.sources.manager", None)
+    monkeypatch.setattr("src.env.load_dotenv_if_available", lambda: True)
+    with pytest.raises(SystemExit) as exc:
+        runpy.run_path(main_module.__file__, run_name="__main__")
+    assert exc.value.code == 0
+
+
 def test_main_runner_import_error_returns_1(monkeypatch) -> None:
     monkeypatch.setattr(sys, "argv", ["main.py", "--run"])
     monkeypatch.setattr(main_module, "load_dotenv_if_available", lambda: True)
@@ -581,6 +646,29 @@ def test_blank_output_is_rejected_before_the_pipeline_runs(
     assert main() == 64
     assert runner.run_calls == []
     assert "--output requires a non-empty path" in caplog.text
+
+
+def test_output_uses_the_same_path_as_validation(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    runner = _stub_main(
+        monkeypatch, ["--run", "--output", "  file.txt  "], _FakeRunner()
+    )
+    assert main() == 0
+    assert runner.run_calls == [("file.txt", False)]
+
+
+def test_output_stat_failure_is_a_usage_error(monkeypatch: pytest.MonkeyPatch) -> None:
+    class InaccessiblePath:
+        def is_dir(self) -> bool:
+            raise PermissionError
+
+    runner = _stub_main(monkeypatch, ["--run", "--output", "file.txt"], _FakeRunner())
+    monkeypatch.setattr(
+        main_module, "resolve_safe_output_path", lambda _: InaccessiblePath()
+    )
+    assert main() == main_module.EXIT_USAGE
+    assert runner.run_calls == []
 
 
 def test_blank_output_is_rejected_for_the_fast_track_run(monkeypatch) -> None:

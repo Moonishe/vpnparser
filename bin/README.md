@@ -15,7 +15,10 @@ Never commit binaries here.
 ## Local layout
 
 - Windows: `XRAY_EXECUTABLE=bin/xray.exe` (flat), assets next to it
-  (`XRAY_LOCATION_ASSET=bin`).
+  (`XRAY_LOCATION_ASSET=bin`), and `SINGBOX_EXECUTABLE=bin/singbox/sing-box.exe`.
+  Set these in the project-root `.env` for local runs. Both executable
+  variables must point to files. Existing environment variables take precedence
+  over `.env` values. The default profile does not scan `bin/` automatically.
 - Linux/CI: `bin/xray/xray` and `bin/singbox/sing-box` (subdirs created by
   the workflow unpack step).
 

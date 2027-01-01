@@ -668,17 +668,26 @@ def test_child_env_is_minimal_and_excludes_secrets(monkeypatch) -> None:
     } & set(env)
 
 
-def test_find_xray_explicit(monkeypatch) -> None:
-    monkeypatch.setattr(Path, "exists", lambda self: True)
-    r = find_xray_executable(explicit_path="/usr/local/bin/xray")
-    # The explicit path must be returned verbatim, not any substring match.
-    assert r == "/usr/local/bin/xray"
+def test_find_xray_explicit(tmp_path, monkeypatch) -> None:
+    binary = tmp_path / "xray"
+    binary.touch()
+    monkeypatch.setenv("XRAY_EXECUTABLE", str(tmp_path / "other"))
+    assert find_xray_executable(explicit_path=str(binary)) == str(binary)
 
 
-def test_find_xray_from_env(monkeypatch) -> None:
-    monkeypatch.setattr(Path, "exists", lambda self: True)
-    monkeypatch.setenv("XRAY_EXECUTABLE", "/env/bin/xray")
-    assert find_xray_executable() is not None
+def test_find_xray_from_env(tmp_path, monkeypatch) -> None:
+    binary = tmp_path / "xray"
+    binary.touch()
+    monkeypatch.setenv("XRAY_EXECUTABLE", str(binary))
+    assert find_xray_executable() == str(binary)
+
+
+def test_find_xray_skips_configured_directory(tmp_path, monkeypatch) -> None:
+    binary = tmp_path / "xray.exe"
+    binary.touch()
+    monkeypatch.setenv("XRAY_EXECUTABLE", str(binary))
+    monkeypatch.setattr(shutil, "which", lambda name: None)
+    assert find_xray_executable(str(tmp_path)) == str(binary)
 
 
 def test_find_xray_from_path(monkeypatch) -> None:

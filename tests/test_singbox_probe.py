@@ -400,6 +400,12 @@ def test_find_singbox_executable_explicit(tmp_path, monkeypatch) -> None:
     assert sb.find_singbox_executable(str(fake)) == str(fake)
 
 
+def test_find_singbox_executable_rejects_directory(tmp_path, monkeypatch) -> None:
+    monkeypatch.setenv("SINGBOX_EXECUTABLE", str(tmp_path))
+    monkeypatch.setattr(shutil, "which", lambda name: None)
+    assert sb.find_singbox_executable() is None
+
+
 def test_find_singbox_executable_env(tmp_path, monkeypatch) -> None:
     fake = tmp_path / "sing-box.exe"
     fake.write_text("")

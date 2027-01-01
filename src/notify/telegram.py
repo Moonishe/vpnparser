@@ -134,7 +134,7 @@ def _load_run_summary(filepath: str) -> dict[str, Any]:
     if not filepath:
         return {}
     try:
-        with resolve_safe_output_path(filepath).open("r", encoding="utf-8") as f:
+        with resolve_safe_output_path(filepath).open("r", encoding="utf-8-sig") as f:
             data = json.load(f)
     except Exception:
         return {}
@@ -986,14 +986,21 @@ def _send_notification(
                 report_time = parsed_time.astimezone(UTC)
     updated_at = report_time.strftime("%d.%m %H:%M UTC")
     mix_label = _mix_label(summary)
-    delta_section = (
-        ""
-        if github_verification_failed
-        else _format_delta_section(
+    # A local candidate below the publish floor can differ from the live
+    # subscription. Older summaries without a path list still use the diff.
+    published = publish.get("published") if isinstance(publish, dict) else None
+    combined = (
+        _repo_relative_output(summary, "combined")
+        or _report.DEFAULT_OUTPUT_PATHS["combined"]
+    )
+    delta_section = ""
+    if not github_verification_failed and (
+        not isinstance(published, list) or combined in published
+    ):
+        delta_section = _format_delta_section(
             _current_subscription_lines(subscription_file),
             _previous_published_lines(subscription_file),
         )
-    )
     delta_line = f"{delta_section}\n" if delta_section else ""
     timestamp_label = (
         "Обновлено"

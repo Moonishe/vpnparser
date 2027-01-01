@@ -194,7 +194,7 @@ def _resolve_configured_path(candidate: str) -> str | None:
         outside the current directory.
     """
     if _is_rooted_path(candidate):
-        return candidate if Path(candidate).exists() else None
+        return candidate if Path(candidate).is_file() else None
     anchored = project_root() / candidate
     if anchored.is_file():
         return str(anchored)

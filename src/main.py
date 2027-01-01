@@ -22,9 +22,9 @@ Flags:
 Exit codes:
     0   Pipeline ran (and, when --publish was given, publishing succeeded).
     1   Pipeline crashed, or PipelineRunner could not be imported.
-    2   No action requested (missing --run).
-    3   Pipeline wrote configs but --publish did not succeed (expired token,
-        409/422, network error) — the published subscription is stale.
+    2   No action requested (missing --run or --revalidate-published).
+    3   Publication or final run-summary sync failed. Files from the batch
+        may already be live; check publish.published and publish.failed_paths.
     64  Bad invocation (EX_USAGE): argparse rejected the arguments, or
         --output was empty/whitespace.
     130 Interrupted by the user (Ctrl-C).
@@ -43,8 +43,6 @@ from collections.abc import Callable, Sequence
 from typing import TYPE_CHECKING, Any, TextIO
 
 from src.env import load_dotenv_if_available
-from src.scheduler.runner import _UTC_SUMMARY_TIME_FORMAT
-from src.sources.manager import _safe_error_message
 from src.utils.paths import resolve_safe_output_path
 
 
@@ -61,8 +59,7 @@ class _RedactedTracebackError(Exception):
         self._original = original
 
 
-#: Returned when the pipeline itself succeeded but the requested publish did
-#: not — a stale subscription must not look like a green run in CI.
+#: A failed final summary sync is still a publish failure even if the batch landed.
 EXIT_PUBLISH_FAILED = 3
 
 #: EX_USAGE (sysexits.h): argparse rejected the command line.
@@ -158,13 +155,14 @@ def _setup_logging(verbose: bool) -> None:
     """
     level = logging.DEBUG if verbose else logging.INFO
     fmt = "%(asctime)s [%(levelname)s] %(name)s: %(message)s"
-    # The run summary's own format, imported rather than re-spelled: the point
-    # of the shared clock is that there is one spelling of it.
-    formatter = _UtcFormatter(fmt, datefmt=_UTC_SUMMARY_TIME_FORMAT)
+    # Usage and import errors need logging before the runner is available.
+    # test_main checks that this matches the run summary format.
+    datefmt = "%Y-%m-%dT%H:%M:%SZ"
+    formatter = _UtcFormatter(fmt, datefmt=datefmt)
     logging.basicConfig(
         level=level,
         format=fmt,
-        datefmt=_UTC_SUMMARY_TIME_FORMAT,
+        datefmt=datefmt,
         stream=sys.stdout,
         force=True,
     )
@@ -311,11 +309,11 @@ def _notify(
             notification_kwargs["publish_state"] = publish_state
         tg.send_notification(**notification_kwargs)
     except Exception as exc:
-        logger.warning("Telegram notification failed: %s", exc)
+        logger.warning("Telegram notification failed: %s", type(exc).__name__)
 
 
 def _notify_crash(
-    exc: BaseException,
+    message: str,
     logger: logging.Logger,
     settings_path: str | None = None,
 ) -> None:
@@ -329,11 +327,13 @@ def _notify_crash(
         from src.notify import telegram as tg
 
         tg.send_crash_notification(
-            _safe_error_message(exc),
+            message,
             settings_path=settings_path,
         )
     except Exception as notify_exc:
-        logger.warning("Telegram crash notification failed: %s", notify_exc)
+        logger.warning(
+            "Telegram crash notification failed: %s", type(notify_exc).__name__
+        )
 
 
 def _run_once(
@@ -378,48 +378,51 @@ def _run_once(
     else:
         count = asyncio.run(runner.run(output_file=output_file, publish=args.publish))
     publish_ok = not args.publish or bool(getattr(runner, "_publish_ok", False))
-    outcome = getattr(runner, "_publish_outcome", None)
+    outcome = getattr(
+        runner, "publish_outcome", getattr(runner, "_publish_outcome", None)
+    )
     publish_state = getattr(outcome, "state", None)
 
     if count > 0:
         logger.info("Done. %d configs written to %s.", count, output_file)
-        if args.publish and publish_ok:
-            if publish_state == "unchanged":
-                logger.info("Publish was a no-op; no remote commit was created.")
-            elif publish_state == "metadata_only":
-                logger.info("Publish completed with metadata only.")
-            elif publish_state == "no_publish":
-                logger.info(
-                    "Publish produced no commit; there were no eligible outputs."
-                )
-            else:
-                logger.info("Result published to GitHub.")
-        elif args.publish:
-            logger.warning(
-                "Publish was requested but failed — check logs above for details."
-            )
     else:
-        logger.warning(
-            "Pipeline completed but produced 0 configs; the last good "
-            "subscription stays live (stale).",
-        )
+        logger.warning("Pipeline completed but produced 0 configs.")
         if args.publish:
-            # Report what the run actually did instead of assuming: the empty
-            # run's placeholders are withheld unconditionally, so a
-            # min_publish_configs: 0 run publishes metadata only — and a
-            # metadata-only publish is a normal outcome, not a failure.
-            withheld = list(getattr(outcome, "withheld", None) or [])
+            withheld = getattr(outcome, "withheld", None) or []
             if withheld:
                 logger.info(
-                    "Empty run: %d subscription artifact(s) withheld "
-                    "(they hold no config), publishing metadata only.",
-                    len(withheld),
+                    "Empty run: %d subscription artifact(s) withheld.", len(withheld)
                 )
             else:
-                logger.info(
-                    "Empty run: no subscription artifact was published; only "
-                    "metadata went out.",
-                )
+                logger.info("Empty run: no subscription artifact was published.")
+
+    if not publish_ok:
+        # A failed outcome is falsey even when the initial batch landed.
+        published = getattr(outcome, "published", None) or []
+        if published:
+            logger.warning(
+                "Publish failed. %d file(s) were already published and may be live. "
+                "Check whether the final run-summary sync failed.",
+                len(published),
+            )
+        else:
+            logger.warning(
+                "Publish or final run-summary sync failed. Check the publish logs."
+            )
+        if _status_summary_file(runner):
+            logger.warning(
+                "Check publish.published and publish.failed_paths "
+                "in the local run summary."
+            )
+    elif args.publish:
+        if publish_state == "unchanged":
+            logger.info("Publish was a no-op; no remote commit was created.")
+        elif publish_state == "metadata_only":
+            logger.info("Publish completed with metadata only.")
+        elif publish_state == "no_publish":
+            logger.info("Publish produced no commit; there were no eligible outputs.")
+        elif count > 0:
+            logger.info("Result published to GitHub.")
 
     if args.notify:
         _notify(
@@ -435,8 +438,6 @@ def _run_once(
 
 def main() -> int:
     """CLI entry point. Returns a process exit code (0 = success)."""
-    load_dotenv_if_available()
-
     try:
         args = _build_parser().parse_args()
     except SystemExit as exc:
@@ -445,6 +446,7 @@ def main() -> int:
         if exc.code == 2:
             return EXIT_USAGE
         raise
+    load_dotenv_if_available()
     _setup_logging(args.verbose)
     logger = logging.getLogger("src.main")
     if not hasattr(args, "output_explicit"):
@@ -484,14 +486,16 @@ def main() -> int:
         # tree, where no publish step can reach it.
         # Resolve relative paths against the same project root as the writer.
         try:
-            output_path = resolve_safe_output_path(str(args.output))
+            args.output = str(args.output).strip()
+            output_path = resolve_safe_output_path(args.output)
+            is_directory = output_path.is_dir()
         except (OSError, RuntimeError, ValueError):
             logger.error(
-                "--output must stay inside the project directory (got %r).",
+                "--output could not be resolved safely (got %r).",
                 args.output,
             )
             return EXIT_USAGE
-        if output_path.is_dir():
+        if is_directory:
             logger.error(
                 "--output must name a FILE, not a directory (got %r).",
                 args.output,
@@ -509,6 +513,7 @@ def main() -> int:
     # dependency tree (and missing sibling modules) to be importable.
     try:
         from src.scheduler.runner import PipelineRunner  # noqa: F401
+        from src.sources.manager import _safe_error_message
     except ImportError:
         logger.exception("Failed to import PipelineRunner")
         return 1
@@ -524,7 +529,8 @@ def main() -> int:
             # Scrub tokens/URLs/PII from the exception before logging: this is
             # the top-level handler and the traceback would otherwise re-embed
             # source URLs with embedded credentials from lower-level failures.
-            logger.error("Pipeline crashed: %s", _safe_error_message(exc))
+            message = _safe_error_message(exc)
+            logger.error("Pipeline crashed: %s", message)
             if args.verbose:
                 # exc_info=exc re-prints the ORIGINAL exception object, whose
                 # message and frames are exactly what _safe_error_message()
@@ -536,21 +542,18 @@ def main() -> int:
                     "".join(
                         traceback.format_exception(
                             type(exc),
-                            _RedactedTracebackError(_safe_error_message(exc), exc),
+                            _RedactedTracebackError(message, exc),
                             exc.__traceback__,
                         )
                     ),
                 )
             if args.notify:
-                _notify_crash(exc, logger, getattr(args, "settings", None))
+                _notify_crash(message, logger, getattr(args, "settings", None))
             return 1, False
         # _run_once returns the config count, but the process exit code must be
         # 0 on success - returning the count makes shells/CI mark runs failed.
-        # A requested-but-failed publish is always a real failure: the published
-        # subscription would be left stale (or, on an empty run, the publish step
-        # itself errored and must not be hidden as success).
         if not publish_ok:
-            return EXIT_PUBLISH_FAILED, True
+            return EXIT_PUBLISH_FAILED, count > 0
         return 0, count > 0
 
     if not args.continuous:
@@ -567,9 +570,8 @@ def main() -> int:
                 return 130
             if exit_code == EXIT_PUBLISH_FAILED:
                 logger.error(
-                    "Exiting continuous loop: publish failed (exit=%d) — the "
-                    "published subscription is stale; fix credentials/config "
-                    "before restarting.",
+                    "Exiting continuous loop: publish or final run-summary sync "
+                    "failed (exit=%d). Check the publish logs before restarting.",
                     exit_code,
                 )
                 return exit_code

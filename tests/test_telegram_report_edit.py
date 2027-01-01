@@ -69,6 +69,44 @@ def test_verified_updates_send_new_messages_without_replacing_report(
     assert not telegram.resolve_safe_output_path(telegram._REPORT_STATE_FILE).exists()
 
 
+@pytest.mark.parametrize("combined_published", [False, True])
+def test_report_delta_follows_published_combined_file(
+    api, monkeypatch: pytest.MonkeyPatch, combined_published: bool
+) -> None:
+    calls, answers = api
+    monkeypatch.setenv("TELEGRAM_BOT_TOKEN", _TOKEN)
+    monkeypatch.setenv("TELEGRAM_CHAT_ID", _CHAT)
+    monkeypatch.setenv("TELEGRAM_REPORT_MESSAGE_ID", "51")
+    monkeypatch.setenv("GITHUB_REPOSITORY", "example/project")
+    monkeypatch.setattr("sys.argv", ["telegram.py", "--configs", "1"])
+    monkeypatch.setattr(telegram, "_previous_published_lines", lambda _: {"a://old"})
+    combined = "output/subscription.txt"
+    metadata = "output/run-summary.json"
+    summary = {
+        "outputs": {"combined": {"file": combined, "count": 1}},
+        "publish": {
+            "requested": True,
+            "succeeded": True,
+            "state": "published" if combined_published else "metadata_only",
+            "metadata_only": not combined_published,
+            "published": [metadata, combined] if combined_published else [metadata],
+            "withheld": [] if combined_published else [combined],
+        },
+    }
+    path = telegram.resolve_safe_output_path(metadata)
+    path.parent.mkdir(exist_ok=True)
+    path.write_text(json.dumps(summary), encoding="utf-8")
+    telegram.resolve_safe_output_path(combined).write_text("a://new", encoding="utf-8")
+    answers.append({"message_id": 51})
+
+    assert telegram.main() == 0
+    [(method, payload)] = calls
+    assert method == "editMessageText"
+    assert payload["message_id"] == 51
+    assert ("новых 1" in payload["text"]) is combined_published
+    assert ("убрано 1" in payload["text"]) is combined_published
+
+
 def test_report_sends_once_and_edits_same_message(api, caplog):
     calls, answers = api
     caplog.set_level("INFO")
