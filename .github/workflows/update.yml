@@ -513,7 +513,13 @@ jobs:
           GITHUB_VERIFICATION_OUTCOME: ${{ steps.verify_github.outcome }}
           TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
           TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
-          TELEGRAM_EDIT_REPORT: "1"
+          # Post only verified updates as new messages. Keep diagnostics in the recurring report.
+          TELEGRAM_EDIT_REPORT: >-
+            ${{ steps.pipeline.outputs.exit_code == '0'
+                && steps.pipeline.outputs.published == 'true'
+                && steps.verify.outcome == 'success'
+                && steps.verify_github.outcome == 'success'
+                && '0' || '1' }}
           TELEGRAM_REPORT_MESSAGE_ID: ${{ vars.TELEGRAM_REPORT_MESSAGE_ID }}
           GITHUB_OWNER: ${{ github.repository_owner }}
           GITHUB_BRANCH: ${{ env.PUBLISH_BRANCH }}

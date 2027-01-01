@@ -356,7 +356,7 @@ Local `.env` files are loaded automatically when `python-dotenv` is installed.
 | `XRAY_LOCATION_ASSET` | Directory with `geoip.dat`/`geosite.dat`, read by the Xray binary itself (optional) |
 | `SINGBOX_EXECUTABLE` | sing-box binary for the QUIC probe (hysteria2/tuic — Xray cannot dial them). Same resolution rules as `XRAY_EXECUTABLE` |
 | `TELEGRAM_BOT_AUTHOR` | Handle linked in the notification header (default: `@kyosui`) |
-| `TELEGRAM_EDIT_REPORT` | Set to `1` to update the same Telegram report across runs |
+| `TELEGRAM_EDIT_REPORT` | `1` edits the recurring report. Update Configs sets `0` for a new message after a verified publication and `1` for diagnostics, unchanged runs and manual `report` refreshes. |
 | `TELEGRAM_REPORT_MESSAGE_ID` | Optional initial message ID for the recurring report |
 | `VPNPARSER_PROJECT_ROOT` | Explicit project-root override for an installed `vpnparser` launched outside the checkout; relative settings, sources, `.env` and output paths resolve from this root |
 

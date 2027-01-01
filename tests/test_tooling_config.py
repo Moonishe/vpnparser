@@ -630,6 +630,18 @@ def test_notification_fires_on_every_completed_publishing_run(
     assert "${configs_count:-0}" in str(notify["run"])
 
 
+def test_new_telegram_posts_require_a_verified_publication(
+    update_workflow: dict[str, Any],
+) -> None:
+    notify = _named_step(update_workflow, "Telegram notify")
+    assert " ".join(notify["env"]["TELEGRAM_EDIT_REPORT"].split()) == (
+        "${{ steps.pipeline.outputs.exit_code == '0' "
+        "&& steps.pipeline.outputs.published == 'true' "
+        "&& steps.verify.outcome == 'success' "
+        "&& steps.verify_github.outcome == 'success' && '0' || '1' }}"
+    )
+
+
 def test_github_verification_uses_the_publish_target_and_final_summary(
     update_workflow: dict[str, Any],
 ) -> None:

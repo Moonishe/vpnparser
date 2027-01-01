@@ -204,7 +204,11 @@ exit `0`, including unchanged and metadata-only runs. Missing credentials or
 fails makes the step fail. A dispatch with `skip_publish: true` sends no
 notification.
 
-The workflow edits one Telegram report and caches its message ID across runs.
+After a successful publication and both verification steps, the workflow sends
+a new Telegram message with the UTC timestamp, combined count and subscription
+links. The count excludes watermarks. See the `action=send` log entry for the
+new message ID. This does not replace the cached recurring report ID.
+Unchanged runs, diagnostics and manual `report` runs use the recurring report.
 Set the repository variable `TELEGRAM_REPORT_MESSAGE_ID` to adopt an existing
 message sent by the bot in the configured chat or to seed the ID after cache
 expiry. When the stored message has been deleted, the bot posts a replacement.
