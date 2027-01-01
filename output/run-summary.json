@@ -1,53 +1,28 @@
 {
-  "generated_at": "2026-12-31T11:15:14Z",
-  "manual_import": {
-    "retained_combined_count": 17,
-    "ru_transfer_check": {
-      "bytes_per_download": 131072,
-      "min_attempt_successes": 2,
-      "origin_country": "RU",
-      "passed_by_list": {
-        "blacklist": 5,
-        "whitelist": 2
-      },
-      "reconnect_required": true
-    },
-    "validated_at": "2026-12-31T10:44:06Z",
-    "validated_count": 7
-  },
+  "generated_at": "2027-01-01T23:04:04Z",
   "outputs": {
     "blacklist": {
-      "count": 15,
-      "countries": {
-        "DE": 2,
-        "FR": 1,
-        "GB": 2,
-        "NL": 1,
-        "US": 9
-      },
+      "count": 0,
+      "countries": {},
       "file": "output/subscription-blacklist.txt"
     },
     "clash": {
-      "count": 24,
+      "count": 48,
       "countries": {
-        "DE": 6,
-        "FI": 1,
-        "FR": 6,
-        "GB": 2,
-        "NL": 7,
-        "RU": 2
+        "DE": 18,
+        "FI": 4,
+        "FR": 9,
+        "NL": 17
       },
       "file": "output/subscription-clash.yaml"
     },
     "combined": {
-      "count": 24,
+      "count": 48,
       "countries": {
-        "DE": 6,
-        "FI": 1,
-        "FR": 6,
-        "GB": 2,
-        "NL": 7,
-        "RU": 2
+        "DE": 18,
+        "FI": 4,
+        "FR": 9,
+        "NL": 17
       },
       "file": "output/subscription.txt"
     },
@@ -57,29 +32,29 @@
       "file": "output/locations/subscription-CA.txt"
     },
     "location_de": {
-      "count": 12,
+      "count": 18,
       "countries": {
-        "DE": 12
+        "DE": 18
       },
       "file": "output/locations/subscription-DE.txt"
     },
     "location_fi": {
-      "count": 0,
-      "countries": {},
+      "count": 4,
+      "countries": {
+        "FI": 4
+      },
       "file": "output/locations/subscription-FI.txt"
     },
     "location_fr": {
-      "count": 12,
+      "count": 9,
       "countries": {
-        "FR": 12
+        "FR": 9
       },
       "file": "output/locations/subscription-FR.txt"
     },
     "location_gb": {
-      "count": 2,
-      "countries": {
-        "GB": 2
-      },
+      "count": 0,
+      "countries": {},
       "file": "output/locations/subscription-GB.txt"
     },
     "location_jp": {
@@ -88,17 +63,15 @@
       "file": "output/locations/subscription-JP.txt"
     },
     "location_nl": {
-      "count": 10,
+      "count": 17,
       "countries": {
-        "NL": 10
+        "NL": 17
       },
       "file": "output/locations/subscription-NL.txt"
     },
     "location_ru": {
-      "count": 2,
-      "countries": {
-        "RU": 2
-      },
+      "count": 0,
+      "countries": {},
       "file": "output/locations/subscription-RU.txt"
     },
     "location_us": {
@@ -107,60 +80,320 @@
       "file": "output/locations/subscription-US.txt"
     },
     "mix": {
-      "count": 24,
+      "count": 48,
       "countries": {
-        "DE": 6,
-        "FI": 1,
-        "FR": 6,
-        "GB": 2,
-        "NL": 7,
-        "RU": 2
+        "DE": 18,
+        "FI": 4,
+        "FR": 9,
+        "NL": 17
       },
       "file": "output/subscription-mix.txt"
     },
     "whitelist": {
-      "count": 19,
+      "count": 48,
       "countries": {
-        "DE": 4,
-        "FI": 1,
-        "FR": 5,
-        "NL": 7,
-        "RU": 2
+        "DE": 18,
+        "FI": 4,
+        "FR": 9,
+        "NL": 17
       },
       "file": "output/subscription-whitelist.txt"
     }
   },
   "publish": {
-    "changed": [
-      "output/locations/subscription-DE.txt",
-      "output/locations/subscription-FR.txt",
-      "output/locations/subscription-GB.txt",
-      "output/locations/subscription-RU.txt",
-      "output/run-summary.json",
-      "output/subscription-blacklist.txt",
-      "output/subscription-clash.yaml",
-      "output/subscription-mix.txt",
-      "output/subscription-whitelist.txt",
-      "output/subscription.txt"
-    ],
+    "changed": [],
     "failed": false,
     "failed_paths": [],
     "metadata_only": false,
     "no_publish": false,
-    "published": [
-      "output/locations/subscription-DE.txt",
-      "output/locations/subscription-FR.txt",
-      "output/locations/subscription-GB.txt",
-      "output/locations/subscription-RU.txt",
-      "output/run-summary.json",
+    "phase": "planned",
+    "published": [],
+    "requested": true,
+    "state": "planned",
+    "succeeded": null,
+    "unchanged": [],
+    "withheld": [
       "output/subscription-blacklist.txt",
-      "output/subscription-clash.yaml",
+      "output/locations/subscription-FI.txt",
+      "output/locations/subscription-FR.txt"
+    ]
+  },
+  "publish_floor_applied": {
+    "output/locations/subscription-FI.txt": 4,
+    "output/locations/subscription-FR.txt": 9,
+    "output/subscription-blacklist.txt": 0
+  },
+  "publish_outcome": {
+    "changed": [],
+    "failed": false,
+    "failed_paths": [],
+    "metadata_only": false,
+    "no_publish": false,
+    "phase": "planned",
+    "published": [],
+    "requested": true,
+    "state": "planned",
+    "succeeded": null,
+    "unchanged": [],
+    "withheld": [
+      "output/subscription-blacklist.txt",
+      "output/locations/subscription-FI.txt",
+      "output/locations/subscription-FR.txt"
+    ]
+  },
+  "same_content_counts": {
+    "output/locations/subscription-CA.txt": 0,
+    "output/locations/subscription-GB.txt": 0,
+    "output/locations/subscription-JP.txt": 0,
+    "output/locations/subscription-RU.txt": 0,
+    "output/locations/subscription-US.txt": 0,
+    "output/subscription-blacklist.txt": 0,
+    "output/subscription-mix.txt": 48,
+    "output/subscription-whitelist.txt": 48,
+    "output/subscription.txt": 48
+  },
+  "same_content_outputs": [
+    [
       "output/subscription-mix.txt",
       "output/subscription-whitelist.txt",
       "output/subscription.txt"
     ],
-    "requested": true,
-    "succeeded": true
+    [
+      "output/locations/subscription-CA.txt",
+      "output/locations/subscription-GB.txt",
+      "output/locations/subscription-JP.txt",
+      "output/locations/subscription-RU.txt",
+      "output/locations/subscription-US.txt",
+      "output/subscription-blacklist.txt"
+    ]
+  ],
+  "settings_file": "config/settings.yaml",
+  "sources": {
+    "errors": [],
+    "failed": 0,
+    "ok": 8,
+    "total": 8
   },
-  "status": "ok"
+  "sources_file": "config/sources.json",
+  "status": "ok",
+  "telegram": {
+    "alert_min_alive": 10
+  },
+  "tls_policy": {
+    "allow_insecure_tls": false,
+    "published_bypass": 0,
+    "withheld_bypass": 0,
+    "withheld_encoding": 0,
+    "withheld_header": 0,
+    "withheld_transport": 0
+  },
+  "validation": {
+    "alive_pct": 68.6,
+    "alive_total": 48,
+    "check_hostnames": true,
+    "checked_total": 70,
+    "drop_unchecked_after_tls": false,
+    "explicit_proxy": false,
+    "fail_open_on_low_alive": false,
+    "lists": {
+      "blacklist": {
+        "alive": 0,
+        "allow_insecure_tls": false,
+        "checked": 18,
+        "duration_s": 235.8,
+        "fail_open": false,
+        "filtered": true,
+        "input": 192,
+        "min_alive_to_filter_tcp": 10,
+        "min_alive_to_filter_tls": 10,
+        "output_after_health": 0,
+        "output_after_tcp": 150,
+        "output_after_tls": 84,
+        "output_after_xray": 0,
+        "proxy_count": 36,
+        "proxy_pool_recheck_required": true,
+        "reason": "",
+        "singbox_alive": 0,
+        "singbox_available": true,
+        "singbox_candidates": 6,
+        "singbox_checked": 6,
+        "singbox_no_verdict": 0,
+        "singbox_per_config_timeout_seconds": 120.0,
+        "sources": {
+          "freegate-all": {
+            "alive": 0,
+            "checked": 11
+          },
+          "igareck-black-vless-mobile": {
+            "alive": 0,
+            "checked": 11
+          },
+          "luxxuria-harvester-speed-tested": {
+            "alive": 0,
+            "checked": 2
+          },
+          "tiagorrg-vless-checker-black": {
+            "alive": 0,
+            "checked": 3
+          }
+        },
+        "tcp_alive": 144,
+        "tcp_candidates": 186,
+        "tcp_checked": 144,
+        "tcp_max_alive": 0,
+        "tcp_search_round_limit": 1,
+        "tcp_search_rounds": 1,
+        "tcp_skipped_protocol": 6,
+        "tls_alive": 78,
+        "tls_candidates": 144,
+        "tls_checked": 87,
+        "tls_drop_unchecked": false,
+        "tls_unchecked_passthrough": 6,
+        "xray_alive": 0,
+        "xray_attempts_per_config": 3,
+        "xray_available": true,
+        "xray_candidates": 78,
+        "xray_checked": 12,
+        "xray_drop_unsupported": true,
+        "xray_fresh_attempts_per_config": 1,
+        "xray_fresh_min_attempt_successes": 1,
+        "xray_fresh_verified": 0,
+        "xray_max_alive": 100,
+        "xray_min_attempt_successes": 2,
+        "xray_min_probe_successes": 1,
+        "xray_min_proxy_successes": 0,
+        "xray_no_verdict": 66,
+        "xray_per_config_timeout_seconds": 120.0,
+        "xray_preselected": 78,
+        "xray_probe_count": 2,
+        "xray_probe_via_proxies": true,
+        "xray_proxy_checks": 8,
+        "xray_require_distinct_outbound_ip": false,
+        "xray_required": true,
+        "xray_stage_budget_minutes": 45.0,
+        "xray_unavailable_retained": 0,
+        "xray_unsupported": 0
+      },
+      "whitelist": {
+        "alive": 48,
+        "allow_insecure_tls": false,
+        "checked": 52,
+        "duration_s": 109.3,
+        "fail_open": false,
+        "filtered": true,
+        "input": 69,
+        "min_alive_to_filter_tcp": 10,
+        "min_alive_to_filter_tls": 10,
+        "output_after_health": 48,
+        "output_after_tcp": 67,
+        "output_after_tls": 55,
+        "output_after_xray": 48,
+        "proxy_count": 29,
+        "reason": "",
+        "singbox_alive": 3,
+        "singbox_available": true,
+        "singbox_candidates": 3,
+        "singbox_checked": 3,
+        "singbox_no_verdict": 0,
+        "singbox_per_config_timeout_seconds": 120.0,
+        "sources": {
+          "flaafix-aetris-white-list-lite": {
+            "alive": 28,
+            "checked": 29
+          },
+          "freegate-whitelist": {
+            "alive": 17,
+            "checked": 20
+          },
+          "igareck-white-vless-reality-mobile": {
+            "alive": 0,
+            "checked": 6
+          }
+        },
+        "tcp_alive": 64,
+        "tcp_candidates": 66,
+        "tcp_checked": 65,
+        "tcp_max_alive": 0,
+        "tcp_search_round_limit": 1,
+        "tcp_search_rounds": 1,
+        "tcp_skipped_protocol": 3,
+        "tls_alive": 39,
+        "tls_candidates": 51,
+        "tls_checked": 45,
+        "tls_drop_unchecked": false,
+        "tls_unchecked_passthrough": 16,
+        "xray_alive": 45,
+        "xray_attempts_per_config": 3,
+        "xray_available": true,
+        "xray_candidates": 52,
+        "xray_checked": 49,
+        "xray_drop_unsupported": true,
+        "xray_fresh_attempts_per_config": 1,
+        "xray_fresh_min_attempt_successes": 1,
+        "xray_fresh_verified": 0,
+        "xray_max_alive": 100,
+        "xray_min_attempt_successes": 2,
+        "xray_min_probe_successes": 1,
+        "xray_min_proxy_successes": 0,
+        "xray_no_verdict": 3,
+        "xray_per_config_timeout_seconds": 120.0,
+        "xray_preselected": 52,
+        "xray_probe_count": 2,
+        "xray_probe_via_proxies": false,
+        "xray_proxy_checks": 8,
+        "xray_require_distinct_outbound_ip": false,
+        "xray_required": true,
+        "xray_stage_budget_minutes": 45.0,
+        "xray_unavailable_retained": 0,
+        "xray_unsupported": 0
+      }
+    },
+    "pool_precheck": {
+      "alive": 29,
+      "attempted": 29,
+      "checkable": 29,
+      "uncheckable": 0
+    },
+    "proxy_attempts_per_config": 3,
+    "proxy_count": 29,
+    "proxy_min_proxies": 15,
+    "proxy_networks": 28,
+    "proxy_pool_enabled": true,
+    "proxy_pool_required": true,
+    "proxy_pool_validate": true,
+    "proxy_search": [
+      {
+        "max_candidates": 800,
+        "max_candidates_per_source": 150,
+        "pool": 40,
+        "round": 1,
+        "working": 40
+      }
+    ],
+    "proxy_search_round_limit": 3,
+    "proxy_search_rounds": 1,
+    "quality": {
+      "drop_slow": true,
+      "max_latency_ms": 10000.0,
+      "min_alive_to_skip_slow_drop": 1,
+      "min_consecutive_passes": 2,
+      "stability_enforce_floor": {
+        "whitelist": 14
+      },
+      "whitelist": {
+        "avg_score": 76.72148576775,
+        "input": 48,
+        "kept": 48,
+        "slow_dropped": 0,
+        "stability_dropped": 0
+      }
+    },
+    "resolve_timeout": 5.0,
+    "singbox_enabled": true,
+    "status": "enabled",
+    "tcp_enabled": true,
+    "tls_enabled": true,
+    "tls_proxy_attempts_per_config": 3,
+    "xray_enabled": true
+  }
 }
