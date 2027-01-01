@@ -299,7 +299,8 @@ def test_stream_settings_refuses_a_transport_xray_cannot_build() -> None:
 # ===================== _sweep_stale_probe_dirs: a vanishing entry =====================
 
 
-class _FlakyProbeEntry(Path):
+# Before Python 3.12 only the platform-specific Path class can be subclassed.
+class _FlakyProbeEntry(type(Path())):
     """A probe temp dir whose age cannot be read, next to ones that can.
 
     ``_sweep_stale_probe_dirs`` walks a real race between ``is_dir()`` and

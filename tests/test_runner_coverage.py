@@ -1921,7 +1921,7 @@ def test_configured_subscription_output_paths(tmp_path: Path) -> None:
 
 
 @pytest.mark.asyncio
-@pytest.mark.usefixtures("github_api_dns")
+@pytest.mark.usefixtures("no_publish_target")
 async def test_finish_empty_run_records_publish_outcome(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
