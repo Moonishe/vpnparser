@@ -38,6 +38,37 @@ def api(monkeypatch):
     return calls, answers
 
 
+def test_verified_updates_send_new_messages_without_replacing_report(
+    api, monkeypatch, caplog
+):
+    calls, answers = api
+    caplog.set_level("INFO")
+    monkeypatch.setenv("TELEGRAM_BOT_TOKEN", _TOKEN)
+    monkeypatch.setenv("TELEGRAM_CHAT_ID", _CHAT)
+    monkeypatch.setenv("TELEGRAM_REPORT_MESSAGE_ID", "51")
+    monkeypatch.setenv("TELEGRAM_EDIT_REPORT", "0")
+    monkeypatch.setenv("GITHUB_REPOSITORY", "example/project")
+    monkeypatch.setattr(telegram, "_previous_published_lines", lambda _: set())
+    monkeypatch.setattr(
+        telegram,
+        "_load_run_summary",
+        lambda _: {"generated_at": "2027-01-01T13:20:00+03:00"},
+    )
+    answers.extend([{"message_id": 52}, {"message_id": 53}])
+    for count in (24, 25):
+        assert telegram.send_notification(count, publish_state="published")
+        method, payload = calls[-1]
+        assert method == "sendMessage"
+        assert "message_id" not in payload
+        assert "01.01 10:20 UTC" in payload["text"]
+        assert f"Конфигураций в общей подписке: <b>{count}</b>" in payload["text"]
+        for suffix in ("", "-blacklist", "-whitelist", "-mix"):
+            assert f"/output/subscription{suffix}.txt" in payload["text"]
+    assert len(calls) == 2
+    assert "action=send message_id=53" in caplog.text
+    assert not telegram.resolve_safe_output_path(telegram._REPORT_STATE_FILE).exists()
+
+
 def test_report_sends_once_and_edits_same_message(api, caplog):
     calls, answers = api
     caplog.set_level("INFO")

@@ -617,7 +617,9 @@ def _previous_published_lines(subscription_file: str) -> set[str]:
 
 def _send_telegram(token: str, chat_id: str, text: str) -> bool:
     """Send a standalone notification."""
-    result, _ = _telegram_request(token, chat_id, text)
+    result, sent_id = _telegram_request(token, chat_id, text)
+    if result and sent_id is not None:
+        logger.info("Telegram report action=send message_id=%d", sent_id)
     return result
 
 
@@ -998,10 +1000,14 @@ def _send_notification(
         if state == "published" and not github_verification_failed
         else "Время отчёта"
     )
+    count_line = ""
+    if state == "published" and not github_verification_failed and configs_count:
+        count_line = f"Конфигураций в общей подписке: {_b(configs_count)}\n"
     message = (
         f"{_bot_intro()}\n\n"
         f"{message_headline}\n"
         f"🕒 {_b(timestamp_label)}: {_h(updated_at)}\n"
+        f"{count_line}"
         f"{delta_line}\n"
         f"{_b('📋 Подписки')}\n"
         f"  🔗 {_link('Общая', urls['combined'])}\n"
