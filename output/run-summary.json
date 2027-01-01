@@ -101,17 +101,44 @@
     }
   },
   "publish": {
-    "changed": [],
+    "changed": [
+      "output/subscription.txt",
+      "output/subscription-clash.yaml",
+      "output/subscription-mix.txt",
+      "output/subscription-whitelist.txt",
+      "output/locations/subscription-DE.txt",
+      "output/locations/subscription-NL.txt",
+      "output/locations/subscription-GB.txt",
+      "output/locations/subscription-RU.txt",
+      "output/stats-history.json",
+      "output/alive-trend.svg",
+      "output/run-summary.json"
+    ],
     "failed": false,
     "failed_paths": [],
     "metadata_only": false,
     "no_publish": false,
-    "phase": "planned",
-    "published": [],
+    "published": [
+      "output/subscription.txt",
+      "output/subscription-clash.yaml",
+      "output/subscription-mix.txt",
+      "output/subscription-whitelist.txt",
+      "output/locations/subscription-DE.txt",
+      "output/locations/subscription-NL.txt",
+      "output/locations/subscription-GB.txt",
+      "output/locations/subscription-RU.txt",
+      "output/stats-history.json",
+      "output/alive-trend.svg",
+      "output/run-summary.json"
+    ],
     "requested": true,
-    "state": "planned",
-    "succeeded": null,
-    "unchanged": [],
+    "state": "published",
+    "succeeded": true,
+    "unchanged": [
+      "output/locations/subscription-CA.txt",
+      "output/locations/subscription-JP.txt",
+      "output/locations/subscription-US.txt"
+    ],
     "withheld": [
       "output/subscription-blacklist.txt",
       "output/locations/subscription-FI.txt",
@@ -124,17 +151,44 @@
     "output/subscription-blacklist.txt": 0
   },
   "publish_outcome": {
-    "changed": [],
+    "changed": [
+      "output/subscription.txt",
+      "output/subscription-clash.yaml",
+      "output/subscription-mix.txt",
+      "output/subscription-whitelist.txt",
+      "output/locations/subscription-DE.txt",
+      "output/locations/subscription-NL.txt",
+      "output/locations/subscription-GB.txt",
+      "output/locations/subscription-RU.txt",
+      "output/stats-history.json",
+      "output/alive-trend.svg",
+      "output/run-summary.json"
+    ],
     "failed": false,
     "failed_paths": [],
     "metadata_only": false,
     "no_publish": false,
-    "phase": "planned",
-    "published": [],
+    "published": [
+      "output/subscription.txt",
+      "output/subscription-clash.yaml",
+      "output/subscription-mix.txt",
+      "output/subscription-whitelist.txt",
+      "output/locations/subscription-DE.txt",
+      "output/locations/subscription-NL.txt",
+      "output/locations/subscription-GB.txt",
+      "output/locations/subscription-RU.txt",
+      "output/stats-history.json",
+      "output/alive-trend.svg",
+      "output/run-summary.json"
+    ],
     "requested": true,
-    "state": "planned",
-    "succeeded": null,
-    "unchanged": [],
+    "state": "published",
+    "succeeded": true,
+    "unchanged": [
+      "output/locations/subscription-CA.txt",
+      "output/locations/subscription-JP.txt",
+      "output/locations/subscription-US.txt"
+    ],
     "withheld": [
       "output/subscription-blacklist.txt",
       "output/locations/subscription-FI.txt",
