@@ -214,25 +214,17 @@ jobs:
             echo "::error::No checksum file .github/xray.sha256; refusing to install Xray."
             exit 1
           fi
-          if [ -f "$archive" ] && [ -x bin/xray/xray ]; then
-            echo "Verifying cached Xray archive..."
-            sed "s|${asset}|${archive}|" "$checksum" > /tmp/xray.sha256
-            sha256sum -c /tmp/xray.sha256
-            rm -f bin/xray/xray
-            unzip -q -o "$archive" -d bin/xray
-            chmod +x bin/xray/xray
-            test -x bin/xray/xray
-            echo "${WORKSPACE}/bin/xray" >> "$GITHUB_PATH"
-            bin/xray/xray version
-            exit 0
+          if [ ! -f "$archive" ]; then
+            mkdir -p bin/xray
+            url="https://github.com/XTLS/Xray-core/releases/download/${XRAY_VERSION}/${asset}"
+            curl -fsSL --retry 3 --retry-delay 2 --connect-timeout 15 --max-time 300 -o "$archive" "$url"
           fi
-          mkdir -p bin/xray
-          url="https://github.com/XTLS/Xray-core/releases/download/${XRAY_VERSION}/${asset}"
-          curl -fsSL --retry 3 --retry-delay 2 --connect-timeout 15 --max-time 300 -o "$archive" "$url"
           echo "Verifying Xray checksum..."
           sed "s|${asset}|${archive}|" "$checksum" > /tmp/xray.sha256
           sha256sum -c /tmp/xray.sha256
-          unzip -q "$archive" -d bin/xray
+          # Partial caches can contain geoip.dat even when the archive was missing.
+          rm -f bin/xray/xray
+          unzip -q -o "$archive" -d bin/xray
           chmod +x bin/xray/xray
           test -x bin/xray/xray
           echo "${WORKSPACE}/bin/xray" >> "$GITHUB_PATH"

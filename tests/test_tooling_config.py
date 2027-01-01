@@ -572,6 +572,20 @@ def test_generated_build_tree_is_never_tracked_shipped_or_linted() -> None:
 # ---------------------------------------------------------------------------
 
 
+def test_xray_install_verifies_before_unattended_extraction(
+    update_workflow: dict[str, Any],
+) -> None:
+    script = _named_step(update_workflow, "Install Xray core")["run"]
+    extracts = [
+        line.strip()
+        for line in script.splitlines()
+        if line.strip().startswith("unzip ")
+    ]
+    assert extracts == ['unzip -q -o "$archive" -d bin/xray']
+    verify = script.index("sha256sum -c /tmp/xray.sha256")
+    assert script.index("curl ") < verify < script.index(extracts[0])
+
+
 def test_publish_failure_gate_stays_separate_from_the_notification(
     update_workflow: dict[str, Any],
 ) -> None:
