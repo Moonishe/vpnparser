@@ -461,6 +461,13 @@ def _block_real_network(monkeypatch: pytest.MonkeyPatch) -> Iterator[None]:
 
 
 @pytest.fixture
+def no_publish_target(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Keep per-file publisher doubles isolated from Actions' batch target."""
+    for variable in ("GITHUB_OWNER", "GITHUB_REPO", "GITHUB_REPOSITORY"):
+        monkeypatch.delenv(variable, raising=False)
+
+
+@pytest.fixture
 def github_api_dns(monkeypatch: pytest.MonkeyPatch) -> None:
     """Resolve only the GitHub API for tests with a mocked publisher."""
     guarded = socket.getaddrinfo

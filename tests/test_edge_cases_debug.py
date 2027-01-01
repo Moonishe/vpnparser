@@ -379,7 +379,7 @@ def test_edge7_publish_files_dedup(monkeypatch):
     print("EDGE 7: PASS - dict.fromkeys deduplicates correctly")
 
 
-@pytest.mark.usefixtures("github_api_dns")
+@pytest.mark.usefixtures("no_publish_target")
 def test_empty_run_publishes_only_metadata_even_with_the_floor_disabled(
     tmp_path, monkeypatch
 ):
@@ -436,6 +436,7 @@ publisher:
 
     async def fake_publish(output_file, repo_path=None):
         published.append(output_file)
+        return True
 
     monkeypatch.setattr(runner, "_publish", fake_publish)
 
