@@ -1,7 +1,8 @@
 {
   "continuity": {
     "blacklist": {
-      "age_minutes": 3005,
+      "age_known": true,
+      "age_minutes": 3012,
       "file": "output/subscription-blacklist.txt",
       "previous_at": 1798716766,
       "previous_count": 15,
@@ -12,41 +13,50 @@
         0
       ],
       "stale": true,
-      "stale_hours": 6
+      "stale_hours": 6,
+      "updated_this_run": false
     },
     "combined": {
-      "age_minutes": 388,
+      "age_known": true,
+      "age_minutes": 0,
       "file": "output/subscription.txt",
       "previous_at": 1798873763,
       "previous_count": 82,
+      "published_at": 1798897544,
       "recent_counts": [
         66,
         78,
         82,
         94
       ],
-      "stale": true,
-      "stale_hours": 6
+      "stale": false,
+      "stale_hours": 6,
+      "updated_this_run": true
     },
     "mix": {
-      "age_minutes": 388,
+      "age_known": true,
+      "age_minutes": 0,
       "file": "output/subscription-mix.txt",
       "previous_at": 1798873763,
       "previous_count": 58,
+      "published_at": 1798897544,
       "recent_counts": [
         55,
         51,
         58,
         50
       ],
-      "stale": true,
-      "stale_hours": 6
+      "stale": false,
+      "stale_hours": 6,
+      "updated_this_run": true
     },
     "whitelist": {
-      "age_minutes": 388,
+      "age_known": true,
+      "age_minutes": 0,
       "file": "output/subscription-whitelist.txt",
       "previous_at": 1798873763,
       "previous_count": 74,
+      "published_at": 1798897544,
       "recent_counts": [
         61,
         77,
@@ -54,8 +64,9 @@
         94
       ],
       "reserve_candidates": 113,
-      "stale": true,
-      "stale_hours": 6
+      "stale": false,
+      "stale_hours": 6,
+      "updated_this_run": true
     }
   },
   "generated_at": "2027-01-02T13:45:38Z",
@@ -166,17 +177,43 @@
     }
   },
   "publish": {
-    "changed": [],
+    "changed": [
+      "output/subscription.txt",
+      "output/subscription-clash.yaml",
+      "output/subscription-mix.txt",
+      "output/subscription-whitelist.txt",
+      "output/locations/subscription-DE.txt",
+      "output/locations/subscription-FR.txt",
+      "output/locations/subscription-NL.txt",
+      "output/stats-history.json",
+      "output/alive-trend.svg",
+      "output/run-summary.json"
+    ],
     "failed": false,
     "failed_paths": [],
     "metadata_only": false,
     "no_publish": false,
-    "phase": "planned",
-    "published": [],
+    "published": [
+      "output/subscription.txt",
+      "output/subscription-clash.yaml",
+      "output/subscription-mix.txt",
+      "output/subscription-whitelist.txt",
+      "output/locations/subscription-DE.txt",
+      "output/locations/subscription-FR.txt",
+      "output/locations/subscription-NL.txt",
+      "output/stats-history.json",
+      "output/alive-trend.svg",
+      "output/run-summary.json"
+    ],
     "requested": true,
-    "state": "planned",
-    "succeeded": null,
-    "unchanged": [],
+    "state": "published",
+    "succeeded": true,
+    "unchanged": [
+      "output/locations/subscription-CA.txt",
+      "output/locations/subscription-GB.txt",
+      "output/locations/subscription-JP.txt",
+      "output/locations/subscription-US.txt"
+    ],
     "withheld": [
       "output/subscription-blacklist.txt",
       "output/locations/subscription-FI.txt",
@@ -189,17 +226,43 @@
     "output/subscription-blacklist.txt": 0
   },
   "publish_outcome": {
-    "changed": [],
+    "changed": [
+      "output/subscription.txt",
+      "output/subscription-clash.yaml",
+      "output/subscription-mix.txt",
+      "output/subscription-whitelist.txt",
+      "output/locations/subscription-DE.txt",
+      "output/locations/subscription-FR.txt",
+      "output/locations/subscription-NL.txt",
+      "output/stats-history.json",
+      "output/alive-trend.svg",
+      "output/run-summary.json"
+    ],
     "failed": false,
     "failed_paths": [],
     "metadata_only": false,
     "no_publish": false,
-    "phase": "planned",
-    "published": [],
+    "published": [
+      "output/subscription.txt",
+      "output/subscription-clash.yaml",
+      "output/subscription-mix.txt",
+      "output/subscription-whitelist.txt",
+      "output/locations/subscription-DE.txt",
+      "output/locations/subscription-FR.txt",
+      "output/locations/subscription-NL.txt",
+      "output/stats-history.json",
+      "output/alive-trend.svg",
+      "output/run-summary.json"
+    ],
     "requested": true,
-    "state": "planned",
-    "succeeded": null,
-    "unchanged": [],
+    "state": "published",
+    "succeeded": true,
+    "unchanged": [
+      "output/locations/subscription-CA.txt",
+      "output/locations/subscription-GB.txt",
+      "output/locations/subscription-JP.txt",
+      "output/locations/subscription-US.txt"
+    ],
     "withheld": [
       "output/subscription-blacklist.txt",
       "output/locations/subscription-FI.txt",
