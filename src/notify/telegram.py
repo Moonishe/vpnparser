@@ -179,6 +179,74 @@ def _fallback_subscription_line(configs_count: int, countries: str) -> str:
     return f"  {_b(_SUBSCRIPTION_LABELS['combined'])}: {configs_count}{suffix}"
 
 
+def _held(summary: dict[str, Any], key: str) -> bool:
+    pub = summary.get("publish")
+    if (
+        not isinstance(pub, dict)
+        or pub.get("no_publish")
+        or pub.get("state") == "planned"
+    ):
+        return False
+    held = pub.get("withheld")
+    path = _repo_relative_output(summary, key) or _report.DEFAULT_OUTPUT_PATHS[key]
+    return isinstance(held, list) and path in held
+
+
+def _continuity_info(summary: dict[str, Any], key: str) -> dict[str, Any]:
+    records = summary.get("continuity")
+    info = records.get(key) if isinstance(records, dict) else None
+    expected = _repo_relative_output(summary, key) or _report.DEFAULT_OUTPUT_PATHS[key]
+    return info if isinstance(info, dict) and info.get("file") == expected else {}
+
+
+def _stale_hours(info: dict[str, Any]) -> int:
+    return max(1, _report._safe_int(info.get("stale_hours"), 6))
+
+
+def _continuity_age_minutes(info: dict[str, Any], now: float) -> int | None:
+    updated = info.get("updated_this_run") is True
+    stamp = info.get("published_at") if updated else info.get("previous_at")
+    if type(stamp) is int and 0 < stamp <= now:
+        return int(now - stamp) // 60
+    stored = info.get("age_minutes")
+    if type(stored) is int and stored >= 0 and (not updated or stamp is None):
+        return stored
+    return None
+
+
+def _continuity_text(summary: dict[str, Any], key: str, count: int) -> str:
+    """Separate the checked candidates from the file kept on GitHub."""
+    info = _continuity_info(summary, key)
+    if not _held(summary, key):
+        return ""
+    prev = info.get("previous_count")
+    text = f"без обновления, результат проверки: {count}"
+    if info.get("drop_held") is True:
+        text += "; резкое снижение, нужна повторная проверка"
+    if type(prev) is int and prev >= 0:
+        text += f"; в прежнем файле: {prev} (актуальность не подтверждена)"
+        minutes = _continuity_age_minutes(info, time.time())
+        if minutes is not None:
+            hours = _stale_hours(info)
+            flag = "⚠️ " if minutes >= hours * 60 else ""
+            text += f"; {flag}возраст файла: {minutes // 60} ч {minutes % 60} мин"
+    return text
+
+
+def _stale_file_notice(summary: dict[str, Any], key: str, label: str) -> str:
+    info = _continuity_info(summary, key)
+    if not info or _held(summary, key):
+        return ""
+    minutes = _continuity_age_minutes(info, time.time())
+    hours = _stale_hours(info)
+    if minutes is None or minutes < hours * 60:
+        return ""
+    return (
+        f"  ⚠️ {_b(label)}: опубликованный файл не обновлялся "
+        f"{minutes // 60} ч {minutes % 60} мин (порог {hours} ч)"
+    )
+
+
 def _format_subscriptions_section(
     summary: dict[str, Any],
     subscription_file: str,
@@ -215,11 +283,16 @@ def _format_subscriptions_section(
                 # "1e999" parses to infinity), which int() refuses. Without it
                 # the whole notification died and nothing was sent at all.
                 count = 0
+            if held_text := _continuity_text(summary, key, count):
+                lines.append(f"  {_b(label)}: {held_text}")
+                continue
             countries = item.get("countries")
             country_text = _format_country_counts(
                 countries if isinstance(countries, dict) else {},
             )
             lines.append(f"  {_b(label)}: {count} — {country_text}")
+            if notice := _stale_file_notice(summary, key, label):
+                lines.append(notice)
         location_outputs = [
             item
             for key, item in outputs.items()
@@ -968,6 +1041,13 @@ def _send_notification(
 
     state = _publish_state(summary, publish_state)
     headline = _format_publish_headline(state)
+    held_any = any(
+        _held(summary, k) for k in ("combined", "mix", "blacklist", "whitelist")
+    )
+    if state == "published" and held_any:
+        headline = "Подписка обновлена частично"
+    elif state == "metadata_only" and held_any:
+        headline = "Подписка удержана, обновлены только метаданные"
     publish = summary.get("publish")
     if state == "failed" and isinstance(publish, dict) and publish.get("published"):
         headline = "Публикация завершилась с ошибкой, часть файлов уже опубликована"
@@ -1008,7 +1088,12 @@ def _send_notification(
         else "Время отчёта"
     )
     count_line = ""
-    if state == "published" and not github_verification_failed and configs_count:
+    if (
+        state == "published"
+        and not github_verification_failed
+        and configs_count
+        and not _held(summary, "combined")
+    ):
         count_line = f"Конфигураций в общей подписке: {_b(configs_count)}\n"
     message = (
         f"{_bot_intro()}\n\n"

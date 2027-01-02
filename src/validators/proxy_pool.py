@@ -748,7 +748,15 @@ async def validate_proxy_candidates(
     # gather(..., return_exceptions=True) reports faults as VALUES. Dropping
     # them silently let a candidate disappear from the pool with no log and no
     # health verdict; surface unexpected exceptions like xray_probe does.
-    unexpected = [item for item in results if isinstance(item, BaseException)]
+    # Early stop intentionally cancels queued/in-flight checks once enough
+    # proxies passed; those tasks surface as CancelledError values here and
+    # are not faults of the candidate or the pool.
+    unexpected = [
+        item
+        for item in results
+        if isinstance(item, BaseException)
+        and not isinstance(item, asyncio.CancelledError)
+    ]
     if unexpected:
         logger.warning(
             "Proxy pool self-check: %d of %d candidate(s) raised an unexpected "

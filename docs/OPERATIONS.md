@@ -12,7 +12,14 @@
    # When Xray is disabled, the xray_* counters stay 0 by design — read the
    # branch that actually ran instead:
    jq '.validation.lists | map_values({tcp: .tcp_alive, tls: .tls_alive})' output/run-summary.json
+   jq '.continuity | map_values({previous: .previous_count, age: .age_minutes, stale: .stale, held: .drop_held})' output/run-summary.json
+   jq '.validation.lists | map_values({no_verdict: .xray_no_verdict, reasons: .xray_no_verdict_reasons})' output/run-summary.json
    ```
+   - Held files (`publish.withheld`, `continuity.*.drop_held`) are intentional:
+     metadata-only runs keep the previously published subscription until two
+     comparable conclusive runs confirm the drop.
+   - `*_no_verdict_reasons` explains the unprobed remainder; `budget_full`
+     means the alive or stage budget was exhausted, not that tunnels died.
    - `.outputs.combined.count` > 0
    - `.validation.lists.<list>.xray_alive` / `.output_after_xray` reasonable for
      the list when `validator.xray_enabled: true`; with Xray off, judge by
@@ -296,6 +303,61 @@ then a watermark-only file that is NOT byte-empty, so it is withheld by
 reading the file back — `publish.withheld` naming `output/subscription.txt`
 on a run that logged a real config count is the signature of that case. Look
 for the stage's own error in the log before blaming the network.
+
+## Publication continuity, reserve, and no-verdict diagnostics
+
+`publisher.history_hours` (default `48`, `0` disables the reserve) and
+`publisher.stale_after_hours` (default `6`) control the bounded read-only
+history of previously published split files in Git. The publishing job uses
+`fetch-depth: 160` so the first-parent history covers the reserve window.
+The reserve is loaded from the checked-out commit, never from the Actions link
+cache, and is limited to 48 hours, eight revisions, 200 links per split and
+2 MiB blobs; shallow boundaries and future timestamps are not used as age
+evidence. It is replayed through the normal parse and validation pipeline on
+full runs only, and only while `xray_enabled`, `xray_required`,
+`xray_drop_unsupported` are true and `fail_open_on_low_alive` is false.
+Reserve candidates enter as synthetic `published-history-*` sources, so they
+share the strict liveness and quality checks but do not create source-health
+records or source bans. Raw links never go into `run-summary.json`.
+
+`run-summary.json` gains a `continuity` object keyed by output role with
+`file`, `previous_count`, `previous_at`, `stale_hours`, `reserve_candidates`,
+`updated_this_run`, `published_at`, `age_minutes`, `stale`, `age_known`,
+`drop_held`, `confirmable`, `drop_confirmed` and `recent_counts`. After
+publication, changed subscription files are marked fresh; unchanged or
+withheld files keep the age of their last commit, and a file older than
+`stale_after_hours` is logged and flagged in Telegram (both as a notice under
+its normal line and inside the held-file text).
+
+A drop of more than half against the previous published count for the same
+file is held: only metadata is published, and the previous subscription stays
+live. Holding repeats until two comparable, conclusive runs for that same file
+agree (the same `previous_count` and `previous_at`, with the new run not
+another >50% drop); the validation source must not be fail-open, `no_proxies`
+or entirely no-verdict. `publish.withheld` names the held paths and
+`publish.state` is `metadata_only` when only metadata changed. A `Mix` file kept
+from a previous run is never shown as `Mix 0/48`.
+
+No-verdict outcomes are reported separately from checked/dead configs:
+`.validation.lists.<list>.xray_no_verdict` and `singbox_no_verdict` are the
+unprobed remainder, and `xray_no_verdict_reasons` / `singbox_no_verdict_reasons`
+count causes (`timeout`, `dns`, `port`, `startup`, `process_exited`,
+`process_cleanup`, `budget`, `budget_full`, `unsupported`, `malformed_proxy`,
+`proxy_identity`, `address_filtered`, `early_stop`, `cancelled`, `exception`,
+`unknown`). Attempt diagnostics are stored alongside them:
+`{xray,singbox}_attempts`, `*_attempt_results`, and
+`*_recovered_after_inconclusive`. Transient reasons (`timeout`, `dns`, `port`,
+`startup`, `process_exited`, `process_cleanup`) are retried only within the
+existing attempts, per-config ceiling and stage deadline, rotating the proxy;
+a timeout also switches the transfer download to its fallback server, updates
+`pinned_offset` and spends the dead-attempt allowance. Non-retryable causes
+produce an immediate no-verdict. `report.py` prints the total no-verdict count
+and its top causes under the validation line, while Telegram never counts
+no-verdict as alive or as proof of a dead endpoint.
+
+The publication GitHub API preflight retries failed DNS lookups up to four
+times with a 0.5 s delay; a resolved private address remains terminal and a
+persistent DNS failure still exits `3`.
 
 ## Degraded runs and same-content outputs
 

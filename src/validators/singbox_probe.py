@@ -36,7 +36,6 @@ from src.validators.address_guard import (
     resolve_pinned_addresses,
 )
 from src.validators.transfer_probe import (
-    TRANSFER_PROBE_URL,
     TRANSFER_PROBE_URLS,
     is_transfer_reconnect,
     transfer_attempt_urls,
@@ -45,9 +44,11 @@ from src.validators.xray_probe import (
     _DEFAULT_ACCEPTED_STATUS_CODES,
     _PROBE_TIMEOUT_FRACTION,
     _PROBE_TIMEOUTS_TO_BAIL,
+    _RETRYABLE_NO_VERDICT_REASONS,
     _attach_probe_to_job,
     _child_env,
     _close_probe_logs,
+    _collect_no_verdict_stats,
     _free_local_port,
     _https_probe_response,
     _https_transfer_reconnect,
@@ -57,7 +58,6 @@ from src.validators.xray_probe import (
     _normalize_probe_urls,
     _NoVerdictError,
     _probe_output_secrets,
-    _ProbeTimeoutError,
     _quarantine_local_port,
     _raise_if_timeout_only,
     _reject_malformed_dial_proxy,
@@ -459,7 +459,8 @@ async def singbox_probe_check(
             per_config_timeout,
         )
         raise _NoVerdictError(
-            f"per-config ceiling {per_config_timeout}s exceeded"
+            f"per-config ceiling {per_config_timeout}s exceeded",
+            reason="budget",
         ) from None
 
 
@@ -503,7 +504,7 @@ async def _singbox_probe_check_body(
                 cfg.address,
                 cfg.port,
             )
-            raise _NoVerdictError("DNS pin failed")
+            raise _NoVerdictError("DNS pin failed", reason="dns")
     else:
         pinned_addresses = [None]
 
@@ -549,7 +550,7 @@ async def _singbox_probe_pinned(
         socks_port = _free_local_port()
     except OSError as exc:
         logger.warning("Cannot reserve a local SOCKS port for sing-box: %s", exc)
-        raise _NoVerdictError("no free local port") from exc
+        raise _NoVerdictError("no free local port", reason="port") from exc
 
     # Set when the child could not be confirmed gone: the verdict is discarded
     # and the port number stays reserved (see _terminate_probe_process).
@@ -563,7 +564,10 @@ async def _singbox_probe_pinned(
             allow_insecure_tls=allow_insecure_tls,
         )
         if sb_config is None:
-            raise _NoVerdictError("cannot build sing-box config")
+            raise _NoVerdictError(
+                "cannot build sing-box config",
+                reason="unsupported",
+            )
 
         urls = _normalize_probe_urls(None, probe_urls)
         required_successes = min(len(urls), max(1, min_probe_successes))
@@ -602,7 +606,9 @@ async def _singbox_probe_pinned(
                 job.close()
                 _close_probe_logs(err_fh, out_fh)
                 logger.warning("Cannot start sing-box from %s: %s", singbox_path, exc)
-                raise _NoVerdictError("cannot start sing-box") from exc
+                raise _NoVerdictError(
+                    "cannot start sing-box", reason="startup"
+                ) from exc
             except BaseException:
                 # Cancellation / non-OSError leaked the handles (and the temp dir
                 # on Windows): the closing `finally` belongs to the next block.
@@ -615,7 +621,7 @@ async def _singbox_probe_pinned(
                 if not await _wait_for_port(socks_port, startup_timeout, proc=proc):
                     _log_probe_stderr(err_fh, tool="sing-box", secrets=secrets)
                     _log_probe_stdout(out_fh, tool="sing-box", secrets=secrets)
-                    raise _NoVerdictError("sing-box startup failed")
+                    raise _NoVerdictError("sing-box startup failed", reason="startup")
                 successes = 0
                 failures_allowed = len(urls) - required_successes
                 failures = 0
@@ -655,7 +661,10 @@ async def _singbox_probe_pinned(
                         # the temp dir and its output go away.
                         _log_probe_stderr(err_fh, tool="sing-box", secrets=secrets)
                         _log_probe_stdout(out_fh, tool="sing-box", secrets=secrets)
-                        raise _NoVerdictError("sing-box exited during probe")
+                        raise _NoVerdictError(
+                            "sing-box exited during probe",
+                            reason="process_exited",
+                        )
                     if after_transfer and reconnect_latency is None:
                         raise _TransferReconnectError(
                             "sing-box transfer succeeded but neither reconnect verified"
@@ -729,7 +738,10 @@ async def _singbox_probe_pinned(
                 cfg.port,
                 socks_port,
             )
-            raise _NoVerdictError("sing-box process did not confirm termination")
+            raise _NoVerdictError(
+                "sing-box process did not confirm termination",
+                reason="process_cleanup",
+            )
         return verdict
     finally:
         # Never hand a number back that the child may still be listening on:
@@ -763,6 +775,7 @@ async def validate_configs_singbox(
     per_config_timeout: float | None = None,
     per_config_deadlines: dict[int, float] | None = None,
     allow_insecure_tls: bool = False,
+    stats: dict[str, Any] | None = None,
 ) -> list[Config]:
     """Return QUIC configs that pass a real HTTPS probe through sing-box.
 
@@ -789,22 +802,41 @@ async def validate_configs_singbox(
     if not configs:
         return []
 
-    configs = await filter_public_configs(
-        configs,
-        stage="sing-box probe",
-        check_hostnames=check_hostnames,
-        resolve_timeout=resolve_timeout,
-    )
-    if not configs:
-        return []
-    # Blocking filesystem scan — off the event loop (see xray_probe).
-    await asyncio.to_thread(_sweep_stale_probe_dirs)
-
-    for cfg in configs:
+    input_configs = configs
+    for cfg in input_configs:
         cfg.xray_was_checked = False
         # None = no verdict yet (see xray_probe: False turned
         # budget-skipped candidates into health-history failures).
         cfg.is_alive = None
+        # Default for a task that never starts; every path that knows a more
+        # specific cause overwrites it below.
+        cfg.xray_no_verdict_reason = "early_stop"
+    public_configs = await filter_public_configs(
+        input_configs,
+        stage="sing-box probe",
+        check_hostnames=check_hostnames,
+        resolve_timeout=resolve_timeout,
+    )
+    if len(public_configs) != len(input_configs):
+        kept_ids = {id(cfg) for cfg in public_configs}
+        for cfg in input_configs:
+            if id(cfg) not in kept_ids:
+                cfg.xray_no_verdict_reason = "address_filtered"
+    configs = public_configs
+    if not configs:
+        _collect_no_verdict_stats(stats, input_configs)
+        return []
+    # Blocking filesystem scan — off the event loop (see xray_probe).
+    await asyncio.to_thread(_sweep_stale_probe_dirs)
+
+    def _bump(section: str, key: str) -> None:
+        if stats is not None:
+            bucket = stats.setdefault(section, {})
+            bucket[key] = bucket.get(key, 0) + 1
+
+    def _count_attempt() -> None:
+        if stats is not None:
+            stats["attempts"] = stats.get("attempts", 0) + 1
 
     semaphore = asyncio.Semaphore(max(1, concurrency))
     alive: list[Config] = []
@@ -842,6 +874,7 @@ async def validate_configs_singbox(
                 budget_skipped += 1
                 cfg.xray_was_checked = False
                 cfg.is_alive = None
+                cfg.xray_no_verdict_reason = "budget"
                 return
             config_deadline: float | None = None
             if per_config_deadlines is not None:
@@ -867,7 +900,9 @@ async def validate_configs_singbox(
             attempt_successes = 0
             attempt_failures = 0
             download_failures = 0
-            transfer_timeouts = 0
+            timeout_attempts = 0
+            no_verdict_attempts = 0
+            inconclusive_reason = ""
             reconnect_unverified = False
             successful_latencies: list[float] = []
             attempt_proxies = (
@@ -893,11 +928,19 @@ async def validate_configs_singbox(
                 if done_event.is_set():
                     cfg.xray_was_checked = False
                     cfg.is_alive = None
+                    cfg.xray_no_verdict_reason = "early_stop"
+                    return
+                if deadline is not None and time.monotonic() >= deadline:
+                    cfg.xray_was_checked = False
+                    cfg.is_alive = None
+                    cfg.xray_no_verdict_reason = "budget"
+                    no_verdict_count += 1
                     return
                 remaining = remaining_budget()
                 if remaining is not None and remaining <= 0:
                     cfg.xray_was_checked = False
                     cfg.is_alive = None
+                    cfg.xray_no_verdict_reason = "budget"
                     no_verdict_count += 1
                     return
                 dial_proxy_url = _next_dial_proxy(attempt_index)
@@ -913,9 +956,11 @@ async def validate_configs_singbox(
                     )
                     cfg.xray_was_checked = False
                     cfg.is_alive = None
+                    cfg.xray_no_verdict_reason = "malformed_proxy"
                     no_verdict_count += 1
                     unusable_proxy_no_verdict += 1
                     return
+                _count_attempt()
                 try:
                     probe_latency = await singbox_probe_check(
                         cfg,
@@ -929,35 +974,45 @@ async def validate_configs_singbox(
                         timeout=timeout,
                         startup_timeout=startup_timeout,
                         pin_address=check_hostnames,
-                        pinned_offset=transfer_timeouts,
+                        pinned_offset=timeout_attempts,
                         resolve_timeout=resolve_timeout,
                         per_config_timeout=remaining,
                         allow_insecure_tls=allow_insecure_tls,
                     )
                 except _MalformedDialProxyError as exc:
                     # The dial proxy itself is unusable: try the next one.
+                    _bump("attempt_results", "malformed_proxy")
                     unusable_proxies.add(exc.proxy_url)
                     malformed_skips += 1
                     continue
                 except _TransferReconnectError:
+                    _bump("attempt_results", "reconnect_unverified")
                     reconnect_unverified = True
                     attempt_failures += 1
                     if attempt_failures > failures_allowed:
                         break
                     continue
                 except _NoVerdictError as exc:
-                    if not isinstance(exc, _ProbeTimeoutError) or (
-                        TRANSFER_PROBE_URL not in probe_targets
-                    ):
+                    _bump("attempt_results", "no_verdict")
+                    if exc.reason not in _RETRYABLE_NO_VERDICT_REASONS:
                         cfg.xray_was_checked = False
                         cfg.is_alive = None
+                        cfg.xray_no_verdict_reason = exc.reason
                         no_verdict_count += 1
                         return
-                    # Match Xray: retry a stalled transfer within the attempt
-                    # budget, without counting it as evidence of a dead node.
-                    transfer_timeouts += 1
-                    probe_latency = None
+                    # Match Xray: a transient timeout or startup/DNS hiccup
+                    # spends another bounded attempt through the next proxy.
+                    inconclusive_reason = exc.reason
+                    no_verdict_attempts += 1
+                    if exc.reason == "timeout":
+                        timeout_attempts += 1
+                        download_failures += 1
+                        attempt_failures += 1
+                        if attempt_failures > failures_allowed:
+                            break
+                    continue
                 if probe_latency is not None:
+                    _bump("attempt_results", "success")
                     raw_ms = float(probe_latency) * 1000.0
                     try:
                         baseline = (
@@ -975,16 +1030,20 @@ async def validate_configs_singbox(
                         break
                     continue
 
+                _bump("attempt_results", "dead")
                 attempt_failures += 1
                 download_failures += 1
                 if attempt_failures > failures_allowed:
                     break
 
             if (
-                transfer_timeouts or reconnect_unverified
+                no_verdict_attempts or reconnect_unverified
             ) and attempt_successes < required_attempts:
                 cfg.xray_was_checked = False
                 cfg.is_alive = None
+                cfg.xray_no_verdict_reason = (
+                    inconclusive_reason if no_verdict_attempts else "reconnect"
+                )
                 no_verdict_count += 1
                 return
             if malformed_skips >= attempts:
@@ -999,6 +1058,7 @@ async def validate_configs_singbox(
                 )
                 cfg.xray_was_checked = False
                 cfg.is_alive = None
+                cfg.xray_no_verdict_reason = "malformed_proxy"
                 no_verdict_count += 1
                 unusable_proxy_no_verdict += 1
                 return
@@ -1018,6 +1078,15 @@ async def validate_configs_singbox(
                 mid = len(successful_latencies) // 2
                 cfg.latency_ms = successful_latencies[mid]
             cfg.is_alive = attempt_successes >= required_attempts
+            cfg.xray_no_verdict_reason = None
+            if (
+                cfg.is_alive
+                and (timeout_attempts or no_verdict_attempts)
+                and stats is not None
+            ):
+                stats["recovered_after_inconclusive"] = (
+                    stats.get("recovered_after_inconclusive", 0) + 1
+                )
             done_count += 1
             if not cfg.is_alive:
                 return
@@ -1075,7 +1144,10 @@ async def validate_configs_singbox(
         if isinstance(result, BaseException):
             cfg.xray_was_checked = False
             cfg.is_alive = None
-            if not isinstance(result, asyncio.CancelledError):
+            if isinstance(result, asyncio.CancelledError):
+                cfg.xray_no_verdict_reason = "cancelled"
+            else:
+                cfg.xray_no_verdict_reason = "exception"
                 logger.warning(
                     "sing-box probe of %s:%s raised %s: %s",
                     cfg.address,
@@ -1083,6 +1155,7 @@ async def validate_configs_singbox(
                     type(result).__name__,
                     result,
                 )
+    _collect_no_verdict_stats(stats, input_configs)
     logger.info(
         "sing-box stage finished: %d/%d checked, %d alive%s%s.",
         done_count,

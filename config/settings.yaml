@@ -433,6 +433,10 @@ publisher:
   # one documented exception: their placeholder is published on purpose, since
   # that is what stops serving a country that disappeared remotely.
   min_publish_configs: 10
+  # Replay published split revisions through strict validation on full runs.
+  # Zero disables the reserve. No raw links go into the run summary.
+  history_hours: 48
+  stale_after_hours: 6
 
 # --- Telegram ---
 telegram:

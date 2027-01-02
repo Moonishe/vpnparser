@@ -126,7 +126,8 @@ jobs:
           # build. The guard above checks the event ref, not the checked-out
           # SHA, so it did not close this gap.
           ref: ${{ github.sha }}
-          fetch-depth: 1
+          # 48h of scheduled runs including summary follow-up commits.
+          fetch-depth: 160
           persist-credentials: false
 
       - name: Verify the checkout matches the validated commit

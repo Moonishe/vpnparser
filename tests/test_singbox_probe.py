@@ -1620,3 +1620,139 @@ async def test_singbox_corrupt_proxy_baseline_does_not_crash_stage(monkeypatch) 
         )
     assert len(result) == 1
     assert cfg.latency_ms == 400.0
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "reason",
+    ["timeout", "dns", "port", "startup", "process_exited", "process_cleanup"],
+)
+async def test_validate_singbox_retries_retryable_no_verdict_on_next_proxy(
+    monkeypatch, reason
+) -> None:
+    _patch_validate_prelude(monkeypatch)
+    cfg = Config("hysteria2", "93.184.216.34", 443, "secret")
+    proxies = ["socks5://p1:1080", "socks5://p2:1080"]
+    used: list[str | None] = []
+    offsets: list[int] = []
+
+    async def _probe(_cfg, **kwargs):
+        used.append(kwargs["dial_proxy_url"])
+        offsets.append(kwargs["pinned_offset"])
+        if len(used) == 1:
+            if reason == "timeout":
+                raise sb._NoVerdictError("stalled", reason="timeout")
+            raise sb._NoVerdictError("transient", reason=reason)
+        return 0.4
+
+    monkeypatch.setattr(sb, "singbox_probe_check", _probe)
+    monkeypatch.setattr(
+        sb,
+        "_rotated_proxy_urls_for_config",
+        lambda _cfg, _urls: list(proxies),
+    )
+    stats: dict[str, object] = {}
+    result = await sb.validate_configs_singbox(
+        [cfg],
+        singbox_path="/x",
+        attempts_per_config=2,
+        min_attempt_successes=1,
+        probe_proxy_urls=proxies,
+        probe_via_proxies=True,
+        stats=stats,
+    )
+    assert result == [cfg]
+    assert used == proxies
+    assert offsets == ([0, 1] if reason == "timeout" else [0, 0])
+    assert cfg.is_alive is True
+    assert cfg.xray_no_verdict_reason is None
+    assert stats["attempts"] == 2
+    assert stats["attempt_results"] == {"no_verdict": 1, "success": 1}
+    assert stats["recovered_after_inconclusive"] == 1
+    assert stats["no_verdict_reasons"] == {}
+
+
+@pytest.mark.asyncio
+async def test_validate_singbox_exhausted_retryable_no_verdict_sets_reason(
+    monkeypatch,
+) -> None:
+    _patch_validate_prelude(monkeypatch)
+    cfg = Config("hysteria2", "93.184.216.34", 443, "secret")
+    probe = AsyncMock(side_effect=sb._NoVerdictError("dns", reason="dns"))
+    monkeypatch.setattr(sb, "singbox_probe_check", probe)
+    stats: dict[str, object] = {}
+    assert (
+        await sb.validate_configs_singbox(
+            [cfg],
+            singbox_path="/x",
+            attempts_per_config=3,
+            min_attempt_successes=2,
+            stats=stats,
+        )
+        == []
+    )
+    assert probe.await_count == 3
+    assert cfg.xray_was_checked is False
+    assert cfg.is_alive is None
+    assert cfg.xray_no_verdict_reason == "dns"
+    assert stats["attempts"] == 3
+    assert stats["attempt_results"] == {"no_verdict": 3}
+    assert stats["no_verdict_reasons"] == {"dns": 1}
+    assert "recovered_after_inconclusive" not in stats
+
+
+@pytest.mark.asyncio
+async def test_validate_singbox_non_retryable_no_verdict_stops_immediately(
+    monkeypatch,
+) -> None:
+    _patch_validate_prelude(monkeypatch)
+    cfg = Config("hysteria2", "93.184.216.34", 443, "secret")
+    probe = AsyncMock(
+        side_effect=sb._NoVerdictError("unsupported", reason="unsupported")
+    )
+    monkeypatch.setattr(sb, "singbox_probe_check", probe)
+    stats: dict[str, object] = {}
+    assert (
+        await sb.validate_configs_singbox(
+            [cfg],
+            singbox_path="/x",
+            attempts_per_config=3,
+            stats=stats,
+        )
+        == []
+    )
+    assert probe.await_count == 1
+    assert cfg.xray_no_verdict_reason == "unsupported"
+    assert stats["no_verdict_reasons"] == {"unsupported": 1}
+
+
+@pytest.mark.asyncio
+async def test_validate_singbox_stops_retries_at_stage_deadline(monkeypatch) -> None:
+    _patch_validate_prelude(monkeypatch)
+    cfg = Config("hysteria2", "93.184.216.34", 443, "secret")
+    clock = ManualClock(start=0.0)
+    monkeypatch.setattr(sb, "time", clock)
+    calls = 0
+
+    async def _probe(_cfg, **_kwargs):
+        nonlocal calls
+        calls += 1
+        clock.advance(2.0)
+        raise sb._NoVerdictError("dns", reason="dns")
+
+    monkeypatch.setattr(sb, "singbox_probe_check", _probe)
+    stats: dict[str, object] = {}
+    result = await sb.validate_configs_singbox(
+        [cfg],
+        singbox_path="/x",
+        attempts_per_config=3,
+        deadline=1.0,
+        stats=stats,
+    )
+    assert result == []
+    assert calls == 1
+    assert cfg.xray_was_checked is False
+    assert cfg.is_alive is None
+    assert cfg.xray_no_verdict_reason == "budget"
+    assert stats["attempts"] == 1
+    assert stats["no_verdict_reasons"] == {"budget": 1}

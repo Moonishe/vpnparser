@@ -49,7 +49,6 @@ from src.validators.address_guard import (
 from src.validators.transfer_probe import (
     RECONNECT_FALLBACK_URL,
     TRANSFER_FALLBACK_URL,
-    TRANSFER_PROBE_URL,
     TRANSFER_PROBE_URLS,
     TRANSFER_RANGE,
     is_transfer_reconnect,
@@ -128,13 +127,38 @@ class _NoVerdictError(Exception):
     records nothing instead of a false failure.
     """
 
+    def __init__(self, message: str = "", *, reason: str = "unknown") -> None:
+        super().__init__(message)
+        self.reason = reason
+
 
 class _ProbeTimeoutError(_NoVerdictError):
     """A tunnel started, but its failed HTTPS requests all timed out."""
 
+    def __init__(self, message: str = "") -> None:
+        super().__init__(message, reason="timeout")
+
 
 class _TransferReconnectError(_NoVerdictError):
     """The tunnel transferred data, but neither reconnect endpoint verified."""
+
+    def __init__(self, message: str = "") -> None:
+        super().__init__(message, reason="reconnect")
+
+
+# Bounded retries are only safe for failures that say nothing about the
+# server itself. A broken link, unsupported transport or exhausted budget
+# must keep its immediate no-verdict outcome.
+_RETRYABLE_NO_VERDICT_REASONS = frozenset(
+    {
+        "timeout",
+        "dns",
+        "port",
+        "startup",
+        "process_exited",
+        "process_cleanup",
+    }
+)
 
 
 class _MalformedDialProxyError(Exception):
@@ -1847,7 +1871,8 @@ async def xray_probe_check(
             per_config_timeout,
         )
         raise _NoVerdictError(
-            f"per-config ceiling {per_config_timeout}s exceeded"
+            f"per-config ceiling {per_config_timeout}s exceeded",
+            reason="budget",
         ) from None
 
 
@@ -1896,7 +1921,10 @@ async def _xray_probe_check_body(
             cfg.address,
             cfg.port,
         )
-        raise _NoVerdictError("Xray-core cannot skip certificate verification")
+        raise _NoVerdictError(
+            "Xray-core cannot skip certificate verification",
+            reason="unsupported",
+        )
 
     pinned_addresses: list[str | None] = []
     if pin_address:
@@ -1913,7 +1941,7 @@ async def _xray_probe_check_body(
                 cfg.address,
                 cfg.port,
             )
-            raise _NoVerdictError("DNS pin failed")
+            raise _NoVerdictError("DNS pin failed", reason="dns")
     else:
         pinned_addresses = [None]
 
@@ -1970,7 +1998,7 @@ async def _xray_probe_pinned(
         socks_port = _free_local_port()
     except OSError as exc:
         logger.warning("Cannot reserve a local SOCKS port for the Xray probe: %s", exc)
-        raise _NoVerdictError("no free local port") from exc
+        raise _NoVerdictError("no free local port", reason="port") from exc
 
     # Set when the child could not be confirmed gone: the verdict is then
     # discarded and the port number stays reserved (see _terminate_probe_process).
@@ -1989,7 +2017,7 @@ async def _xray_probe_pinned(
             allow_insecure_tls=allow_insecure_tls,
         )
         if xray_config is None:
-            raise _NoVerdictError("cannot build xray config")
+            raise _NoVerdictError("cannot build xray config", reason="unsupported")
 
         urls = _normalize_probe_urls(probe_url, probe_urls)
         required_successes = min(len(urls), max(1, min_probe_successes))
@@ -2032,7 +2060,7 @@ async def _xray_probe_pinned(
                 job.close()
                 _close_probe_logs(err_fh, out_fh)
                 logger.warning("Cannot start Xray from %s: %s", xray_path, exc)
-                raise _NoVerdictError("cannot start xray") from exc
+                raise _NoVerdictError("cannot start xray", reason="startup") from exc
             except BaseException:
                 # Cancellation / any non-OSError here used to leak the handles
                 # (and with them the temp dir on Windows) because the closing
@@ -2046,7 +2074,7 @@ async def _xray_probe_pinned(
                 if not await _wait_for_port(socks_port, startup_timeout, proc=proc):
                     _log_probe_stderr(err_fh, tool="Xray", secrets=secrets)
                     _log_probe_stdout(out_fh, tool="Xray", secrets=secrets)
-                    raise _NoVerdictError("xray startup failed")
+                    raise _NoVerdictError("xray startup failed", reason="startup")
                 successes = 0
                 failures_allowed = len(urls) - required_successes
                 failures = 0
@@ -2091,7 +2119,10 @@ async def _xray_probe_pinned(
                         # the temp dir and its output go away.
                         _log_probe_stderr(err_fh, tool="Xray", secrets=secrets)
                         _log_probe_stdout(out_fh, tool="Xray", secrets=secrets)
-                        raise _NoVerdictError("xray exited during probe")
+                        raise _NoVerdictError(
+                            "xray exited during probe",
+                            reason="process_exited",
+                        )
                     if after_transfer and reconnect_latency is None:
                         raise _TransferReconnectError(
                             "Xray transfer succeeded but neither reconnect verified"
@@ -2177,7 +2208,10 @@ async def _xray_probe_pinned(
                 cfg.port,
                 socks_port,
             )
-            raise _NoVerdictError("xray process did not confirm termination")
+            raise _NoVerdictError(
+                "xray process did not confirm termination",
+                reason="process_cleanup",
+            )
         return verdict
     finally:
         # Never hand a number back that the child may still be listening on:
@@ -2187,6 +2221,27 @@ async def _xray_probe_pinned(
             _quarantine_local_port(socks_port)
         else:
             _release_local_port(socks_port)
+
+
+def _collect_no_verdict_stats(
+    stats: dict[str, Any] | None,
+    configs: list[Config],
+) -> None:
+    if stats is None:
+        return
+    counts: dict[str, int] = {}
+    for cfg in configs:
+        if cfg.xray_was_checked:
+            continue
+        reason = getattr(cfg, "xray_no_verdict_reason", "unknown") or "unknown"
+        counts[reason] = counts.get(reason, 0) + 1
+    # A shared stats dict spans fresh/retry/stale passes: keep every pass's
+    # no-verdict outcome instead of overwriting the previous counts.
+    existing = stats.get("no_verdict_reasons")
+    merged = dict(existing) if isinstance(existing, dict) else {}
+    for reason, count in counts.items():
+        merged[reason] = int(merged.get(reason, 0)) + count
+    stats["no_verdict_reasons"] = dict(sorted(merged.items()))
 
 
 async def validate_configs_xray(
@@ -2216,6 +2271,7 @@ async def validate_configs_xray(
     per_config_timeout: float | None = None,
     per_config_deadlines: dict[int, float] | None = None,
     allow_insecure_tls: bool = False,
+    stats: dict[str, Any] | None = None,
 ) -> list[Config]:
     """Return configs that can pass a real HTTPS probe through Xray.
 
@@ -2244,27 +2300,49 @@ async def validate_configs_xray(
             verification reaches the probe at all. The child gets no bypass
             flag — Xray-core 26.x removed ``allowInsecure`` — so such a config
             gets no verdict instead of a false "dead".
+        stats: Optional mutable aggregate for attempt, retry and no-verdict
+            outcomes. Every config without a verdict also carries its reason
+            on ``cfg.xray_no_verdict_reason`` for the caller's summary.
     """
     if not configs:
         return []
 
-    configs = await filter_public_configs(
-        configs,
-        stage="Xray probe",
-        check_hostnames=check_hostnames,
-        resolve_timeout=resolve_timeout,
-    )
-    if not configs:
-        return []
-    # Blocking filesystem scan — off the event loop.
-    await asyncio.to_thread(_sweep_stale_probe_dirs)
-
-    for cfg in configs:
+    input_configs = configs
+    for cfg in input_configs:
         cfg.xray_was_checked = False
         # None = no verdict yet. False here used to turn every
         # budget-skipped/cancelled candidate into a health-history
         # failure via the shared probe_log (which holds references).
         cfg.is_alive = None
+        # Default for a task that never starts; every path that knows a more
+        # specific cause overwrites it below.
+        cfg.xray_no_verdict_reason = "early_stop"
+    public_configs = await filter_public_configs(
+        input_configs,
+        stage="Xray probe",
+        check_hostnames=check_hostnames,
+        resolve_timeout=resolve_timeout,
+    )
+    if len(public_configs) != len(input_configs):
+        kept_ids = {id(cfg) for cfg in public_configs}
+        for cfg in input_configs:
+            if id(cfg) not in kept_ids:
+                cfg.xray_no_verdict_reason = "address_filtered"
+    configs = public_configs
+    if not configs:
+        _collect_no_verdict_stats(stats, input_configs)
+        return []
+    # Blocking filesystem scan — off the event loop.
+    await asyncio.to_thread(_sweep_stale_probe_dirs)
+
+    def _bump(section: str, key: str) -> None:
+        if stats is not None:
+            bucket = stats.setdefault(section, {})
+            bucket[key] = bucket.get(key, 0) + 1
+
+    def _count_attempt() -> None:
+        if stats is not None:
+            stats["attempts"] = stats.get("attempts", 0) + 1
 
     semaphore = asyncio.Semaphore(max(1, concurrency))
     alive: list[Config] = []
@@ -2403,6 +2481,7 @@ async def validate_configs_xray(
                 budget_skipped += 1
                 cfg.xray_was_checked = False
                 cfg.is_alive = None
+                cfg.xray_no_verdict_reason = "budget"
                 return
             config_deadline: float | None = None
             if per_config_deadlines is not None:
@@ -2428,7 +2507,9 @@ async def validate_configs_xray(
             attempt_successes = 0
             attempt_failures = 0
             download_failures = 0
-            transfer_timeouts = 0
+            timeout_attempts = 0
+            no_verdict_attempts = 0
+            inconclusive_reason = ""
             reconnect_unverified = False
             successful_latencies: list[float] = []
             cfg.xray_attempt_successes = 0
@@ -2449,6 +2530,7 @@ async def validate_configs_xray(
                 )
                 cfg.xray_was_checked = False
                 cfg.is_alive = None
+                cfg.xray_no_verdict_reason = "proxy_identity"
                 no_verdict_count += 1
                 return
             # Pool entries no builder can use. They are collected here instead of
@@ -2476,11 +2558,19 @@ async def validate_configs_xray(
                     # history records no verdict it never earned.
                     cfg.xray_was_checked = False
                     cfg.is_alive = None
+                    cfg.xray_no_verdict_reason = "early_stop"
+                    return
+                if budget_deadline is not None and time.monotonic() >= budget_deadline:
+                    cfg.xray_was_checked = False
+                    cfg.is_alive = None
+                    cfg.xray_no_verdict_reason = "budget"
+                    no_verdict_count += 1
                     return
                 remaining = remaining_budget()
                 if remaining is not None and remaining <= 0:
                     cfg.xray_was_checked = False
                     cfg.is_alive = None
+                    cfg.xray_no_verdict_reason = "budget"
                     no_verdict_count += 1
                     return
                 dial_proxy_url = _next_dial_proxy(attempt_index)
@@ -2497,9 +2587,11 @@ async def validate_configs_xray(
                     )
                     cfg.xray_was_checked = False
                     cfg.is_alive = None
+                    cfg.xray_no_verdict_reason = "malformed_proxy"
                     no_verdict_count += 1
                     unusable_proxy_no_verdict += 1
                     return
+                _count_attempt()
                 try:
                     probe_latency = await xray_probe_check(
                         cfg,
@@ -2523,7 +2615,7 @@ async def validate_configs_xray(
                         timeout=timeout,
                         startup_timeout=startup_timeout,
                         pin_address=check_hostnames,
-                        pinned_offset=transfer_timeouts,
+                        pinned_offset=timeout_attempts,
                         resolve_timeout=resolve_timeout,
                         # A per-config ceiling keeps one slow URL chain from
                         # holding a stage semaphore slot for minutes; the
@@ -2534,28 +2626,43 @@ async def validate_configs_xray(
                 except _MalformedDialProxyError as exc:
                     # The dial proxy itself is unusable: skip it and try the
                     # next one instead of abandoning the remaining attempts.
+                    _bump("attempt_results", "malformed_proxy")
                     unusable_proxies.add(exc.proxy_url)
                     malformed_skips += 1
                     continue
                 except _TransferReconnectError:
+                    _bump("attempt_results", "reconnect_unverified")
                     reconnect_unverified = True
                     attempt_failures += 1
                     if attempt_failures > failures_allowed:
                         break
                     continue
                 except _NoVerdictError as exc:
-                    if not isinstance(exc, _ProbeTimeoutError) or (
-                        TRANSFER_PROBE_URL not in probe_targets
-                    ):
+                    _bump("attempt_results", "no_verdict")
+                    if exc.reason not in _RETRYABLE_NO_VERDICT_REASONS:
                         cfg.xray_was_checked = False
                         cfg.is_alive = None
+                        cfg.xray_no_verdict_reason = exc.reason
                         no_verdict_count += 1
                         return
-                    # A stalled download spends one attempt. A later pair of
-                    # successful reconnects can still prove the tunnel works.
-                    transfer_timeouts += 1
-                    probe_latency = None
+                    # One timeout or startup/DNS hiccup says nothing about the
+                    # server. Spend another bounded attempt through the next
+                    # rotated proxy; the loop and budget checks cap the total.
+                    inconclusive_reason = exc.reason
+                    no_verdict_attempts += 1
+                    if exc.reason == "timeout":
+                        timeout_attempts += 1
+                        # A stalled download keeps the transfer semantics: it
+                        # switches to the fallback server and spends the dead
+                        # attempt allowance, so a run of timeouts still stops
+                        # inside the existing attempt budget.
+                        download_failures += 1
+                        attempt_failures += 1
+                        if attempt_failures > failures_allowed:
+                            break
+                    continue
                 if probe_latency is not None:
+                    _bump("attempt_results", "success")
                     raw_ms = float(probe_latency) * 1000.0
                     # A via-proxy latency includes the proxy's own dial hop;
                     # subtracting its health baseline keeps the quality stage
@@ -2578,17 +2685,21 @@ async def validate_configs_xray(
                         break
                     continue
 
+                _bump("attempt_results", "dead")
                 attempt_failures += 1
                 download_failures += 1
                 if attempt_failures > failures_allowed:
                     break
 
             if (
-                transfer_timeouts or reconnect_unverified
+                no_verdict_attempts or reconnect_unverified
             ) and attempt_successes < required_attempts:
                 # Inconclusive attempts must never poison the health history.
                 cfg.xray_was_checked = False
                 cfg.is_alive = None
+                cfg.xray_no_verdict_reason = (
+                    inconclusive_reason if no_verdict_attempts else "reconnect"
+                )
                 no_verdict_count += 1
                 return
             if malformed_skips >= attempts:
@@ -2603,12 +2714,14 @@ async def validate_configs_xray(
                 )
                 cfg.xray_was_checked = False
                 cfg.is_alive = None
+                cfg.xray_no_verdict_reason = "malformed_proxy"
                 no_verdict_count += 1
                 unusable_proxy_no_verdict += 1
                 return
 
             ok = attempt_successes >= required_attempts
             proxy_successes = 0
+            proxy_inconclusive_reason = ""
             required_proxy_successes = max(0, min_proxy_successes)
             # With required_proxy_successes == 0 the requirement is already met,
             # so the loop would only burn one Xray startup per dead proxy.
@@ -2626,18 +2739,30 @@ async def validate_configs_xray(
                 ):
                     cfg.xray_was_checked = False
                     cfg.is_alive = None
+                    cfg.xray_no_verdict_reason = "proxy_identity"
                     no_verdict_count += 1
                     return
                 for proxy_url in _rotated_proxy_urls_for_config(
                     cfg,
                     eligible_proxy_urls,
                 ):
+                    if (
+                        budget_deadline is not None
+                        and time.monotonic() >= budget_deadline
+                    ):
+                        cfg.xray_was_checked = False
+                        cfg.is_alive = None
+                        cfg.xray_no_verdict_reason = "budget"
+                        no_verdict_count += 1
+                        return
                     remaining = remaining_budget()
                     if remaining is not None and remaining <= 0:
                         cfg.xray_was_checked = False
                         cfg.is_alive = None
+                        cfg.xray_no_verdict_reason = "budget"
                         no_verdict_count += 1
                         return
+                    _count_attempt()
                     try:
                         proxy_ok = (
                             await xray_probe_check(
@@ -2670,17 +2795,29 @@ async def validate_configs_xray(
                         # A pool entry no builder can use: skip it, the
                         # remaining proxies can still satisfy
                         # min_proxy_successes.
+                        _bump("attempt_results", "malformed_proxy")
                         unusable_proxies.add(exc.proxy_url)
                         continue
-                    except _NoVerdictError:
-                        cfg.xray_was_checked = False
-                        cfg.is_alive = None
-                        no_verdict_count += 1
-                        return
+                    except _NoVerdictError as exc:
+                        _bump("attempt_results", "no_verdict")
+                        if exc.reason not in _RETRYABLE_NO_VERDICT_REASONS:
+                            cfg.xray_was_checked = False
+                            cfg.is_alive = None
+                            cfg.xray_no_verdict_reason = exc.reason
+                            no_verdict_count += 1
+                            return
+                        # A transient failure through one proxy says nothing
+                        # about the config; try the next rotated proxy while
+                        # attempts and the per-config budget allow it.
+                        proxy_inconclusive_reason = exc.reason
+                        continue
                     if proxy_ok:
+                        _bump("attempt_results", "success")
                         proxy_successes += 1
                         if proxy_successes >= required_proxy_successes:
                             break
+                    else:
+                        _bump("attempt_results", "dead")
                 else:
                     # The pool held nothing but malformed entries: the config
                     # itself was never judged, so no verdict (not a failure).
@@ -2699,9 +2836,19 @@ async def validate_configs_xray(
                         )
                         cfg.xray_was_checked = False
                         cfg.is_alive = None
+                        cfg.xray_no_verdict_reason = "malformed_proxy"
                         no_verdict_count += 1
                         unusable_proxy_no_verdict += 1
                         return
+                if (
+                    proxy_successes < required_proxy_successes
+                    and proxy_inconclusive_reason
+                ):
+                    cfg.xray_was_checked = False
+                    cfg.is_alive = None
+                    cfg.xray_no_verdict_reason = proxy_inconclusive_reason
+                    no_verdict_count += 1
+                    return
                 ok = proxy_successes >= required_proxy_successes
 
             cfg.xray_attempt_successes = attempt_successes
@@ -2713,6 +2860,17 @@ async def validate_configs_xray(
                 mid = len(successful_latencies) // 2
                 cfg.latency_ms = successful_latencies[mid]
             cfg.is_alive = ok
+            cfg.xray_no_verdict_reason = None
+            if (
+                ok
+                and (
+                    timeout_attempts or no_verdict_attempts or proxy_inconclusive_reason
+                )
+                and stats is not None
+            ):
+                stats["recovered_after_inconclusive"] = (
+                    stats.get("recovered_after_inconclusive", 0) + 1
+                )
             done_count += 1
             if not ok:
                 return
@@ -2828,6 +2986,7 @@ async def validate_configs_xray(
             # early stop as a failed probe and move the config towards a ban.
             cfg.xray_was_checked = False
             cfg.is_alive = None
+            cfg.xray_no_verdict_reason = "cancelled"
             continue
         if isinstance(result, BaseException):
             # Without this the real reason (missing binary, permission error)
@@ -2839,6 +2998,7 @@ async def validate_configs_xray(
             # as the CancelledError branch above).
             cfg.xray_was_checked = False
             cfg.is_alive = None
+            cfg.xray_no_verdict_reason = "exception"
             logger.warning(
                 "Xray probe of %s:%s raised %s: %s",
                 cfg.address,
@@ -2846,6 +3006,7 @@ async def validate_configs_xray(
                 type(result).__name__,
                 result,
             )
+    _collect_no_verdict_stats(stats, input_configs)
     if max_alive > 0 and len(alive) > max_alive:
         # Probes already under way when the limit was reached still append
         # their result, so the stage could return more configs than it was

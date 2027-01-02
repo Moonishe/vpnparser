@@ -946,6 +946,43 @@ async def test_is_public_host_does_not_retry_a_resolved_private_host(
     assert calls == ["internal.example"]
 
 
+async def test_safe_public_url_retries_only_failed_resolution(monkeypatch) -> None:
+    """A transient DNS blip must not reject the GitHub API base preflight."""
+    calls: list[str] = []
+    sleeps: list[float] = []
+    answers: list[list[str] | None] = [
+        None,
+        None,
+        ["93.184.216.34"],
+        None,
+    ]
+
+    async def _resolve(host: str, *, timeout: float = 5.0) -> list[str] | None:
+        calls.append(host)
+        return answers.pop(0)
+
+    async def _sleep(delay: float) -> None:
+        sleeps.append(delay)
+
+    monkeypatch.setattr(net, "resolve_host_addresses", _resolve)
+    monkeypatch.setattr(net.asyncio, "sleep", _sleep)
+    assert await net.is_safe_public_url("https://api.github.com/") is True
+    assert calls == ["api.github.com"] * 3
+    assert sleeps == [0.5, 0.5]
+
+    calls.clear()
+    sleeps.clear()
+    answers[:] = [None, None, None, None]
+    assert await net.is_safe_public_url("https://api.github.com/") is False
+    assert calls == ["api.github.com"] * 4
+    assert sleeps == [0.5, 0.5, 0.5]
+
+    calls.clear()
+    answers[:] = [["10.0.0.5"]]
+    assert await net.is_safe_public_url("https://api.github.com/") is False
+    assert calls == ["api.github.com"]
+
+
 @pytest.mark.parametrize(
     ("url", "expected"),
     [

@@ -933,8 +933,14 @@ class TestUpdateSources:
             is_alive=False,
             source_name="published-whitelist",
         )
+        reserve = _make_config(
+            "reserve.example",
+            443,
+            is_alive=False,
+            source_name="published-history-blacklist",
+        )
         list_stats: dict = {}
-        h.update_sources([cfg], list_stats)
+        h.update_sources([cfg, reserve], list_stats)
         # No record created, nothing annotated: a full no-op for source stats.
         assert h.load()["sources"] == {}
         assert list_stats["sources"] == {}

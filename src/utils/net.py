@@ -690,7 +690,15 @@ async def is_safe_public_url(url: str, *, timeout: float = 5.0) -> bool:
     host = parts.hostname
     if not host:
         return False
-    return await is_public_host(host, timeout=timeout)
+    # Publication preflight runs once per client and a single resolver blip
+    # used to abort the whole batch after two quick attempts. Retry only
+    # failed lookups (resolved private answers stay terminal in is_public_host).
+    return await is_public_host(
+        host,
+        timeout=timeout,
+        attempts=4,
+        retry_delay=0.5,
+    )
 
 
 _MAX_PINNED_ADDRESSES = 4

@@ -782,11 +782,11 @@ class HealthHistory:
             record["last_seen"] = now
             record["last_alive"] = now if alive else int(record.get("last_alive") or 0)
             source_name = str(getattr(cfg, "source_name", "") or "")
-            # The fast-track revalidation rides under the synthetic names
-            # "published-blacklist"/"published-whitelist" (not real sources):
-            # overwriting the record would detach the config from the healthy
-            # source that found it and forfeit the source-health bonus.
-            # Empty names keep the previous source for the same reason.
+            # Synthetic sources (fast-track "published-*" and the recent
+            # publication reserve "published-history-*") are not real
+            # sources: overwriting the record would detach the config from the
+            # healthy source that found it and forfeit the source-health
+            # bonus. Empty names keep the previous source for the same reason.
             if source_name and not source_name.startswith("published-"):
                 record["source"] = source_name
             record["country"] = getattr(cfg, "country", "")
@@ -809,11 +809,11 @@ class HealthHistory:
         stats: dict[str, dict[str, int]] = {}
         for cfg in checked_configs:
             source = str(getattr(cfg, "source_name", "?") or "?")
-            # The fast-track revalidation rides under the synthetic names
-            # "published-blacklist"/"published-whitelist" (runner's
-            # _published_source_results). They are not real sources, so they
-            # must not register stats: accumulated bad runs source-banned
-            # them, and every fast-track run then wiped the whole list.
+            # Synthetic sources (fast-track "published-blacklist/whitelist"
+            # from _published_source_results and the recent publication
+            # reserve "published-history-*") must not register stats:
+            # accumulated bad runs source-banned them, and every fast-track
+            # run then wiped the whole list.
             if source.startswith("published-"):
                 continue
             if getattr(cfg, "is_alive", None) is None:

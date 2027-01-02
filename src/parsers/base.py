@@ -140,6 +140,8 @@ class Config:
     xray_attempts_per_config: int | None = None
     xray_proxy_successes: int | None = None
     xray_proxy_checks: int | None = None
+    # Why a config ended with no verdict (timeout, budget, startup, ...).
+    xray_no_verdict_reason: str | None = None
     # quality / health bookkeeping (filled by quality filter / health history)
     quality_score: float | None = None
     quality_block_reason: str | None = None

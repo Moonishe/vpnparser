@@ -6,6 +6,8 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 ## [Unreleased]
 ### Fixed
 
+- The GitHub publisher preflight retries transient DNS failures up to four times with a short delay instead of aborting the batch after two quick attempts; resolved private addresses remain rejected and persistent DNS failures still exit `3`.
+- Proxy pool self-check no longer logs intentional `CancelledError` results from early-stop cancellation as unexpected candidate errors.
 - Junk numeric inputs now fall back instead of raising: GeoIP enrichment accepts non-finite concurrency, the aggregator accepts a non-finite `max_per_country`, direct URL attempts are capped at 10, and the GitHub publisher falls back to its default timeout.
 - Project-root resolution follows the current working directory instead of reusing a stale cached root; an explicit `VPNPARSER_PROJECT_ROOT` directory still wins.
 - Clash VMess output rejects non-ASCII alterId strings instead of accepting Unicode digits.
@@ -704,6 +706,9 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Added
 
+- Publication history reserve and continuity guard: published split files from the last 48 hours are replayed through strict validation on full runs (`publisher.history_hours`), unchanged files report their age (`publisher.stale_after_hours`), and a drop of more than half is withheld as `metadata_only` until two comparable conclusive runs confirm it. Reserve links stay out of the run summary and synthetic source health; the publishing job fetches 160 commits to cover the window.
+- No-verdict diagnostics: Xray and sing-box record the cause on every unprobed config (`xray_no_verdict_reason`), summarize counts and attempt outcomes in `run-summary.json` (`*_no_verdict_reasons`, `*_attempt_results`, `*_recovered_after_inconclusive`), and print the no-verdict count and top causes in reports. Transient causes are retried within the existing attempt, ceiling and deadline budgets; transfer timeouts keep fallback-server and server-pin rotation semantics.
+- Telegram marks partially updated and metadata-only held subscriptions, shows the preserved file count and age instead of `Mix 0/48`, and warns about stale published files.
 - `requirements-dev.lock` is now refreshed by
   [`.github/workflows/lock.yml`](.github/workflows/lock.yml) instead of by
   whoever remembers a CI error. Dependabot raises the `>=` floors in

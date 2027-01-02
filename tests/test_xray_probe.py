@@ -4602,3 +4602,270 @@ async def test_corrupt_proxy_baseline_does_not_crash_stage() -> None:
         )
     assert len(result) == 1
     assert cfg.latency_ms == 500.0
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "reason",
+    ["timeout", "dns", "port", "startup", "process_exited", "process_cleanup"],
+)
+async def test_validate_xray_retries_retryable_no_verdict_on_next_proxy(
+    monkeypatch, reason
+) -> None:
+    """One transient no-verdict spends the next attempt through the next proxy."""
+    cfg = _make_cfg(address="93.184.216.34", port=443)
+    proxies = ["socks5://p1:1080", "socks5://p2:1080"]
+    used: list[str | None] = []
+    offsets: list[int] = []
+
+    async def _probe(_cfg, **kwargs):
+        used.append(kwargs["dial_proxy_url"])
+        offsets.append(kwargs["pinned_offset"])
+        if len(used) == 1:
+            if reason == "timeout":
+                raise xray_probe._ProbeTimeoutError("stalled")
+            raise xray_probe._NoVerdictError("transient", reason=reason)
+        return 0.4
+
+    monkeypatch.setattr(xray_probe, "xray_probe_check", _probe)
+    monkeypatch.setattr(
+        xray_probe,
+        "_rotated_proxy_urls_for_config",
+        lambda _cfg, _urls: list(proxies),
+    )
+    stats: dict[str, object] = {}
+    result = await validate_configs_xray(
+        [cfg],
+        xray_path="/x",
+        attempts_per_config=2,
+        min_attempt_successes=1,
+        probe_proxy_urls=proxies,
+        probe_via_proxies=True,
+        stats=stats,
+    )
+    assert result == [cfg]
+    assert used == proxies
+    assert offsets == ([0, 1] if reason == "timeout" else [0, 0])
+    assert cfg.is_alive is True
+    assert cfg.xray_no_verdict_reason is None
+    assert stats["attempts"] == 2
+    assert stats["attempt_results"] == {"no_verdict": 1, "success": 1}
+    assert stats["recovered_after_inconclusive"] == 1
+    assert stats["no_verdict_reasons"] == {}
+
+
+@pytest.mark.asyncio
+async def test_validate_xray_exhausted_retryable_no_verdict_sets_reason(
+    monkeypatch,
+) -> None:
+    """All transient attempts exhausted: no verdict with the last cause."""
+    cfg = _make_cfg(address="93.184.216.34", port=443)
+    probe = AsyncMock(side_effect=xray_probe._NoVerdictError("dns", reason="dns"))
+    monkeypatch.setattr(xray_probe, "xray_probe_check", probe)
+    stats: dict[str, object] = {}
+    assert (
+        await validate_configs_xray(
+            [cfg],
+            xray_path="/x",
+            attempts_per_config=3,
+            min_attempt_successes=2,
+            stats=stats,
+        )
+        == []
+    )
+    assert probe.await_count == 3
+    assert cfg.xray_was_checked is False
+    assert cfg.is_alive is None
+    assert cfg.xray_no_verdict_reason == "dns"
+    assert stats["attempts"] == 3
+    assert stats["attempt_results"] == {"no_verdict": 3}
+    assert stats["no_verdict_reasons"] == {"dns": 1}
+    assert "recovered_after_inconclusive" not in stats
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "reason",
+    ["budget", "unsupported", "malformed_proxy", "proxy_identity", "unknown"],
+)
+async def test_validate_xray_non_retryable_no_verdict_stops_immediately(
+    monkeypatch, reason
+) -> None:
+    """Broken links and exhausted budgets keep their immediate no-verdict."""
+    cfg = _make_cfg(address="93.184.216.34", port=443)
+    probe = AsyncMock(side_effect=xray_probe._NoVerdictError("stop", reason=reason))
+    monkeypatch.setattr(xray_probe, "xray_probe_check", probe)
+    stats: dict[str, object] = {}
+    assert (
+        await validate_configs_xray(
+            [cfg],
+            xray_path="/x",
+            attempts_per_config=3,
+            min_attempt_successes=1,
+            stats=stats,
+        )
+        == []
+    )
+    assert probe.await_count == 1
+    assert cfg.xray_was_checked is False
+    assert cfg.is_alive is None
+    assert cfg.xray_no_verdict_reason == reason
+    assert stats["no_verdict_reasons"] == {reason: 1}
+    assert "recovered_after_inconclusive" not in stats
+
+
+@pytest.mark.asyncio
+async def test_validate_xray_stops_retries_at_stage_deadline(monkeypatch) -> None:
+    """The shared stage deadline stops retry loops between attempts."""
+    cfg = _make_cfg(address="93.184.216.34", port=443)
+    clock = ManualClock(start=0.0)
+    monkeypatch.setattr(xray_probe, "time", clock)
+    calls = 0
+
+    async def _probe(_cfg, **_kwargs):
+        nonlocal calls
+        calls += 1
+        clock.advance(2.0)
+        raise xray_probe._NoVerdictError("dns", reason="dns")
+
+    monkeypatch.setattr(xray_probe, "xray_probe_check", _probe)
+    stats: dict[str, object] = {}
+    result = await validate_configs_xray(
+        [cfg],
+        xray_path="/x",
+        attempts_per_config=3,
+        deadline=1.0,
+        stats=stats,
+    )
+    assert result == []
+    assert calls == 1
+    assert cfg.xray_was_checked is False
+    assert cfg.is_alive is None
+    assert cfg.xray_no_verdict_reason == "budget"
+    assert stats["attempts"] == 1
+    assert stats["no_verdict_reasons"] == {"budget": 1}
+
+
+@pytest.mark.asyncio
+async def test_validate_xray_direct_proxy_check_retries_transient_error(
+    monkeypatch,
+) -> None:
+    """Direct-mode pool checks move to the next proxy after a transient error."""
+    cfg = _make_cfg(address="93.184.216.34", port=443)
+    p1 = "socks5://p1:1080"
+    p2 = "socks5://p2:1080"
+    used: list[str | None] = []
+
+    async def _probe(_cfg, **kwargs):
+        url = kwargs["dial_proxy_url"]
+        used.append(url)
+        if url is None:
+            return 0.25
+        if url == p1:
+            raise xray_probe._NoVerdictError("dns", reason="dns")
+        return 0.4
+
+    monkeypatch.setattr(xray_probe, "xray_probe_check", _probe)
+    monkeypatch.setattr(
+        xray_probe,
+        "_rotated_proxy_urls_for_config",
+        lambda _cfg, _urls: [p1, p2],
+    )
+    stats: dict[str, object] = {}
+    result = await validate_configs_xray(
+        [cfg],
+        xray_path="/x",
+        probe_proxy_urls=[p1, p2],
+        min_proxy_successes=1,
+        stats=stats,
+    )
+    assert result == [cfg]
+    assert used == [None, p1, p2]
+    assert cfg.is_alive is True
+    assert cfg.xray_proxy_successes == 1
+    assert stats["attempts"] == 3
+    assert stats["attempt_results"] == {"success": 2, "no_verdict": 1}
+    assert stats["recovered_after_inconclusive"] == 1
+
+
+@pytest.mark.asyncio
+async def test_validate_xray_direct_proxy_check_exhausted_transient_error(
+    monkeypatch,
+) -> None:
+    """Only transient failures in pool checks: no verdict, never dead."""
+    cfg = _make_cfg(address="93.184.216.34", port=443)
+    proxies = ["socks5://p1:1080", "socks5://p2:1080"]
+
+    async def _probe(_cfg, **kwargs):
+        if kwargs["dial_proxy_url"] is None:
+            return 0.25
+        raise xray_probe._ProbeTimeoutError("stalled")
+
+    monkeypatch.setattr(xray_probe, "xray_probe_check", _probe)
+    monkeypatch.setattr(
+        xray_probe,
+        "_rotated_proxy_urls_for_config",
+        lambda _cfg, _urls: list(proxies),
+    )
+    stats: dict[str, object] = {}
+    result = await validate_configs_xray(
+        [cfg],
+        xray_path="/x",
+        probe_proxy_urls=proxies,
+        min_proxy_successes=1,
+        stats=stats,
+    )
+    assert result == []
+    assert cfg.xray_was_checked is False
+    assert cfg.is_alive is None
+    assert cfg.xray_no_verdict_reason == "timeout"
+    assert stats["attempt_results"] == {"success": 1, "no_verdict": 2}
+    assert "recovered_after_inconclusive" not in stats
+
+
+@pytest.mark.asyncio
+async def test_validate_xray_direct_proxy_check_stops_at_stage_deadline(
+    monkeypatch,
+) -> None:
+    cfg = _make_cfg(address="93.184.216.34", port=443)
+    p1 = "socks5://p1:1080"
+    p2 = "socks5://p2:1080"
+    clock = ManualClock(start=0.0)
+    monkeypatch.setattr(xray_probe, "time", clock)
+    used: list[str | None] = []
+
+    async def _probe(_cfg, **kwargs):
+        used.append(kwargs["dial_proxy_url"])
+        if kwargs["dial_proxy_url"] is None:
+            return 0.25
+        clock.advance(2.0)
+        raise xray_probe._NoVerdictError("dns", reason="dns")
+
+    monkeypatch.setattr(xray_probe, "xray_probe_check", _probe)
+    monkeypatch.setattr(
+        xray_probe,
+        "_rotated_proxy_urls_for_config",
+        lambda _cfg, _urls: [p1, p2],
+    )
+    result = await validate_configs_xray(
+        [cfg],
+        xray_path="/x",
+        probe_proxy_urls=[p1, p2],
+        min_proxy_successes=1,
+        deadline=1.0,
+    )
+    assert result == []
+    assert used == [None, p1]
+    assert cfg.xray_no_verdict_reason == "budget"
+
+
+def test_collect_no_verdict_stats_accumulates_across_passes() -> None:
+    cfg = _make_cfg(address="93.184.216.34", port=443)
+    cfg.xray_was_checked = False
+    cfg.xray_no_verdict_reason = "dns"
+    stats: dict[str, object] = {"no_verdict_reasons": {"timeout": 2}}
+    xray_probe._collect_no_verdict_stats(stats, [cfg])
+    assert stats["no_verdict_reasons"] == {"dns": 1, "timeout": 2}
+    stats["no_verdict_reasons"] = "corrupt"  # type: ignore[assignment]
+    xray_probe._collect_no_verdict_stats(stats, [cfg])
+    assert stats["no_verdict_reasons"] == {"dns": 1}

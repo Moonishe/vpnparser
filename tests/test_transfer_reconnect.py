@@ -55,7 +55,10 @@ def batch(request: pytest.FixtureRequest, monkeypatch: pytest.MonkeyPatch) -> _B
         (_TRANSFER, [None, _TransferReconnectError], None),
         (_TRANSFER, [None, 0.1, _TransferReconnectError], None),
         (_TRANSFER, [_NoVerdictError], None),
-        (_REGULAR, [_ProbeTimeoutError], None),
+        # A stalled probe is retried inside the existing attempt budget on
+        # ordinary targets too, without switching to the transfer fallback.
+        (_REGULAR, [_ProbeTimeoutError, 0.1, 0.2], True),
+        (_REGULAR, [_ProbeTimeoutError, _ProbeTimeoutError], None),
     ],
 )
 async def test_transfer_retry_verdict(

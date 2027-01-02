@@ -87,6 +87,34 @@ class _ProbeLog:
             self.configs.append(cfg)
 
 
+def _store_probe_stats(
+    target: dict[str, Any],
+    prefix: str,
+    stats: dict[str, Any],
+) -> None:
+    if not stats:
+        return
+    for key in (
+        "attempts",
+        "attempt_results",
+        "recovered_after_inconclusive",
+        "no_verdict_reasons",
+    ):
+        if key in stats:
+            target[f"{prefix}_{key}"] = stats[key]
+
+
+def _no_verdict_reasons(configs: Iterable[Config]) -> dict[str, int]:
+    """Count L3 no-verdict causes for the list summary without exposing links."""
+    counts: dict[str, int] = {}
+    for cfg in configs:
+        if getattr(cfg, "xray_was_checked", False):
+            continue
+        reason = getattr(cfg, "xray_no_verdict_reason", "unknown") or "unknown"
+        counts[reason] = counts.get(reason, 0) + 1
+    return dict(sorted(counts.items()))
+
+
 class LivenessStagesMixin:
     """Validator probe stages: TCP, TLS and Xray list validation.
 
@@ -1324,6 +1352,7 @@ class LivenessStagesMixin:
         list_stats["xray_require_distinct_outbound_ip"] = (
             xray_require_distinct_outbound_ip
         )
+        xray_probe_stats: dict[str, Any] = {}
         logger.info(
             "%s Xray validation: checking %d candidates "
             "(concurrency %d, timeout %.0fs) — heartbeat every 60s.",
@@ -1420,6 +1449,7 @@ class LivenessStagesMixin:
                 per_config_deadlines=xray_per_config_deadlines,
                 progress_label=f"{label} Xray",
                 allow_insecure_tls=allow_insecure_tls,
+                stats=xray_probe_stats,
             )
             # A single fast re-probe is cheap evidence, not proof: hand
             # TTL-fresh configs that just failed it to a capped second
@@ -1461,6 +1491,7 @@ class LivenessStagesMixin:
                     for cfg in failed_fresh:
                         cfg.xray_was_checked = False
                         cfg.is_alive = None
+                        cfg.xray_no_verdict_reason = "budget_full"
                     list_stats["xray_fresh_retried"] = 0
                     list_stats["xray_fresh_retried_alive"] = 0
                     list_stats["xray_fresh_retry_skipped"] = "budget_full"
@@ -1486,6 +1517,7 @@ class LivenessStagesMixin:
                         for cfg in failed_fresh:
                             cfg.xray_was_checked = False
                             cfg.is_alive = None
+                            cfg.xray_no_verdict_reason = "budget_full"
                         list_stats["xray_fresh_retried"] = 0
                         list_stats["xray_fresh_retried_alive"] = 0
                         list_stats["xray_fresh_retry_skipped"] = "budget_full"
@@ -1527,6 +1559,7 @@ class LivenessStagesMixin:
                             per_config_deadlines=xray_per_config_deadlines,
                             progress_label=f"{label} Xray",
                             allow_insecure_tls=allow_insecure_tls,
+                            stats=xray_probe_stats,
                         )
                         list_stats["xray_fresh_retried"] = len(failed_fresh)
                         list_stats["xray_fresh_retried_alive"] = len(retried_alive)
@@ -1538,6 +1571,7 @@ class LivenessStagesMixin:
                 for cfg in stale:
                     cfg.xray_was_checked = False
                     cfg.is_alive = None
+                    cfg.xray_no_verdict_reason = "budget_full"
                 list_stats["xray_stale_skipped"] = "budget_full"
                 logger.info(
                     "%s fresh re-probes filled the alive budget (%d); "
@@ -1587,11 +1621,14 @@ class LivenessStagesMixin:
                     per_config_deadlines=xray_per_config_deadlines,
                     progress_label=f"{label} Xray",
                     allow_insecure_tls=allow_insecure_tls,
+                    stats=xray_probe_stats,
                 )
         list_stats["checked"] = True
         list_stats["filtered"] = True
         list_stats["xray_alive"] = len(alive_xray)
         alive_singbox: list[Config] = []
+        singbox_stats_configs = list(singbox_configs)
+        singbox_probe_stats: dict[str, Any] = {}
         if singbox_path and singbox_configs:
             if xray_max_alive > 0 and len(alive_xray) >= xray_max_alive:
                 # 0 would mean "unlimited" for the validator, not "stop"
@@ -1600,6 +1637,7 @@ class LivenessStagesMixin:
                 for cfg in singbox_configs:
                     cfg.xray_was_checked = False
                     cfg.is_alive = None
+                    cfg.xray_no_verdict_reason = "budget_full"
                 list_stats["singbox_checked"] = 0
                 list_stats["singbox_alive"] = 0
                 list_stats["singbox_skipped"] = "budget_full"
@@ -1668,6 +1706,7 @@ class LivenessStagesMixin:
                     per_config_timeout=singbox_per_config_timeout,
                     per_config_deadlines=singbox_per_config_deadlines,
                     allow_insecure_tls=allow_insecure_tls,
+                    stats=singbox_probe_stats,
                 )
                 list_stats["singbox_checked"] = sum(
                     1
@@ -1691,12 +1730,20 @@ class LivenessStagesMixin:
         list_stats["xray_checked"] = len(xray_attempted)
         # Timeouts and exhausted budgets are inconclusive, not dead tunnels.
         list_stats["xray_no_verdict"] = len(supported) - len(xray_attempted)
-        if singbox_path and singbox_configs:
+        _store_probe_stats(list_stats, "xray", xray_probe_stats)
+        xray_reasons = _no_verdict_reasons(supported)
+        if xray_reasons:
+            list_stats["xray_no_verdict_reasons"] = xray_reasons
+        if singbox_path and singbox_stats_configs:
             list_stats["singbox_checked"] = len(singbox_attempted)
-            list_stats["singbox_no_verdict"] = len(singbox_configs) - len(
+            list_stats["singbox_no_verdict"] = len(singbox_stats_configs) - len(
                 singbox_attempted
             )
             list_stats["singbox_alive"] = len(alive_singbox)
+            _store_probe_stats(list_stats, "singbox", singbox_probe_stats)
+            singbox_reasons = _no_verdict_reasons(singbox_stats_configs)
+            if singbox_reasons:
+                list_stats["singbox_no_verdict_reasons"] = singbox_reasons
         probe_log.add([*xray_attempted, *singbox_attempted])
         self._xray_stage_consumed_probe_log = True
         current = alive_xray

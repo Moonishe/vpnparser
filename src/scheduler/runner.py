@@ -41,6 +41,7 @@ from src.parsers.base import Config
 from src.publisher.github import GitHubPublishError, PublishOutcome
 from src.scheduler.context import PipelineContext, PipelineState, RuSourceContribution
 from src.scheduler.health_history import HealthHistory
+from src.scheduler.publication_history import PublicationHistory
 from src.scheduler.settings import Settings, load_settings, load_settings_strict
 from src.scheduler.stages.aggregate import DEFAULT_MAX_CONFIGS_IN_OUTPUT, Aggregator
 from src.scheduler.stages.fetch import SourceFetcher
@@ -257,6 +258,7 @@ class PipelineRunner:
         self._run_source_stats: dict[str, Any] = {}
         self._publish_floor_applied: dict[str, int] = {}
         self._partial_rerun_skipped: list[str] = []
+        self._history = PublicationHistory()
         self._empty_output_files: set[str] = set()
         self._health_history: HealthHistory | None = None
         self._proxy_health_history: Any | None = None
@@ -380,7 +382,47 @@ class PipelineRunner:
         self._partial_rerun_skipped = []
         selected_output = self._select_output_file(output_file)
         results = await self._fetch_sources()
+        self._history = await asyncio.to_thread(
+            self._read_history, selected_output, True
+        )
+        if self._history.sources:
+            results = [*results, *self._history.sources]
         return await self._pipeline(results, selected_output, publish)
+
+    def _read_history(self, output: str, full: bool) -> PublicationHistory:
+        publisher = self._section("publisher")
+        if "history_hours" not in publisher and "stale_after_hours" not in publisher:
+            return PublicationHistory()
+        splits = self._split_output_files(output)
+        paths = {"combined": output, **splits}
+        mix = self._mix_output_file(output, splits)
+        if mix:
+            paths["mix"] = mix
+        v = self._section("validator")
+        strict = (
+            full
+            and v.get("xray_enabled") is True
+            and v.get("xray_required") is True
+            and v.get("xray_drop_unsupported") is True
+            and v.get("fail_open_on_low_alive") is False
+        )
+        return PublicationHistory.load(
+            self.project_root,
+            {
+                k: self._repo_path_for(p) or ""
+                for k, p in paths.items()
+                if k in {"combined", "blacklist", "whitelist", "mix"}
+            },
+            self._repo_path_for(self._status_output_file() or "") or "",
+            reserve_hours=min(
+                48, Settings.as_int(publisher.get("history_hours"), 0, minimum=0)
+            )
+            if strict
+            else 0,
+            stale_hours=Settings.as_int(
+                publisher.get("stale_after_hours"), 6, minimum=1
+            ),
+        )
 
     async def rerun_published(
         self,
@@ -413,6 +455,9 @@ class PipelineRunner:
         self._run_source_stats = {}
         selected_output = self._select_output_file(output_file)
         # Blocking file IO off the event loop: published splits are read here.
+        self._history = await asyncio.to_thread(
+            self._read_history, selected_output, False
+        )
         results = await asyncio.to_thread(
             self._published_source_results,
             selected_output,
@@ -1973,6 +2018,8 @@ class PipelineRunner:
                 if key in {"alert_min_alive", "enabled"}
             },
         }
+        if self._history.files:
+            payload["continuity"] = self._history.files
         if self._context.ru_contribution is not None:
             payload["sources"]["by_source"] = self._context.ru_contribution.summary()
         # Certificate-verification / transport policy outcome, recorded by the
@@ -2203,6 +2250,20 @@ class PipelineRunner:
                 outcome_payload = outcome.as_dict()
                 payload["publish"] = outcome_payload
                 payload["publish_outcome"] = outcome_payload
+                if self._history.files:
+                    self._history.finalize(outcome)
+                    payload["continuity"] = self._history.files
+                    stale_files = [
+                        str(info.get("file"))
+                        for info in self._history.files.values()
+                        if info.get("stale")
+                    ]
+                    if stale_files and outcome.requested:
+                        logger.warning(
+                            "Published subscription file(s) older than "
+                            "publisher.stale_after_hours: %s",
+                            ", ".join(stale_files),
+                        )
                 if outcome.failed:
                     payload["status"] = "publish_failed"
                 write_text_atomic(
@@ -2639,6 +2700,17 @@ class PipelineRunner:
                 path
                 for path in plan.paths
                 if _canonical_output_path(path) not in fallback_paths
+            ]
+        if self._history.files:
+            held = self._history.evaluate(
+                self._output_stats, self._liveness_stats, self._min_publish_configs()
+            )
+            hold_all = self._repo_path_for(combined_output_file) in held
+            plan.paths = [
+                p
+                for p in plan.paths
+                if _canonical_output_path(p) not in subscription_norms
+                or (not hold_all and self._repo_path_for(p) not in held)
             ]
         plan.withheld = [
             path

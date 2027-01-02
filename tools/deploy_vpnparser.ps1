@@ -96,6 +96,7 @@ $copy = @(
     'src/scheduler/__init__.py',
     'src/scheduler/context.py',
     'src/scheduler/health_history.py',
+    'src/scheduler/publication_history.py',
     'src/scheduler/runner.py',
     'src/scheduler/settings.py',
     'src/scheduler/stages/__init__.py',
@@ -142,7 +143,7 @@ $copy = @(
     'tools/deploy_vpnparser.wrapper.ps1',
     'tools/e2e_run.py'
 )
-$expectedCopyCount = 105
+$expectedCopyCount = 106
 
 # Validate the target BEFORE the PAT is read: a URL that fails here must not
 # have had the credential in scope at all.

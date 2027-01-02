@@ -312,6 +312,14 @@ def _mix_label(summary: dict[str, Any]) -> str:
     lists were capped by xray_max_alive (200 each) or filtered down to far
     less; the numbers next to the label must match the per-list lines above.
     """
+    pub = summary.get("publish")
+    held = pub.get("withheld") if isinstance(pub, dict) else None
+    if (
+        isinstance(held, list)
+        and (_repo_relative_output(summary, "mix") or DEFAULT_OUTPUT_PATHS["mix"])
+        in held
+    ):
+        return "Mix"
     outputs = summary.get("outputs")
     if not isinstance(outputs, dict):
         return SUBSCRIPTION_LABELS["mix"]
@@ -708,6 +716,38 @@ def _format_validation_section(summary: dict[str, Any]) -> str:
             ):
                 singbox_checked = canonical_checked
                 singbox_alive = canonical_alive
+            unknown = sum(
+                max(0, _safe_int(item.get(k)))
+                for k in ("xray_no_verdict", "singbox_no_verdict")
+            )
+            if unknown:
+                unknown_line = (
+                    f"  ⚠️ {_b(label)}: без результата {unknown} "
+                    "(в число проверенных не входят)"
+                )
+                reason_counts: dict[str, int] = {}
+                for reason_key in (
+                    "xray_no_verdict_reasons",
+                    "singbox_no_verdict_reasons",
+                ):
+                    reasons = item.get(reason_key)
+                    if not isinstance(reasons, dict):
+                        continue
+                    for reason, count in reasons.items():
+                        amount = _safe_int(count)
+                        if amount > 0 and isinstance(reason, str) and reason:
+                            reason_counts[reason] = (
+                                reason_counts.get(reason, 0) + amount
+                            )
+                if reason_counts:
+                    top = sorted(
+                        reason_counts.items(),
+                        key=lambda pair: (-pair[1], pair[0]),
+                    )
+                    unknown_line += "; причины: " + ", ".join(
+                        f"{_h(reason)} {count}" for reason, count in top[:4]
+                    )
+                lines.append(unknown_line)
             if (
                 item.get("reason") == "no_proxies"
                 and tcp_checked <= 0
@@ -724,7 +764,8 @@ def _format_validation_section(summary: dict[str, Any]) -> str:
                 and singbox_checked <= 0
                 and not item.get("checked")
             ):
-                lines.append(f"  {_b(label)}: нет кандидатов для TCP/TLS проверки")
+                if not unknown:
+                    lines.append(f"  {_b(label)}: нет кандидатов для TCP/TLS проверки")
                 continue
 
             suffix = " fail-open" if item.get("fail_open") else ""
